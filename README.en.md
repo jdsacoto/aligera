@@ -1,0 +1,131 @@
+# Aligera · RAM watcher
+
+[Español](README.md) · **English**
+
+A macOS watcher that frees memory from things you no longer use. It has fixed rules for what is safe to close and asks Claude (API) about the unclear cases. You control it from **Aligera**, a small menu bar app.
+
+The app's interface is in Spanish.
+
+![Aligera logo](icono/logo.png)
+
+## What it does
+
+macOS runs `vigilante.py tick` every minute, whether the panel is open or not.
+
+1. **No memory pressure:** it only notes which app is in front, to know how long each one has gone unused.
+2. **Memory pressure, fixed rules:**
+   - stops Gradle and Kotlin daemons with no recent build;
+   - shuts down iOS simulators with no recent tests and almost no activity.
+3. **Still under pressure, it asks Claude:** it sends the list of what uses the most memory, and Claude decides for each item: close, warn, or leave it. At most one request every 30 minutes (120 if there was nothing to do).
+
+### Safeguards
+
+These override whatever Claude says:
+
+- It never touches the apps in `nunca_tocar` (Claude, Finder, Terminal, Energiza, Activity Monitor, System Settings).
+- It only closes windowed apps that have gone unused for 30 minutes or more, and with the normal macOS quit: an app with unsaved changes asks first.
+- For Xcode, Android Studio, Simulator and background processes (such as the Android emulator) it only warns.
+- It does not touch simulators or build daemons while tests or builds are running, or right after.
+
+### What leaves your Mac
+
+Only app and process names go to the Claude API, plus numbers: memory, CPU, minutes unused and minutes open. No paths, arguments or identifiers.
+
+Once a month, Aligera asks GitHub for the latest published version (you can turn this off; see below). That request carries no data about you.
+
+## Install
+
+Requirements: macOS 14 (Sonoma) or newer, on Apple Silicon or Intel, and Apple's Python (it comes with the Command Line Tools; if they are missing, Aligera offers to install them).
+
+1. Download `Aligera-<version>.dmg` from the [releases](../../releases/latest) page.
+2. Open it and drag **Aligera** to **Applications**.
+3. Open Aligera from Applications. The app is not signed by Apple, so macOS blocks it the first time:
+   go to **System Settings → Privacy & Security**, scroll to the Aligera notice and click **Open Anyway**.
+4. The memory chip appears in the menu bar and the panel opens. Click **Instalar** (Install).
+   Aligera installs its watcher in `~/Library/Application Support/Aligera`, creates the Python environment with the `anthropic` SDK and adds two launch agents in `~/Library/LaunchAgents`. It does not ask for a password.
+5. Optional: under «Más detalle → Claude» (More detail → Claude), enter your Claude API key so Claude can weigh in on unclear cases. Without a key, Aligera still works with its rules.
+
+The key is saved in `clave-api`, readable only by your user, and **never goes into the repository** (it is in `.gitignore`).
+
+### New versions
+
+Once a month, Aligera checks GitHub for a new version. If there is one, the panel tells you, with a button to download it, and the menu bar chip shows an arrow (↑). Aligera never downloads or installs anything on its own.
+
+In the panel's «…» menu you can check right away («Buscar versiones nuevas ahora») or turn off the monthly check.
+
+When you install a new version of the app, the watcher updates itself the next time you open it. Your settings (`config.json`) are left alone.
+
+### From source
+
+For development: clone the repository into `~/.claude/vigilante-ram` and run `instalar.sh`. It needs Xcode or its Command Line Tools. If that folder exists, Aligera uses that copy and never updates it from the app.
+
+```bash
+git clone https://github.com/jdsacoto/aligera.git ~/.claude/vigilante-ram
+```
+
+```bash
+~/.claude/vigilante-ram/instalar.sh
+```
+
+To build the .dmg: `icono/hacer-dmg.sh` (creates `dist/Aligera-<version>.dmg`). The version lives in `VERSION`.
+
+## Use
+
+From Aligera: «Liberar ahora» (Free up now), «Ver antes» (dry run), «Pausar» (Pause), the Claude switches and the API key box.
+
+From the terminal:
+
+| Command | What it does |
+|---|---|
+| `vigilante-ram estado` | Current memory and whether the service is running |
+| `vigilante-ram revisar` | Dry run: what it would close now, without closing anything |
+| `vigilante-ram revisar --consultar` | Dry run that also asks Claude |
+| `vigilante-ram pausar [min]` / `reanudar` | Pause (120 minutes by default) / resume |
+| `vigilante-ram registro [lines]` | What it did last |
+| `vigilante-ram interruptor claude\|cierre\|avisos [si\|no]` | Show or change: ask Claude, let it close apps, notifications |
+| `vigilante-ram ajustes` | Opens `config.json` (thresholds, protected apps, model) |
+| `vigilante-ram iniciar` / `parar` | Turns the service on or off |
+| `vigilante-ram icono abrir\|quitar` | The menu bar app |
+| `vigilante-ram pruebas` | Runs the tests |
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `vigilante.py` | The program: rules, Claude requests, safeguards and commands |
+| `pruebas.py` | Tests with fakes; they touch neither the Mac nor the API |
+| `config.json` | Settings |
+| `icono/main.swift` | The Aligera app (SwiftUI) |
+| `icono/logo.swift` | Draws the logo |
+| `icono/compilar.sh` | Builds the app (universal), its icon, and puts a copy of the watcher inside |
+| `icono/hacer-dmg.sh` | Builds the .dmg for release |
+| `instalacion/` | The `vigilante-ram` command, the launch agent templates and `instalar-motor.sh` (used by the app) |
+| `instalar.sh` | Installer for development |
+| `VERSION` | Version of the app and the watcher |
+
+Not committed: `clave-api`, `estado.json`, `pausa.json` and `venv/`. The log is in `~/Library/Logs/vigilante-ram.log`.
+
+After changing `icono/main.swift`:
+
+```bash
+~/.claude/vigilante-ram/icono/compilar.sh && launchctl kickstart -k gui/$(id -u)/local.vigilante-ram-icono
+```
+
+## Limits
+
+- App usage is sampled once a minute by checking which app is in front; a use of a few seconds may not count.
+- Used memory is computed as in Activity Monitor (total minus file cache minus free), from `vm_stat`.
+- The «Quién carga más la memoria» (What uses the most memory) list is a percentage of what all programs request. It is not in GB because each process's footprint counts compressed memory at full size, and the sum exceeds the RAM.
+- The default model is `claude-opus-5-5` with «low» effort. Each request costs a few cents of API usage.
+
+## Uninstall
+
+```bash
+vigilante-ram parar; vigilante-ram icono quitar
+```
+
+Then delete `~/Library/Application Support/Aligera` (or `~/.claude/vigilante-ram` if you installed from source), the Aligera app, `~/.local/bin/vigilante-ram` and the two `local.vigilante-ram*.plist` files in `~/Library/LaunchAgents`.
+
+## License
+
+[MIT](LICENSE).

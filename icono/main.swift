@@ -218,6 +218,33 @@ struct Resultado: Codable {
     var liberado_mb: Double
 }
 
+// ------------------------------------------------------- versiones nuevas
+// Pedido del usuario el 2026-12-07: «algo que busque versiones nuevas cada mes».
+// Solo pregunta a GitHub cuál es la última versión y avisa; nunca descarga ni instala nada.
+
+let urlUltimaVersion = URL(string: "https://api.github.com/repos/jdsacoto/aligera/releases/latest")!
+let paginaVersiones = URL(string: "https://github.com/jdsacoto/aligera/releases/latest")!
+let segundosEntreBusquedas: TimeInterval = 30 * 86_400   // una vez al mes
+let versionActual: String = {
+    let args = CommandLine.arguments
+    if let i = args.firstIndex(of: "--como-version"), i + 1 < args.count { return args[i + 1] }   // solo para pruebas
+    return Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+}()
+
+/// «1.10.0» es más nueva que «1.9.2». Acepta la «v» de las etiquetas de GitHub.
+func esMasNueva(_ a: String, que b: String) -> Bool {
+    func partes(_ v: String) -> [Int] {
+        v.trimmingCharacters(in: CharacterSet(charactersIn: "vV ")).split(separator: ".")
+            .map { Int($0.prefix(while: { $0.isNumber })) ?? 0 }
+    }
+    let x = partes(a), y = partes(b)
+    for i in 0..<max(x.count, y.count) {
+        let p = i < x.count ? x[i] : 0, q = i < y.count ? y[i] : 0
+        if p != q { return p > q }
+    }
+    return false
+}
+
 // ------------------------------------------------------------------- modelo
 
 final class Modelo: ObservableObject {
@@ -240,6 +267,71 @@ final class Modelo: ObservableObject {
     @Published var instalando = false
     @Published var avisoInstalacion: String? = nil
     @Published var faltaPython = false
+
+    // Versiones nuevas (se guardan entre aperturas en las preferencias de la app).
+    @Published var versionNueva: String? = {
+        guard let v = UserDefaults.standard.string(forKey: "versionNueva"), esMasNueva(v, que: versionActual) else { return nil }
+        return v
+    }()
+    @Published var paginaNueva = URL(string: UserDefaults.standard.string(forKey: "paginaVersionNueva") ?? "") ?? paginaVersiones
+    @Published var versionDescartada = UserDefaults.standard.string(forKey: "versionDescartada")
+    @Published var buscandoVersion = false
+    @Published var avisoVersion: String? = nil
+    @Published var buscarCadaMes = UserDefaults.standard.object(forKey: "buscarVersiones") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(buscarCadaMes, forKey: "buscarVersiones") }
+    }
+
+    /// Hay una versión nueva que el usuario no ha descartado.
+    var hayVersionNueva: Bool { versionNueva != nil && versionNueva != versionDescartada }
+
+    /// Pregunta a GitHub por la última versión. La automática solo va si pasó un mes desde la anterior.
+    func buscarVersion(manual: Bool) {
+        let preferencias = UserDefaults.standard
+        if !manual {
+            guard buscarCadaMes,
+                  Date().timeIntervalSince1970 - preferencias.double(forKey: "ultimaBusquedaVersion") >= segundosEntreBusquedas
+            else { return }
+        }
+        guard !buscandoVersion else { return }
+        buscandoVersion = true
+        avisoVersion = manual ? "Buscando versiones nuevas…" : nil
+        var pedido = URLRequest(url: urlUltimaVersion, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        pedido.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        pedido.setValue("Aligera", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: pedido) { datos, _, _ in
+            let json = datos.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let etiqueta = (json?["tag_name"] as? String)?.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
+            let pagina = (json?["html_url"] as? String).flatMap(URL.init(string:))
+            DispatchQueue.main.async {
+                self.buscandoVersion = false
+                guard let etiqueta = etiqueta, !etiqueta.isEmpty else {
+                    if manual { self.avisoVersion = "No pude consultar GitHub. Prueba más tarde." }
+                    return
+                }
+                preferencias.set(Date().timeIntervalSince1970, forKey: "ultimaBusquedaVersion")
+                if esMasNueva(etiqueta, que: versionActual) {
+                    self.versionNueva = etiqueta
+                    self.paginaNueva = pagina ?? paginaVersiones
+                    preferencias.set(etiqueta, forKey: "versionNueva")
+                    preferencias.set(self.paginaNueva.absoluteString, forKey: "paginaVersionNueva")
+                    if manual {   // si la busca a mano, la vuelve a mostrar aunque la hubiera descartado
+                        self.versionDescartada = nil
+                        preferencias.removeObject(forKey: "versionDescartada")
+                    }
+                    self.avisoVersion = nil
+                } else {
+                    self.versionNueva = nil
+                    preferencias.removeObject(forKey: "versionNueva")
+                    if manual { self.avisoVersion = "Tienes la última versión (\(versionActual))." }
+                }
+            }
+        }.resume()
+    }
+
+    func descartarVersion() {
+        versionDescartada = versionNueva
+        UserDefaults.standard.set(versionNueva, forKey: "versionDescartada")
+    }
 
     /// Instala (o actualiza) el vigilante con la copia que trae la app.
     func instalar() {
@@ -476,8 +568,30 @@ struct Panel: View {
         }
     }
 
+    var tarjetaVersion: some View {
+        Tarjeta {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: "arrow.up.circle.fill").foregroundStyle(Color.accentColor)
+                Text("Hay una versión nueva: \(m.versionNueva ?? "")").font(.callout.weight(.semibold))
+                Spacer()
+                Text("tienes \(versionActual)").font(.caption).foregroundStyle(.secondary)
+            }
+            HStack(spacing: 8) {
+                Button("Descargar") { NSWorkspace.shared.open(m.paginaNueva) }
+                    .buttonStyle(.borderedProminent)
+                    .focusable(false)
+                Button("Ahora no") { m.descartarVersion() }
+                    .focusable(false)
+            }
+            .controlSize(.small)
+            Text("Se abre la página de la versión en GitHub. Aligera no descarga nada por su cuenta.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     var contenido: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if m.hayVersionNueva { tarjetaVersion }
             botones
             if let trabajando = m.trabajando {
                 HStack(spacing: 8) {
@@ -498,6 +612,13 @@ struct Panel: View {
                 tarjetaHechos(datos.hechos, cuantos: detalle ? 3 : 1)
             }
             botonDetalle
+            if let aviso = m.avisoVersion {
+                HStack(spacing: 6) {
+                    if m.buscandoVersion { ProgressView().controlSize(.mini) }
+                    Text(aviso).font(.caption).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+            }
             pie
         }
     }
@@ -829,6 +950,9 @@ struct Panel: View {
             Menu {
                 Toggle("Mostrar notificaciones", isOn: Binding(get: { m.avisos }, set: { m.avisos = $0; m.cambiar("avisos", $0) }))
                 Divider()
+                Button("Buscar versiones nuevas ahora") { m.buscarVersion(manual: true) }
+                Toggle("Buscar versiones nuevas cada mes", isOn: Binding(get: { m.buscarCadaMes }, set: { m.buscarCadaMes = $0 }))
+                Divider()
                 Button("Ver todo lo que ha hecho") { correr("/usr/bin/open", ["-t", rutaRegistro.path]) }
                 Button("Ajustes avanzados…") { correr("/usr/bin/open", ["-t", rutaAjustes.path]) }
                 Divider()
@@ -848,6 +972,7 @@ struct Panel: View {
 final class Icono: NSObject, NSApplicationDelegate {
     var item: NSStatusItem!
     var reloj: Timer?
+    var relojVersiones: Timer?
     let modelo = Modelo()
     let globo = NSPopover()
 
@@ -878,6 +1003,14 @@ final class Icono: NSObject, NSApplicationDelegate {
             exit(guardarClave("texto-de-prueba", en: URL(fileURLWithPath: args[i + 1])) ? 0 : 1)
         }
         modelo.actualizarSiHaceFalta()
+        // Versiones nuevas: se mira al arrancar y cada 6 horas, pero solo pregunta a GitHub una vez al mes.
+        if !args.contains("--abrir") { modelo.buscarVersion(manual: false) }
+        relojVersiones = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in
+            self?.modelo.buscarVersion(manual: false)
+        }
+        if args.contains("--buscar-version") {   // solo para pruebas
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.modelo.buscarVersion(manual: true) }
+        }
         if !modelo.instalado && !args.contains("--abrir") {   // primera vez: enseña el botón «Instalar»
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { if !self.globo.isShown { self.alternar() } }
         }
@@ -919,6 +1052,7 @@ final class Icono: NSObject, NSApplicationDelegate {
             return
         }
         modelo.cargar()
+        if !modelo.buscandoVersion { modelo.avisoVersion = nil }
         if activar { NSApp.activate(ignoringOtherApps: true) }
         globo.show(relativeTo: boton.bounds, of: boton, preferredEdge: .minY)
         if activar { globo.contentViewController?.view.window?.makeKey() }
@@ -934,10 +1068,11 @@ final class Icono: NSObject, NSApplicationDelegate {
         boton.image = imagen
         boton.imagePosition = .imageLeading
         boton.attributedTitle = NSAttributedString(
-            string: " \(m.usadaPct) %",
+            string: " \(m.usadaPct) %" + (modelo.hayVersionNueva ? " ↑" : ""),
             attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: modelo.presion ? .semibold : .regular)])
         boton.toolTip = "Aligera: \(m.usadaPct) % de memoria usada (\(tamano(m.usadaMB)) de \(Int((m.totalMB / 1024).rounded())) GB) · swap usado \(tamano(m.swapMB))"
             + (modelo.presion ? ", memoria justa" : "") + (modelo.pausa != nil ? " (en pausa)" : "")
+            + (modelo.hayVersionNueva ? " · hay una versión nueva: \(modelo.versionNueva ?? "")" : "")
     }
 }
 

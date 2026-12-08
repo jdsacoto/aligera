@@ -1,5 +1,7 @@
 # Aligera · Vigilante de RAM
 
+**Español** · [English](README.en.md)
+
 Un vigilante para macOS que libera memoria de lo que ya no se usa. Tiene reglas fijas para lo que es seguro cerrar y consulta a Claude (API) en los casos dudosos. Se maneja desde **Aligera**, una app pequeña en la barra de menús.
 
 ![Logo de Aligera](icono/logo.png)
@@ -27,6 +29,8 @@ Mandan sobre lo que diga Claude:
 
 A la API de Claude solo van nombres de apps y procesos, y números: memoria, CPU, minutos sin usar y minutos abierta. No van rutas, argumentos ni identificadores.
 
+Una vez al mes, Aligera pregunta a GitHub cuál es la última versión publicada (se puede apagar; ver abajo). Esa consulta no lleva ningún dato tuyo.
+
 ## Instalar
 
 Requisitos: macOS 14 (Sonoma) o más nuevo, en Apple Silicon o Intel, y Python de Apple (viene con las herramientas de línea de comandos; si faltan, Aligera ofrece instalarlas).
@@ -40,6 +44,12 @@ Requisitos: macOS 14 (Sonoma) o más nuevo, en Apple Silicon o Intel, y Python d
 5. Opcional: en «Más detalle → Claude», pon tu clave de API de Claude para que opine en los casos dudosos. Sin clave, Aligera funciona igual con sus reglas.
 
 La clave se guarda en `clave-api`, con permisos solo para tu usuario, y **nunca va al repositorio** (está en `.gitignore`).
+
+### Versiones nuevas
+
+Una vez al mes, Aligera mira en GitHub si hay una versión nueva. Si la hay, el panel lo avisa con un botón para descargarla y el chip de la barra muestra una flecha (↑). Aligera no descarga ni instala nada por su cuenta.
+
+En el menú «…» del panel puedes buscar en el momento («Buscar versiones nuevas ahora») o apagar la búsqueda mensual.
 
 Cuando instalas una versión nueva de la app, el vigilante se actualiza solo al abrirla. Tus ajustes (`config.json`) no se tocan.
 
