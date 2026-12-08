@@ -29,10 +29,19 @@ let etiquetaServicio = "local.vigilante-ram"
 
 // ------------------------------------------------------------------ lectura
 
+/// La memoria como la muestra el Monitor de Actividad (la misma cuenta que vigilante.py).
 struct Memoria {
-    var librePct: Int
-    var nivel: Int
+    var totalMB: Double
+    var usadaMB: Double      // «Memoria usada»: todo menos la caché de archivos y lo libre
+    var appMB: Double
+    var fijaMB: Double
+    var comprimidaMB: Double
+    var cacheMB: Double
     var swapMB: Double
+    var nivel: Int
+    var usadaPct: Int { totalMB > 0 ? Int((100 * usadaMB / totalMB).rounded()) : 0 }
+    var librePct: Int { max(0, 100 - usadaPct) }
+    var disponibleMB: Double { max(0, totalMB - usadaMB) }
 }
 
 func enteroDelSistema(_ nombre: String) -> Int? {
@@ -44,10 +53,35 @@ func enteroDelSistema(_ nombre: String) -> Int? {
 func leerMemoria() -> Memoria {
     var swap = xsw_usage()
     var tam = MemoryLayout<xsw_usage>.size
-    let ok = sysctlbyname("vm.swapusage", &swap, &tam, nil, 0) == 0
-    return Memoria(librePct: enteroDelSistema("kern.memorystatus_level") ?? 100,
-                   nivel: enteroDelSistema("kern.memorystatus_vm_pressure_level") ?? 1,
-                   swapMB: ok ? Double(swap.xsu_used) / 1_048_576 : 0)
+    let haySwap = sysctlbyname("vm.swapusage", &swap, &tam, nil, 0) == 0
+    var totalBytes: UInt64 = 0
+    var tamTotal = MemoryLayout<UInt64>.size
+    sysctlbyname("hw.memsize", &totalBytes, &tamTotal, nil, 0)
+
+    var info = vm_statistics64()
+    var cuenta = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size)
+    let leido = withUnsafeMutablePointer(to: &info) {
+        $0.withMemoryRebound(to: integer_t.self, capacity: Int(cuenta)) {
+            host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &cuenta)
+        }
+    } == KERN_SUCCESS
+    let aMB = Double(vm_kernel_page_size) / 1_048_576
+    let total = Double(totalBytes) / 1_048_576
+    guard leido else {
+        return Memoria(totalMB: total, usadaMB: 0, appMB: 0, fijaMB: 0, comprimidaMB: 0, cacheMB: 0,
+                       swapMB: 0, nivel: 1)
+    }
+    let purgable = Double(info.purgeable_count)
+    let cache = (Double(info.external_page_count) + purgable) * aMB
+    let libres = max(0, Double(info.free_count) - Double(info.speculative_count)) * aMB   // «Pages free» de vm_stat
+    return Memoria(totalMB: total,
+                   usadaMB: max(0, total - cache - libres),
+                   appMB: max(0, Double(info.internal_page_count) - purgable) * aMB,
+                   fijaMB: Double(info.wire_count) * aMB,
+                   comprimidaMB: Double(info.compressor_page_count) * aMB,
+                   cacheMB: cache,
+                   swapMB: haySwap ? Double(swap.xsu_used) / 1_048_576 : 0,
+                   nivel: enteroDelSistema("kern.memorystatus_vm_pressure_level") ?? 1)
 }
 
 func leerJSON(_ url: URL) -> [String: Any] {
@@ -64,9 +98,9 @@ func numero(_ dic: [String: Any], _ clave: String, _ porDefecto: Double) -> Doub
 func hayPresion(_ m: Memoria) -> Bool {
     let c = leerJSON(rutaAjustes)
     if m.nivel >= 2 { return true }
-    if Double(m.librePct) < numero(c, "umbral_libre_pct", 25) { return true }
+    if Double(m.librePct) < numero(c, "umbral_libre_pct", 10) { return true }
     return m.swapMB > numero(c, "umbral_swap_mb", 2500)
-        && Double(m.librePct) < numero(c, "umbral_libre_con_swap_pct", 45)
+        && Double(m.librePct) < numero(c, "umbral_libre_con_swap_pct", 25)
 }
 
 func pausadoHasta() -> Date? {
@@ -129,6 +163,7 @@ struct Ocupa: Codable, Identifiable {
     var nombre: String
     var mb: Double
     var nota: String
+    var pct: Double
     var id: String { nombre }
 }
 
@@ -326,8 +361,7 @@ struct Panel: View {
         if !m.encendido { return "El vigilante está apagado: no cerrará nada hasta que lo enciendas." }
         if m.pausa != nil { return "En pausa: mira la memoria, pero no cierra nada." }
         if m.presion {
-            let extra = m.memoria.swapMB > 1000
-                ? " La Mac usa \(tamano(m.memoria.swapMB)) de disco como memoria extra, y eso la vuelve lenta." : ""
+            let extra = m.memoria.swapMB > 1000 ? " Parte ya está en el disco, y eso vuelve lenta la Mac." : ""
             return "Queda poca memoria. Estoy atento para cerrar lo que no uses." + extra
         }
         return "Hay memoria de sobra. No hace falta cerrar nada."
@@ -373,18 +407,45 @@ struct Panel: View {
     }
 
     var memoria: some View {
-        Tarjeta {
+        let mem = m.memoria
+        return Tarjeta {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text("\(m.memoria.librePct) %").font(.system(size: 30, weight: .bold, design: .rounded))
-                Text("de memoria disponible").font(.callout).foregroundStyle(.secondary)
+                Text(tamano(mem.usadaMB)).font(.system(size: 30, weight: .bold, design: .rounded))
+                Text("usados de \(Int((mem.totalMB / 1024).rounded())) GB").font(.callout).foregroundStyle(.secondary)
                 Spacer()
+                Text("\(mem.usadaPct) %").font(.system(size: 15, weight: .semibold, design: .rounded)).foregroundStyle(color)
             }
-            Barra(parte: Double(m.memoria.librePct) / 100, color: color, alto: 10)
-            if let total = m.datos?.total_gb, total > 0 {
-                Text("Unos \(tamano(total * 1024 * Double(m.memoria.librePct) / 100)) libres de \(Int(total.rounded())) GB")
-                    .font(.caption).foregroundStyle(.secondary)
+            // Barra por partes, como el Monitor de Actividad: apps, fija y comprimida.
+            GeometryReader { g in
+                let ancho = g.size.width
+                let parte = { (mb: Double) in max(0, ancho * mb / max(mem.totalMB, 1)) }
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.primary.opacity(0.10))
+                    HStack(spacing: 1) {
+                        Rectangle().fill(Color.blue).frame(width: parte(mem.appMB))
+                        Rectangle().fill(Color.orange).frame(width: parte(mem.fijaMB))
+                        Rectangle().fill(Color.yellow).frame(width: parte(mem.comprimidaMB))
+                    }
+                    .clipShape(Capsule())
+                }
             }
+            .frame(height: 10)
+            HStack(spacing: 10) {
+                leyenda(.blue, "Apps", mem.appMB)
+                leyenda(.orange, "Sistema", mem.fijaMB)
+                leyenda(.yellow, "Comprimida", mem.comprimidaMB)
+            }
+            Text("Libre de verdad: \(tamano(mem.disponibleMB))  ·  En disco (swap): \(tamano(mem.swapMB))")
+                .font(.caption).foregroundStyle(.secondary)
             Text(explicacion).font(.callout).fixedSize(horizontal: false, vertical: true)
+        }
+        .help("Las mismas cifras que el Monitor de Actividad, pestaña Memoria.")
+    }
+
+    func leyenda(_ color: Color, _ nombre: String, _ mb: Double) -> some View {
+        HStack(spacing: 4) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text("\(nombre) \(tamano(mb))").font(.caption).foregroundStyle(.secondary).lineLimit(1)
         }
     }
 
@@ -456,21 +517,23 @@ struct Panel: View {
     }
 
     func tarjetaOcupan(_ filas: [Ocupa]) -> some View {
-        let mayor = max(filas.map(\.mb).max() ?? 1, 1)
-        return Tarjeta(titulo: "Lo que más ocupa") {
+        let mayor = max(filas.map(\.pct).max() ?? 1, 1)
+        return Tarjeta(titulo: "Quién carga más la memoria") {
             ForEach(filas) { fila in
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(fila.nombre).font(.system(size: 12.5, weight: .medium)).lineLimit(1)
                         Text(fila.nota).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         Spacer(minLength: 4)
-                        Text(tamano(fila.mb)).font(.system(size: 12, design: .rounded)).monospacedDigit()
+                        Text(fila.pct < 1 ? "<1 %" : "\(Int(fila.pct)) %")
+                            .font(.system(size: 12, design: .rounded)).monospacedDigit()
                     }
-                    Barra(parte: fila.mb / mayor,
+                    Barra(parte: fila.pct / mayor,
                           color: fila.nota.hasPrefix("sin usar") ? .orange : Color.accentColor.opacity(0.75), alto: 4)
                 }
+                .help("Pide \(tamano(fila.mb)) (la columna Memoria del Monitor de Actividad, sumando sus procesos).")
             }
-            Text("Cuenta también la memoria comprimida y la que está en disco; por eso puede sumar más que la RAM de la Mac.")
+            Text("Parte de toda la memoria que piden los programas abiertos. No va en GB porque la Mac comprime esa memoria y manda parte al disco.")
                 .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -659,9 +722,9 @@ final class Icono: NSObject, NSApplicationDelegate {
         boton.image = imagen
         boton.imagePosition = .imageLeading
         boton.attributedTitle = NSAttributedString(
-            string: " \(m.librePct) %",
+            string: " \(m.usadaPct) %",
             attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: modelo.presion ? .semibold : .regular)])
-        boton.toolTip = "Aligera: \(m.librePct) % de memoria disponible"
+        boton.toolTip = "Aligera: \(m.usadaPct) % de memoria usada (\(tamano(m.usadaMB)) de \(Int((m.totalMB / 1024).rounded())) GB)"
             + (modelo.presion ? ", memoria justa" : "") + (modelo.pausa != nil ? " (en pausa)" : "")
     }
 }

@@ -1,7 +1,7 @@
 {
-  "umbral_libre_pct": 25,
+  "umbral_libre_pct": 10,
   "umbral_swap_mb": 2500,
-  "umbral_libre_con_swap_pct": 45,
+  "umbral_libre_con_swap_pct": 25,
   "minutos_entre_revisiones": 3,
   "reglas": {
     "gradle": true,

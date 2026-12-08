@@ -196,10 +196,31 @@ class Lectores(unittest.TestCase):
         c = cfg()
         self.assertFalse(v.hay_presion(MEM_BIEN, c))
         self.assertTrue(v.hay_presion({"nivel_presion": 2, "libre_pct": 70, "swap_mb": 0}, c))
-        self.assertTrue(v.hay_presion({"nivel_presion": 1, "libre_pct": 24, "swap_mb": 0}, c))
-        self.assertTrue(v.hay_presion({"nivel_presion": 1, "libre_pct": 40, "swap_mb": 2600}, c))
-        self.assertFalse(v.hay_presion({"nivel_presion": 1, "libre_pct": 50, "swap_mb": 2600}, c))  # swap viejo, hay memoria
-        self.assertFalse(v.hay_presion({"nivel_presion": 1, "libre_pct": 40, "swap_mb": 500}, c))
+        self.assertTrue(v.hay_presion({"nivel_presion": 1, "libre_pct": 9, "swap_mb": 0}, c))
+        self.assertTrue(v.hay_presion({"nivel_presion": 1, "libre_pct": 20, "swap_mb": 2600}, c))
+        self.assertFalse(v.hay_presion({"nivel_presion": 1, "libre_pct": 30, "swap_mb": 2600}, c))  # swap viejo, hay memoria
+        self.assertFalse(v.hay_presion({"nivel_presion": 1, "libre_pct": 20, "swap_mb": 500}, c))
+
+    def test_memoria_como_el_monitor_de_actividad(self):
+        # Datos reales de esta Mac el 2026-12-07; el Monitor de Actividad mostraba unos 14 GB usados de 16.
+        vm_stat = """Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                     5741.
+Pages active:                                 176953.
+Pages inactive:                               161349.
+Pages wired down:                             271716.
+Pages purgeable:                                   4.
+"Translation faults":                      580386179.
+File-backed pages:                            119539.
+Anonymous pages:                              233510.
+Pages stored in compressor:                   838441.
+Pages occupied by compressor:                 363766.
+"""
+        m = v.interpretar_vm_stat(vm_stat, 17179869184)
+        self.assertEqual((m["total_mb"], m["app_mb"], m["fija_mb"], m["comprimida_mb"], m["cache_mb"]),
+                         (16384, 3649, 4246, 5684, 1868))
+        self.assertEqual(m["usada_mb"], 14426)          # 14,1 GB: total menos caché y menos lo libre
+        self.assertEqual(m["libre_pct"], 12)            # y no el 35 % que daba el indicador anterior
+        self.assertEqual(v.interpretar_vm_stat("", 0)["libre_pct"], 100)
 
 
 # -------------------------------------------------------------------- reglas
@@ -585,6 +606,7 @@ class Panel(unittest.TestCase):
                 app("Claude", "com.anthropic.claudefordesktop", 30)]
         estado = {"ultimo_frente": {"notion.id": AHORA - 95 * 60}}
         filas = v.lo_que_ocupa(procesos, apps, estado, cfg(), AHORA, cuantos=10)
+        self.assertEqual(filas[0]["pct"], 47)   # 8387 de los 17 687 MB que piden todos
         self.assertEqual([(f["nombre"], f["mb"], f["nota"]) for f in filas], [
             ("Emulador de Android", 8387, "encendido"),
             ("Ayudantes de Gradle", 2700, "en segundo plano"),

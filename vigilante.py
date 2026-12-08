@@ -43,9 +43,11 @@ RUTA_CLAVE = DIR / "clave-api"
 CONFIG_BASE = {
     # Hay presión si: macOS la marca (nivel 2 o 4), o la memoria disponible
     # baja de umbral_libre_pct, o hay mucho swap y poca memoria disponible.
-    "umbral_libre_pct": 25,
+    # «Disponible» es lo que el Monitor de Actividad no cuenta como usado
+    # (libre + caché de archivos), en porcentaje de la RAM.
+    "umbral_libre_pct": 10,
     "umbral_swap_mb": 2500,
-    "umbral_libre_con_swap_pct": 45,
+    "umbral_libre_con_swap_pct": 25,
     # Con presión sostenida, la revisión completa se repite como mucho cada tanto.
     "minutos_entre_revisiones": 3,
     "reglas": {"gradle": True, "simulador": True},
@@ -212,6 +214,34 @@ def interpretar_lsappinfo(texto):
         if m:
             actual["tipo"] = m.group(1)
     return [a for a in apps if a["pid"]]
+
+
+def interpretar_vm_stat(texto, total_bytes):
+    """Memoria como la muestra el Monitor de Actividad, a partir de `vm_stat`.
+
+    Usada = todo menos la caché de archivos y lo libre, que es el número «Memoria usada»
+    del Monitor de Actividad. Apps, fija (wired) y comprimida son su desglose.
+    """
+    m = re.search(r"page size of (\d+) bytes", texto)
+    pagina = int(m.group(1)) if m else 16384
+
+    def paginas(nombre):
+        m = re.search(r"^\"?%s\"?:\s+(\d+)" % re.escape(nombre), texto, re.M)
+        return int(m.group(1)) if m else 0
+
+    a_mb = pagina / 1048576
+    purgable = paginas("Pages purgeable")
+    app = max(0, paginas("Anonymous pages") - purgable) * a_mb
+    fija = paginas("Pages wired down") * a_mb
+    comprimida = paginas("Pages occupied by compressor") * a_mb
+    total = total_bytes / 1048576
+    cache = (paginas("File-backed pages") + purgable) * a_mb
+    usada = max(0, total - cache - paginas("Pages free") * a_mb)
+    return {
+        "total_mb": round(total), "usada_mb": round(usada), "app_mb": round(app), "fija_mb": round(fija),
+        "comprimida_mb": round(comprimida), "cache_mb": round(cache),
+        "libre_pct": max(0, min(100, round(100 * (total - usada) / total))) if total else 100,
+    }
 
 
 def interpretar_swap(texto):
@@ -394,10 +424,14 @@ def armar_candidatos(procesos, apps, estado, cfg, ahora, ya_atendidos=()):
 
 
 def contexto_para_claude(procesos, apps, mem, inactividad_min=None):
-    chats = [p for p in procesos.values() if CHAT_DE_CLAUDE.search(p["comando"])]
+    chats = [p for p in procesos.values() if CHAT_DE_CLAUDE.search(p["comando"]) and p["mem_mb"] >= 100]
     frente = next((a["nombre"] for a in apps if a["al_frente"]), None)
     return {
         "memoria_disponible_pct": mem["libre_pct"],
+        "memoria_usada_mb": mem.get("usada_mb"),
+        "memoria_total_mb": mem.get("total_mb"),
+        # Suma de lo que piden todos los programas. Supera la RAM porque macOS comprime y usa disco.
+        "memoria_pedida_por_todos_mb": round(sum(p["mem_mb"] for p in procesos.values())),
         "swap_usado_mb": round(mem["swap_mb"]),
         "nivel_presion_macos": mem["nivel_presion"],
         "app_al_frente": frente,
@@ -411,7 +445,7 @@ def contexto_para_claude(procesos, apps, mem, inactividad_min=None):
 
 INSTRUCCIONES = """Eres el criterio de un vigilante de memoria que corre en la MacBook de una persona (16 GB de RAM). La Mac está bajo presión de memoria ahora mismo. Las reglas automáticas ya cerraron lo que era seguro sin duda (ayudantes de compilación inactivos, simuladores sin uso) y no alcanzó.
 
-Recibes una lista de candidatos: apps con ventana y procesos de fondo que ocupan mucha memoria y que no están al frente. De cada uno ves su nombre, cuánta memoria ocupa, cuánta CPU usa ahora, cuántos minutos lleva sin estar al frente y cuánto lleva abierto. Decide para cada candidato una acción:
+Recibes una lista de candidatos: apps con ventana y procesos de fondo que piden mucha memoria y que no están al frente. De cada uno ves su nombre, cuánta memoria pide (su huella, como la columna Memoria del Monitor de Actividad: cuenta la comprimida a tamaño completo, así que la suma de todos supera la RAM), cuánta CPU usa ahora, cuántos minutos lleva sin estar al frente y cuánto lleva abierto. Decide para cada candidato una acción:
 
 - "cerrar": la persona claramente ya no lo usa y reabrirlo cuesta poco. El vigilante lo cierra con el cierre normal de macOS, el mismo de Cmd+Q, así que una app con cambios sin guardar pregunta antes de cerrarse. Solo se aplica a apps; si lo eliges para un proceso de fondo, el vigilante solo avisa.
 - "avisar": probablemente sobra, pero cerrarlo podría interrumpir algo (una descarga, una compilación, un servidor de desarrollo, una llamada, una reproducción, trabajo a medias). La persona recibe una notificación y decide.
@@ -604,11 +638,10 @@ class Sistema:
                 return int(self.correr(["/usr/sbin/sysctl", "-n", nombre]).strip())
             except ValueError:
                 return por_defecto
-        return {
-            "nivel_presion": numero("kern.memorystatus_vm_pressure_level", 1),
-            "libre_pct": numero("kern.memorystatus_level", 100),
-            "swap_mb": interpretar_swap(self.correr(["/usr/sbin/sysctl", "-n", "vm.swapusage"])),
-        }
+        mem = interpretar_vm_stat(self.correr(["/usr/bin/vm_stat"]), numero("hw.memsize", 0))
+        mem["nivel_presion"] = numero("kern.memorystatus_vm_pressure_level", 1)
+        mem["swap_mb"] = interpretar_swap(self.correr(["/usr/sbin/sysctl", "-n", "vm.swapusage"]))
+        return mem
 
     def total_gb(self):
         try:
@@ -936,14 +969,18 @@ def lo_que_ocupa(procesos, apps, estado, cfg, ahora, cuantos=6):
             grupo, nota = nombre_corto(c), "en segundo plano"
         g = grupos.setdefault(grupo, {"nombre": grupo, "mb": 0.0, "nota": nota, "n": 0})
         g["mb"] += p["mem_mb"]
-        g["n"] += 1 if (grupo != "Chats de Claude Code" or CHAT_DE_CLAUDE.search(c)) else 0
+        g["n"] += 1 if (grupo != "Chats de Claude Code" or p["mem_mb"] >= 100) else 0
     for g in grupos.values():
         if g["nombre"] == "Chats de Claude Code":
             g["nota"] = "%d abierto%s" % (g["n"], "" if g["n"] == 1 else "s")
         filas.append({"nombre": g["nombre"], "mb": g["mb"], "nota": g["nota"]})
     filas = [f for f in filas if f["mb"] >= 100]
     filas.sort(key=lambda f: -f["mb"])
-    return [{"nombre": f["nombre"], "mb": round(f["mb"]), "nota": f["nota"]} for f in filas[:cuantos]]
+    # `pct`: parte de toda la memoria que piden los programas. La suma en GB supera la RAM
+    # (macOS comprime y manda a disco), así que el porcentaje dice mejor quién carga la Mac.
+    pedido = sum(p["mem_mb"] for p in procesos.values()) or 1
+    return [{"nombre": f["nombre"], "mb": round(f["mb"]), "nota": f["nota"],
+             "pct": round(100 * f["mb"] / pedido)} for f in filas[:cuantos]]
 
 
 def hechos_del_registro(texto, cuantos=4):
@@ -1073,7 +1110,7 @@ def principal(argv):
             registro = ""
         print(json.dumps({
             "libre_pct": mem["libre_pct"], "swap_mb": round(mem["swap_mb"]), "nivel": mem["nivel_presion"],
-            "total_gb": round(sis.total_gb(), 1), "presion": hay_presion(mem, cfg),
+            "total_gb": round(sis.total_gb(), 1), "presion": hay_presion(mem, cfg), "memoria": mem,
             "credencial": hay_credencial(), "consulta": cfg["claude"]["activo"],
             "cierre": cfg["claude"]["puede_cerrar_apps"], "avisos": cfg["notificaciones"],
             "ocupan": lo_que_ocupa(sis.procesos(con_cpu=False), apps, estado, cfg, sis.ahora()),
