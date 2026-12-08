@@ -19,6 +19,7 @@ JBR = "/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin/java"
 GRADLE = JBR + " -Xmx2g -cp /Users/x/.gradle/lib/gradle-daemon-main-8.9.jar org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.9"
 KOTLIN = JBR + " -Dkotlin.daemon.jvm.options=x org.jetbrains.kotlin.daemon.KotlinCompileDaemon"
 UDID = "0A4A8DC7-017A-40C7-AD9A-C5C449EA4B63"
+OTRO_UDID = "F9E770AD-949F-4008-9166-42AA57246C1E"
 LAUNCHD_SIM = "launchd_sim /Users/x/Library/Developer/CoreSimulator/Devices/%s/data/var/run/launchd_bootstrap.plist" % UDID
 
 
@@ -65,6 +66,9 @@ class SistemaFalso:
 
     def procesos(self):
         self.llamadas.append(("procesos",))
+        return self._procesos
+
+    def procesos_ligeros(self):
         return self._procesos
 
     def apps(self):
@@ -287,6 +291,66 @@ class ReglaSimulador(unittest.TestCase):
         self.assertEqual(v.regla_simulador(self.procesos(cpu_app=40.0), self.SIMS, {}, cfg(), AHORA), [])
         self.assertEqual(v.regla_simulador(self.procesos(minutos=6), self.SIMS, {}, cfg(), AHORA), [])
 
+    # --- Pedido del usuario el 2026-12-07: «haz que Aligera apague sola los simuladores sin uso».
+
+    def test_dice_en_que_simulador_corren_las_pruebas(self):
+        runner = "/Users/x/Library/Developer/CoreSimulator/Devices/%s/data/Containers/Bundle/Application/B/FinanzasUITests-Runner.app/FinanzasUITests-Runner" % OTRO_UDID
+        destino = "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test -scheme Finanzas -destination platform=iOS Simulator,id=%s" % UDID.lower()
+        self.assertEqual(v.simuladores_con_pruebas([runner]), ({OTRO_UDID}, False))
+        self.assertEqual(v.simuladores_con_pruebas([destino]), ({UDID}, False))
+        self.assertEqual(v.simuladores_con_pruebas(["/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test -scheme Finanzas"]), (set(), True))
+        self.assertEqual(v.simuladores_con_pruebas(["/usr/bin/python3 server.py"]), (set(), False))
+
+    def test_las_pruebas_en_otro_simulador_no_protegen_a_este(self):
+        runner = "/Users/x/Library/Developer/CoreSimulator/Devices/%s/data/Containers/Bundle/Application/B/FinanzasUITests-Runner.app/FinanzasUITests-Runner" % OTRO_UDID
+        destino = "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test -destination platform=iOS Simulator,id=%s" % OTRO_UDID
+        acciones = v.regla_simulador(self.procesos(extra=[proc(900, runner), proc(901, destino)]), self.SIMS, {}, cfg(), AHORA)
+        self.assertEqual([a["udid"] for a in acciones], [UDID])
+
+    def test_las_pruebas_en_este_simulador_lo_protegen(self):
+        destino = "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test -destination platform=iOS Simulator,id=%s" % UDID
+        self.assertEqual(v.regla_simulador(self.procesos(extra=[proc(900, destino)]), self.SIMS, {}, cfg(), AHORA), [])
+        # y unas pruebas suyas de hace poco también (la pausa entre dos corridas)
+        estado = {"sim_ultima_prueba": {UDID: AHORA - 5 * 60}}
+        self.assertEqual(v.regla_simulador(self.procesos(), self.SIMS, estado, cfg(), AHORA), [])
+
+    def test_cuenta_el_tiempo_sin_uso_no_el_tiempo_encendido(self):
+        estado = {"sim_ultimo_uso": {UDID: AHORA - 10 * 60}}   # encendido hace 90 min, pero usado hace 10
+        self.assertEqual(v.regla_simulador(self.procesos(), self.SIMS, estado, cfg(), AHORA), [])
+        estado = {"sim_ultimo_uso": {UDID: AHORA - 20 * 60}}
+        acciones = v.regla_simulador(self.procesos(), self.SIMS, estado, cfg(), AHORA)
+        self.assertEqual(len(acciones), 1)
+        self.assertIn("sin usar desde hace 20 min", acciones[0]["motivo"])
+
+    def test_sin_falta_de_memoria_espera_mas(self):
+        reciente = {"sim_ultimo_uso": {UDID: AHORA - 20 * 60}}
+        viejo = {"sim_ultimo_uso": {UDID: AHORA - 35 * 60}}
+        self.assertEqual(v.regla_simulador(self.procesos(), self.SIMS, reciente, cfg(), AHORA, presion=False), [])
+        self.assertEqual(len(v.regla_simulador(self.procesos(), self.SIMS, viejo, cfg(), AHORA, presion=False)), 1)
+        self.assertEqual(v.regla_simulador(self.procesos(), self.SIMS, viejo, cfg(simulador_sin_presion=False), AHORA, presion=False), [])
+
+    def test_anota_cuando_se_usa_cada_simulador(self):
+        estado = {}
+        v.registrar_uso_simuladores(self.procesos(), self.SIMS, estado, cfg(), AHORA - 600, False, set())
+        self.assertEqual(estado["sim_ultimo_uso"], {UDID: AHORA - 600})        # visto por primera vez
+        v.registrar_uso_simuladores(self.procesos(), self.SIMS, estado, cfg(), AHORA, False, set())
+        self.assertEqual(estado["sim_ultimo_uso"], {UDID: AHORA - 600})        # quieto: no cuenta como uso
+        v.registrar_uso_simuladores(self.procesos(cpu_app=40.0), self.SIMS, estado, cfg(), AHORA, False, set())
+        self.assertEqual(estado["sim_ultimo_uso"], {UDID: AHORA})              # trabajando
+        v.registrar_uso_simuladores(self.procesos(), self.SIMS, estado, cfg(), AHORA + 60, True, set())
+        self.assertEqual(estado["sim_ultimo_uso"], {UDID: AHORA + 60})         # Simulador al frente
+        v.registrar_uso_simuladores(self.procesos(), self.SIMS, estado, cfg(), AHORA + 120, False, {UDID})
+        self.assertEqual(estado["sim_ultima_prueba"], {UDID: AHORA + 120})     # con pruebas
+        v.registrar_uso_simuladores(self.procesos(), [], estado, cfg(), AHORA + 180, False, set())
+        self.assertEqual((estado["sim_ultimo_uso"], estado["sim_ultima_prueba"]), ({}, {}))  # ya apagado
+
+    def test_ps_ligero(self):
+        texto = ("  100     1    01:30:00   0,4  20480 launchd_sim /x/Devices/%s/data/var/run/launchd_bootstrap.plist\n" % UDID
+                 + "  101   100       12:00  12.5 102400 /x/Finanzas.app/Finanzas -arg\n")
+        procesos = v.interpretar_ps_ligero(texto)
+        self.assertEqual((procesos[100]["minutos"], procesos[100]["cpu"], procesos[100]["mem_mb"]), (90, 0.4, 20.0))
+        self.assertEqual((procesos[101]["comando"], procesos[101]["cpu"]), ("/x/Finanzas.app/Finanzas -arg", 12.5))
+
 
 # ---------------------------------------------------------------- candidatos
 
@@ -462,6 +526,26 @@ class Ciclo(unittest.TestCase):
         self.assertFalse(informe["revisado"])
         self.assertEqual(estado["ultimo_frente"]["com.apple.Safari"], AHORA)   # pero sí anota el frente
         self.assertEqual(estado["ultimo_frente"]["notion.id"], AHORA - 95 * 60)
+
+    def test_sin_presion_apaga_el_simulador_que_lleva_rato_sin_uso(self):
+        sims = [{"udid": UDID, "nombre": "iPad Air"}]
+        procesos = tabla(proc(100, LAUNCHD_SIM, 20, 0.0, 90),
+                         proc(102, "/Users/x/Library/Developer/CoreSimulator/Devices/%s/data/Containers/Bundle/Application/A/P.app/P" % UDID, 900, 0.1, 90, ppid=100))
+        sis = SistemaFalso([MEM_BIEN], procesos, [], sims)
+        estado = {"sim_ultimo_uso": {UDID: AHORA - 40 * 60}}
+        informe = v.ciclo(sis, cfg(), estado, crear=self.nunca)
+        self.assertEqual(sis.hizo("apagar_simulador"), [("apagar_simulador", UDID)])
+        self.assertTrue(informe["revisado"])
+        self.assertNotIn(("procesos",), sis.llamadas)   # sin presión no se pagan las dos muestras de top
+        # usado hace 10 minutos: lo deja
+        sis = SistemaFalso([MEM_BIEN], procesos, [], sims)
+        informe = v.ciclo(sis, cfg(), {"sim_ultimo_uso": {UDID: AHORA - 10 * 60}}, crear=self.nunca)
+        self.assertEqual(sis.hizo("apagar_simulador"), [])
+        self.assertFalse(informe["revisado"])
+        # en pausa: tampoco
+        sis = SistemaFalso([MEM_BIEN], procesos, [], sims)
+        v.ciclo(sis, cfg(), {"sim_ultimo_uso": {UDID: AHORA - 40 * 60}, "pausado_hasta": AHORA + 60}, crear=self.nunca)
+        self.assertEqual(sis.hizo("apagar_simulador"), [])
 
     def test_cada_revision_anota_si_hay_pruebas_o_compilacion(self):
         sis, estado = self.escena([MEM_BIEN])

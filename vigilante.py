@@ -55,7 +55,12 @@ CONFIG_BASE = {
     "reglas": {"gradle": True, "simulador": True},
     "gradle_min_minutos": 10,
     "gradle_max_cpu": 2.0,
+    # Con poca memoria, un simulador se apaga tras estos minutos sin uso.
     "simulador_min_minutos": 15,
+    # Sin falta de memoria también se apagan los simuladores sin uso, tras más rato
+    # (pedido del usuario el 2026-12-07: «haz que Aligera apague sola los simuladores sin uso»).
+    "simulador_sin_presion": True,
+    "simulador_minutos_sin_uso": 30,
     "simulador_max_cpu": 5.0,
     "simulador_minutos_sin_frente": 15,
     # Minutos desde la última prueba o compilación vista, para no apagar nada
@@ -98,6 +103,9 @@ DEMONIO_GRADLE = re.compile(r"org\.gradle\.launcher\.daemon|GradleDaemon")
 DEMONIO_KOTLIN = re.compile(r"KotlinCompileDaemon|kotlin\.daemon")
 RUTA_APP = re.compile(r"^(/.+?\.app)/Contents/")
 ES_SIMULADOR = re.compile(r"^(\S*/)?launchd_sim\s")   # el proceso raíz de cada simulador encendido
+# Dónde corren unas pruebas: la ruta del simulador (…/Devices/<UDID>/…) o el destino de xcodebuild (id=<UDID>).
+UDID_EN_RUTA = re.compile(r"/Devices/([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})/")
+UDID_EN_DESTINO = re.compile(r"\bid=([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})")
 CHAT_DE_CLAUDE = re.compile(r"/claude\.app/Contents/MacOS/claude(\s|$)")
 DE_CLAUDE = re.compile(r"/claude\.app/|/Claude\.app/")
 RUTAS_DEL_SISTEMA = ("/System/", "/usr/libexec/", "/usr/sbin/", "/usr/bin/", "/sbin/", "/bin/", "/Library/Apple/")
@@ -172,6 +180,29 @@ def interpretar_ps(texto):
         procesos[int(partes[0])] = {
             "pid": int(partes[0]), "ppid": int(partes[1]), "minutos": minutos,
             "comando": partes[3], "mem_mb": 0.0, "cpu": 0.0,
+        }
+    return procesos
+
+
+def interpretar_ps_ligero(texto):
+    """Salida de `ps -axo pid=,ppid=,etime=,pcpu=,rss=,command=`: una sola pasada, barata.
+
+    La CPU es la media reciente que da ps y la memoria, la residente: bastan para saber
+    si un simulador está haciendo algo, cada minuto, sin pagar las dos muestras de top.
+    """
+    procesos = {}
+    for linea in texto.splitlines():
+        partes = linea.split(None, 5)
+        if len(partes) < 6 or not partes[0].isdigit():
+            continue
+        try:
+            minutos = etime_a_minutos(partes[2])
+            cpu, rss = float(partes[3].replace(",", ".")), int(partes[4])
+        except ValueError:
+            continue
+        procesos[int(partes[0])] = {
+            "pid": int(partes[0]), "ppid": int(partes[1]), "minutos": minutos,
+            "comando": partes[5], "mem_mb": rss / 1024, "cpu": cpu,
         }
     return procesos
 
@@ -334,32 +365,93 @@ def regla_gradle(procesos, cfg, estado=None, ahora=0):
     return acciones
 
 
-def regla_simulador(procesos, simuladores, estado, cfg, ahora):
-    """Simuladores de iOS encendidos que nadie está usando."""
+def simuladores_con_pruebas(comandos):
+    """De las órdenes de prueba o compilación en curso: en qué simuladores corren,
+    y si alguna no dice dónde (entonces cualquiera puede estar en uso)."""
+    usados, sin_destino = set(), False
+    for comando in comandos:
+        if not PRUEBAS_EN_CURSO.search(comando):
+            continue
+        m = UDID_EN_RUTA.search(comando) or UDID_EN_DESTINO.search(comando)
+        if m:
+            usados.add(m.group(1).upper())
+        else:
+            sin_destino = True
+    return usados, sin_destino
+
+
+def arbol_de_simulador(procesos, udid):
+    """El proceso raíz de un simulador y la CPU y memoria de todo lo que corre dentro."""
+    raiz = next((p for p in procesos.values()
+                 if ES_SIMULADOR.search(p["comando"]) and udid.upper() in p["comando"].upper()), None)
+    if raiz is None:
+        return None, 0.0, 0.0
+    pids = [raiz["pid"]] + descendientes(procesos, raiz["pid"])
+    return raiz, sum(procesos[x]["cpu"] for x in pids), sum(procesos[x]["mem_mb"] for x in pids)
+
+
+def registrar_uso_simuladores(procesos, simuladores, estado, cfg, ahora, frente_simulador, con_pruebas):
+    """Cada minuto: anota la última vez que se usó cada simulador encendido.
+
+    Cuenta como uso: tener pruebas, estar haciendo algo (CPU), tener el Simulador al
+    frente, o acabar de verse encendido por primera vez.
+    """
+    uso = estado.setdefault("sim_ultimo_uso", {})
+    pruebas = estado.setdefault("sim_ultima_prueba", {})
+    encendidos = set()
+    for sim in simuladores:
+        udid = sim["udid"].upper()
+        encendidos.add(udid)
+        _, cpu, _ = arbol_de_simulador(procesos, udid)
+        if udid in con_pruebas:
+            pruebas[udid] = ahora
+        if udid not in uso or frente_simulador or udid in con_pruebas or cpu > cfg["simulador_max_cpu"]:
+            uso[udid] = ahora
+    for mapa in (uso, pruebas):
+        for udid in [u for u in mapa if u not in encendidos]:
+            del mapa[udid]
+
+
+def regla_simulador(procesos, simuladores, estado, cfg, ahora, presion=True):
+    """Simuladores de iOS encendidos que nadie está usando.
+
+    Las pruebas solo protegen el simulador donde corren; si alguna no dice dónde,
+    protegen a todos. Con poca memoria se apagan tras `simulador_min_minutos` sin uso;
+    sin falta de memoria, tras `simulador_minutos_sin_uso`.
+    """
     if not cfg["reglas"].get("simulador") or not simuladores:
         return []
-    if any(PRUEBAS_EN_CURSO.search(p["comando"]) for p in procesos.values()):
-        return []  # hay pruebas o compilación de Xcode en curso
+    if not presion and not cfg.get("simulador_sin_presion"):
+        return []
+    con_pruebas, sin_destino = simuladores_con_pruebas(p["comando"] for p in procesos.values())
+    if sin_destino:
+        return []  # hay pruebas o una compilación de Xcode y no se sabe en qué simulador
     if (ahora - estado.get("ultima_prueba_ios", 0)) / 60 < cfg["simulador_minutos_sin_pruebas"]:
-        return []  # hubo pruebas hace poco: puede ser la pausa entre dos corridas
+        return []  # hubo pruebas sin destino conocido hace poco: puede ser la pausa entre dos corridas
     ultimo_frente = estado.get("ultimo_frente", {}).get("com.apple.iphonesimulator")
     if ultimo_frente and (ahora - ultimo_frente) / 60 < cfg["simulador_minutos_sin_frente"]:
         return []  # el usuario miró el Simulador hace poco
+    limite = cfg["simulador_min_minutos"] if presion else cfg["simulador_minutos_sin_uso"]
+    uso = estado.get("sim_ultimo_uso", {})
+    ultima_prueba = estado.get("sim_ultima_prueba", {})
     acciones = []
     for sim in simuladores:
-        raiz = next((p for p in procesos.values()
-                     if ES_SIMULADOR.search(p["comando"]) and sim["udid"] in p["comando"]), None)
-        if raiz is None or raiz["minutos"] < cfg["simulador_min_minutos"]:
+        udid = sim["udid"].upper()
+        if udid in con_pruebas:
             continue
-        pids = [raiz["pid"]] + descendientes(procesos, raiz["pid"])
-        cpu = sum(procesos[x]["cpu"] for x in pids)
-        mem = sum(procesos[x]["mem_mb"] for x in pids)
-        if cpu > cfg["simulador_max_cpu"]:
+        if (ahora - ultima_prueba.get(udid, 0)) / 60 < cfg["simulador_minutos_sin_pruebas"]:
+            continue  # tuvo pruebas hace poco
+        raiz, cpu, mem = arbol_de_simulador(procesos, udid)
+        if raiz is None or raiz["minutos"] < limite or cpu > cfg["simulador_max_cpu"]:
+            continue
+        ultimo = uso.get(udid)
+        sin_uso = (ahora - ultimo) / 60 if ultimo is not None else raiz["minutos"]
+        if sin_uso < limite:
             continue
         acciones.append({
             "tipo": "apagar_simulador", "udid": sim["udid"],
             "nombre": "Simulador «%s»" % sim["nombre"], "mem_mb": round(mem), "origen": "regla",
-            "motivo": "encendido hace %d min, sin pruebas y casi sin actividad" % raiz["minutos"],
+            "motivo": "sin usar desde hace %d min: sin pruebas y casi sin actividad" % sin_uso,
         })
     return acciones
 
@@ -662,6 +754,10 @@ class Sistema:
                 procesos[pid]["mem_mb"], procesos[pid]["cpu"] = mem, cpu
         return procesos
 
+    def procesos_ligeros(self):
+        """Una sola pasada de ps (CPU media y memoria residente). Para cada minuto."""
+        return interpretar_ps_ligero(self.correr(["/bin/ps", "-axo", "pid=,ppid=,etime=,pcpu=,rss=,command="]))
+
     def apps(self):
         return interpretar_lsappinfo(self.correr(["/usr/bin/lsappinfo", "list"]))
 
@@ -679,7 +775,8 @@ class Sistema:
         salida = self.correr(["/usr/bin/pgrep", "-fl",
                               "xcodebuild|xctest|XCTRunner|-Runner\\.app/|gradlew|GradleWrapperMain|GradleMain"])
         comandos = [linea.split(None, 1)[1] for linea in salida.splitlines() if " " in linea.strip()]
-        return {"pruebas_ios": any(PRUEBAS_EN_CURSO.search(c) for c in comandos),
+        pruebas = [c for c in comandos if PRUEBAS_EN_CURSO.search(c)]
+        return {"pruebas_ios": bool(pruebas), "comandos_pruebas": pruebas,
                 "gradle": any(CLIENTE_GRADLE.search(c) for c in comandos)}
 
     def sigue_vivo(self, pid):
@@ -776,18 +873,34 @@ def ciclo(sis, cfg, estado, simular=False, forzar=False, permitir_consulta=True,
     apps = sis.apps()
     registrar_frente(apps, estado, ahora)
     actividad = sis.actividad_de_desarrollo()
-    if actividad["pruebas_ios"]:
-        estado["ultima_prueba_ios"] = ahora
+    con_pruebas, sin_destino = simuladores_con_pruebas(actividad.get("comandos_pruebas") or [])
+    if actividad["pruebas_ios"] and (sin_destino or not con_pruebas):
+        estado["ultima_prueba_ios"] = ahora   # pruebas sin simulador conocido: protegen a todos
     if actividad["gradle"]:
         estado["ultima_compilacion_gradle"] = ahora
     mem = sis.memoria()
     informe["memoria"] = mem
     informe["presion"] = hay_presion(mem, cfg)
+
+    # Simuladores: cada minuto se anota cuál se usa (solo si hay alguno encendido).
+    sims, ligeros = [], {}
+    if cfg["reglas"].get("simulador"):
+        ligeros = sis.procesos_ligeros()
+        if any(ES_SIMULADOR.search(p["comando"]) for p in ligeros.values()):
+            sims = sis.simuladores()
+            frente = any(a["al_frente"] and a["bundle"] == "com.apple.iphonesimulator" for a in apps)
+            registrar_uso_simuladores(ligeros, sims, estado, cfg, ahora, frente, con_pruebas)
+
     if not forzar:
         if estado.get("pausado_hasta", 0) > ahora:
             informe["notas"].append("en pausa")
             return informe
         if not informe["presion"]:
+            # Sin falta de memoria, solo se apagan los simuladores que llevan rato sin uso.
+            for accion in regla_simulador(ligeros, sims, estado, cfg, ahora, presion=False):
+                accion["hecho"] = ejecutar(sis, accion, simular)
+                informe["acciones"].append(accion)
+            informe["revisado"] = bool(informe["acciones"])
             return informe
         if not simular and ahora - estado.get("ultima_revision", 0) < cfg["minutos_entre_revisiones"] * 60:
             return informe
@@ -1115,6 +1228,8 @@ def principal(argv):
             "total_gb": round(sis.total_gb(), 1), "presion": hay_presion(mem, cfg), "memoria": mem,
             "credencial": hay_credencial(), "consulta": cfg["claude"]["activo"],
             "cierre": cfg["claude"]["puede_cerrar_apps"], "avisos": cfg["notificaciones"],
+            "simuladores": bool(cfg["reglas"].get("simulador") and cfg.get("simulador_sin_presion")),
+            "minutos_simuladores": cfg["simulador_minutos_sin_uso"],
             "ocupan": lo_que_ocupa(sis.procesos(con_cpu=False), apps, estado, cfg, sis.ahora()),
             "hechos": hechos_del_registro(registro),
         }, ensure_ascii=False))
@@ -1137,11 +1252,12 @@ def principal(argv):
         sis.anotar(" ".join(argv[2:])[:300])
         return 0
     if orden == "interruptor":
-        # vigilante.py interruptor claude|cierre|avisos [si|no]: lo usan el icono y el comando.
+        # vigilante.py interruptor claude|cierre|avisos|simuladores [si|no]: lo usan el icono y el comando.
         donde = {"claude": ("claude", "activo"), "cierre": ("claude", "puede_cerrar_apps"),
-                 "avisos": (None, "notificaciones")}.get(argv[2] if len(argv) > 2 else "")
+                 "avisos": (None, "notificaciones"),
+                 "simuladores": (None, "simulador_sin_presion")}.get(argv[2] if len(argv) > 2 else "")
         if not donde:
-            print("Uso: vigilante.py interruptor claude|cierre|avisos [si|no]")
+            print("Uso: vigilante.py interruptor claude|cierre|avisos|simuladores [si|no]")
             return 2
         seccion, clave = donde
         if len(argv) > 3:

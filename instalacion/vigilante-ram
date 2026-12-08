@@ -42,7 +42,8 @@ Uso: vigilante-ram [orden]
   registro [líneas]    lo último que hizo
   ajustes              abrir los ajustes (umbrales, apps protegidas, modelo)
   iniciar | parar      encender o apagar el servicio
-  interruptor claude|cierre|avisos [si|no]   ver o cambiar: consultar a Claude, dejarle cerrar apps, notificaciones
+  interruptor claude|cierre|avisos|simuladores [si|no]   ver o cambiar: consultar a Claude, dejarle cerrar apps,
+                       notificaciones, apagar simuladores sin uso aunque sobre memoria
   icono abrir|quitar   el icono de la barra de menús
   pruebas              correr las pruebas del programa
 AYUDA

@@ -203,6 +203,8 @@ struct DatosPanel: Codable {
     var consulta: Bool
     var cierre: Bool
     var avisos: Bool
+    var simuladores: Bool?            // opcionales: un vigilante viejo no los manda
+    var minutos_simuladores: Int?
     var ocupan: [Ocupa]
     var hechos: [Hecho]
 }
@@ -257,6 +259,8 @@ final class Modelo: ObservableObject {
     @Published var consulta = true
     @Published var cierre = true
     @Published var avisos = true
+    @Published var simuladores = true
+    @Published var minutosSimuladores = 30
     @Published var hayClave = false
     @Published var trabajando: String? = nil
     @Published var tituloResultado = ""
@@ -395,6 +399,8 @@ final class Modelo: ObservableObject {
                     self.consulta = datos.consulta
                     self.cierre = datos.cierre
                     self.avisos = datos.avisos
+                    self.simuladores = datos.simuladores ?? true
+                    self.minutosSimuladores = datos.minutos_simuladores ?? 30
                 }
             }
         }
@@ -602,6 +608,7 @@ struct Panel: View {
             }
             if let r = m.resultado { tarjetaResultado(r) }
             if let datos = m.datos, !datos.ocupan.isEmpty { tarjetaOcupan(datos.ocupan, todas: detalle) }
+            if detalle { tarjetaAutomatico }
             if detalle || m.pidiendoClave {
                 tarjetaClaude
             } else if !(m.hayClave || (m.datos?.credencial ?? false)) {
@@ -858,6 +865,23 @@ struct Panel: View {
         .buttonStyle(.plain)
         .foregroundStyle(Color.accentColor)
         .help(detalle ? "Volver a la versión corta." : "Ver el desglose de la memoria, el swap, toda la lista, los ajustes de Claude y lo último que hizo.")
+    }
+
+    var tarjetaAutomatico: some View {
+        Tarjeta(titulo: "Automático") {
+            Toggle(isOn: Binding(get: { m.simuladores }, set: { m.simuladores = $0; m.cambiar("simuladores", $0) })) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Apagar simuladores sin uso").font(.system(size: 12.5))
+                    Text(m.simuladores
+                         ? "Tras \(m.minutosSimuladores) min sin pruebas ni actividad, aunque sobre memoria. Con poca memoria, antes."
+                         : "Solo los apaga cuando falta memoria.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .toggleStyle(.switch)
+        .controlSize(.small)
     }
 
     var tarjetaClaude: some View {

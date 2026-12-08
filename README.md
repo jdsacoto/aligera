@@ -10,7 +10,7 @@ Un vigilante para macOS que libera memoria de lo que ya no se usa. Tiene reglas 
 
 macOS ejecuta `vigilante.py tick` cada minuto, con el panel abierto o cerrado.
 
-1. **Sin presión de memoria** solo anota qué app está al frente, para saber cuánto lleva cada una sin usarse.
+1. **Sin presión de memoria** anota qué app está al frente, para saber cuánto lleva cada una sin usarse, y cuándo se usó cada simulador de iOS. **Apaga los simuladores que llevan 30 minutos sin uso**: sin pruebas, casi sin actividad y sin mirarlos en el Simulador. Se puede apagar en «Más detalle → Automático».
 2. **Con presión, reglas fijas:**
    - detiene los ayudantes de Gradle y Kotlin sin compilación reciente;
    - apaga los simuladores de iOS sin pruebas recientes y casi sin actividad.
@@ -23,7 +23,7 @@ Mandan sobre lo que diga Claude:
 - Nunca toca las apps de `nunca_tocar` (Claude, Finder, Terminal, Energiza, Monitor de Actividad, Ajustes del Sistema).
 - Solo cierra apps con ventana que llevan 30 minutos o más sin usarse, y con el cierre normal de macOS: una app con cambios sin guardar pregunta antes.
 - De Xcode, Android Studio, el Simulador y los procesos de fondo (por ejemplo, el emulador de Android) solo avisa.
-- No toca simuladores ni ayudantes mientras haya pruebas o compilaciones, ni justo después.
+- No toca un simulador mientras tenga pruebas, ni justo después; si unas pruebas no dicen en qué simulador corren, no toca ninguno. Tampoco detiene los ayudantes de Gradle durante una compilación ni justo después.
 
 ### Qué sale de la Mac
 
@@ -80,7 +80,7 @@ Desde la terminal:
 | `vigilante-ram revisar --consultar` | Simulacro que además pregunta a Claude |
 | `vigilante-ram pausar [min]` / `reanudar` | Pausa (120 minutos si no se dice) |
 | `vigilante-ram registro [líneas]` | Lo último que hizo |
-| `vigilante-ram interruptor claude\|cierre\|avisos [si\|no]` | Ver o cambiar: consultar a Claude, dejarle cerrar apps, notificaciones |
+| `vigilante-ram interruptor claude\|cierre\|avisos\|simuladores [si\|no]` | Ver o cambiar: consultar a Claude, dejarle cerrar apps, notificaciones, apagar simuladores sin uso aunque sobre memoria |
 | `vigilante-ram ajustes` | Abre `config.json` (umbrales, apps protegidas, modelo) |
 | `vigilante-ram iniciar` / `parar` | Enciende o apaga el servicio |
 | `vigilante-ram icono abrir\|quitar` | La app de la barra de menús |

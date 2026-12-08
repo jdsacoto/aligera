@@ -12,7 +12,7 @@ The app's interface is in Spanish.
 
 macOS runs `vigilante.py tick` every minute, whether the panel is open or not.
 
-1. **No memory pressure:** it only notes which app is in front, to know how long each one has gone unused.
+1. **No memory pressure:** it notes which app is in front, to know how long each one has gone unused, and when each iOS simulator was last used. **It shuts down simulators that have gone 30 minutes unused**: no tests, almost no activity, and not looked at in Simulator. You can turn this off under «Más detalle → Automático».
 2. **Memory pressure, fixed rules:**
    - stops Gradle and Kotlin daemons with no recent build;
    - shuts down iOS simulators with no recent tests and almost no activity.
@@ -25,7 +25,7 @@ These override whatever Claude says:
 - It never touches the apps in `nunca_tocar` (Claude, Finder, Terminal, Energiza, Activity Monitor, System Settings).
 - It only closes windowed apps that have gone unused for 30 minutes or more, and with the normal macOS quit: an app with unsaved changes asks first.
 - For Xcode, Android Studio, Simulator and background processes (such as the Android emulator) it only warns.
-- It does not touch simulators or build daemons while tests or builds are running, or right after.
+- It does not touch a simulator while it has tests running, or right after; if some tests don't say which simulator they run on, it touches none. It also leaves Gradle daemons alone during a build and right after.
 
 ### What leaves your Mac
 
@@ -82,7 +82,7 @@ From the terminal:
 | `vigilante-ram revisar --consultar` | Dry run that also asks Claude |
 | `vigilante-ram pausar [min]` / `reanudar` | Pause (120 minutes by default) / resume |
 | `vigilante-ram registro [lines]` | What it did last |
-| `vigilante-ram interruptor claude\|cierre\|avisos [si\|no]` | Show or change: ask Claude, let it close apps, notifications |
+| `vigilante-ram interruptor claude\|cierre\|avisos\|simuladores [si\|no]` | Show or change: ask Claude, let it close apps, notifications, shut down unused simulators even with memory to spare |
 | `vigilante-ram ajustes` | Opens `config.json` (thresholds, protected apps, model) |
 | `vigilante-ram iniciar` / `parar` | Turns the service on or off |
 | `vigilante-ram icono abrir\|quitar` | The menu bar app |
