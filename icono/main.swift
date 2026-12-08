@@ -345,6 +345,8 @@ struct Barra: View {
 struct Panel: View {
     @ObservedObject var m: Modelo
     @State private var claveNueva = ""
+    // Versión corta o con detalle; se recuerda entre aperturas.
+    @AppStorage("detalle") private var detalle = false
 
     var color: Color {
         if !m.encendido || m.pausa != nil { return .gray }
@@ -382,10 +384,17 @@ struct Panel: View {
                 .padding(.horizontal, 4)
             }
             if let r = m.resultado { tarjetaResultado(r) }
-            if let datos = m.datos, !datos.ocupan.isEmpty { tarjetaOcupan(datos.ocupan) }
-            tarjetaClaude
+            if let datos = m.datos, !datos.ocupan.isEmpty { tarjetaOcupan(datos.ocupan, todas: detalle) }
+            if detalle || m.pidiendoClave {
+                tarjetaClaude
+            } else if !(m.hayClave || (m.datos?.credencial ?? false)) {
+                avisoSinClave
+            }
             // Con el cuadro de la clave abierto se oculta «Lo último», para que el panel no crezca de más.
-            if !m.pidiendoClave, let datos = m.datos, !datos.hechos.isEmpty { tarjetaHechos(datos.hechos) }
+            if !m.pidiendoClave, let datos = m.datos, !datos.hechos.isEmpty {
+                tarjetaHechos(datos.hechos, cuantos: detalle ? 3 : 1)
+            }
+            botonDetalle
             pie
         }
         .padding(14)
@@ -432,22 +441,46 @@ struct Panel: View {
                 }
             }
             .frame(height: 10)
-            HStack(spacing: 10) {
-                leyenda(.blue, "Apps", mem.appMB)
-                leyenda(.orange, "Sistema", mem.fijaMB)
-                leyenda(.yellow, "Comprimida", mem.comprimidaMB)
+            if detalle {
+                HStack(spacing: 10) {
+                    leyenda(.blue, "Apps", mem.appMB)
+                    leyenda(.orange, "Sistema", mem.fijaMB)
+                    leyenda(.yellow, "Comprimida", mem.comprimidaMB)
+                }
+                Text("Libre de verdad: \(tamano(mem.disponibleMB))  ·  Caché de archivos: \(tamano(mem.cacheMB))")
+                    .font(.caption).foregroundStyle(.secondary)
+                swapFila(mem)
+            } else {
+                resumenCorto(mem)
             }
-            Text("Libre de verdad: \(tamano(mem.disponibleMB))")
-                .font(.caption).foregroundStyle(.secondary)
-            swapFila(mem)
             Text(explicacion).font(.callout).fixedSize(horizontal: false, vertical: true)
         }
         .help("Las mismas cifras que el Monitor de Actividad, pestaña Memoria.")
     }
 
+    func colorDelSwap(_ mem: Memoria) -> Color {
+        mem.swapMB > 4096 ? .red : (mem.swapMB > 1024 ? .orange : .green)
+    }
+
+    /// Versión corta: lo libre y el swap en una sola línea.
+    func resumenCorto(_ mem: Memoria) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            Text("Libre \(tamano(mem.disponibleMB))").font(.caption).foregroundStyle(.secondary)
+            Spacer()
+            Image(systemName: "internaldrive").font(.caption).foregroundStyle(colorDelSwap(mem))
+            Text("Swap usado").font(.caption).foregroundStyle(.secondary)
+            Text(tamano(mem.swapMB)).font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                .foregroundStyle(colorDelSwap(mem))
+            if mem.swapTotalMB > 0 {
+                Text("de \(tamano(mem.swapTotalMB))").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .help("Swap: memoria que macOS pasó al disco porque no cabía en la RAM. Mientras más, más lenta la Mac.")
+    }
+
     /// «Swap usado», como en el Monitor de Actividad: lo que macOS pasó al disco.
     func swapFila(_ mem: Memoria) -> some View {
-        let colorSwap: Color = mem.swapMB > 4096 ? .red : (mem.swapMB > 1024 ? .orange : .green)
+        let colorSwap = colorDelSwap(mem)
         return VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline) {
                 Image(systemName: "internaldrive").foregroundStyle(colorSwap)
@@ -551,10 +584,11 @@ struct Panel: View {
         }
     }
 
-    func tarjetaOcupan(_ filas: [Ocupa]) -> some View {
+    func tarjetaOcupan(_ filas: [Ocupa], todas: Bool) -> some View {
         let mayor = max(filas.map(\.pct).max() ?? 1, 1)
+        let vistas = todas ? filas : Array(filas.prefix(3))
         return Tarjeta(titulo: "Quién carga más la memoria") {
-            ForEach(filas) { fila in
+            ForEach(vistas) { fila in
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(fila.nombre).font(.system(size: 12.5, weight: .medium)).lineLimit(1)
@@ -568,9 +602,40 @@ struct Panel: View {
                 }
                 .help("Pide \(tamano(fila.mb)) (la columna Memoria del Monitor de Actividad, sumando sus procesos).")
             }
-            Text("Parte de toda la memoria que piden los programas abiertos. No va en GB porque la Mac comprime esa memoria y manda parte al disco.")
-                .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if todas {
+                Text("Parte de toda la memoria que piden los programas abiertos. No va en GB porque la Mac comprime esa memoria y manda parte al disco.")
+                    .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else if filas.count > vistas.count {
+                Text("y \(filas.count - vistas.count) más").font(.caption).foregroundStyle(.secondary)
+            }
         }
+    }
+
+    var avisoSinClave: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "key").foregroundStyle(.orange)
+            Text("Falta tu clave de API para consultar a Claude.").font(.caption)
+            Spacer()
+            Button("Poner clave") { claveNueva = ""; m.avisoClave = nil; m.pidiendoClave = true }
+                .controlSize(.small)
+        }
+        .padding(.horizontal, 4)
+    }
+
+    var botonDetalle: some View {
+        Button { detalle.toggle() } label: {
+            HStack(spacing: 4) {
+                Text(detalle ? "Menos detalle" : "Más detalle")
+                Image(systemName: detalle ? "chevron.up" : "chevron.down").font(.system(size: 9, weight: .bold))
+            }
+            .font(.system(size: 12, weight: .medium))
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 3)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(Color.accentColor)
+        .help(detalle ? "Volver a la versión corta." : "Ver el desglose de la memoria, el swap, toda la lista, los ajustes de Claude y lo último que hizo.")
     }
 
     var tarjetaClaude: some View {
@@ -636,9 +701,9 @@ struct Panel: View {
         .controlSize(.small)
     }
 
-    func tarjetaHechos(_ hechos: [Hecho]) -> some View {
+    func tarjetaHechos(_ hechos: [Hecho], cuantos: Int) -> some View {
         Tarjeta(titulo: "Lo último") {
-            ForEach(hechos.prefix(3)) { h in
+            ForEach(hechos.prefix(cuantos)) { h in
                 HStack(alignment: .firstTextBaseline, spacing: 7) {
                     Image(systemName: h.origen == "claude" ? "bubble.left.fill" : (h.origen == "regla" ? "bolt.fill" : "circle.fill"))
                         .font(.system(size: h.origen.isEmpty ? 5 : 10))
