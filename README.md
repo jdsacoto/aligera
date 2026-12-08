@@ -86,7 +86,8 @@ Después de cambiar `icono/main.swift`:
 ## Límites
 
 - El uso de cada app se mide una vez por minuto mirando cuál está al frente; un uso de pocos segundos puede no contarse.
-- La lista «Lo que más ocupa» suma la huella de memoria de cada proceso, que incluye memoria comprimida y en disco; puede dar más que la RAM de la Mac.
+- La memoria usada se calcula como en el Monitor de Actividad (total menos caché de archivos y menos lo libre), a partir de `vm_stat`.
+- La lista «Quién carga más la memoria» va en porcentaje de lo que piden todos los programas. No va en GB porque la huella de cada proceso cuenta la memoria comprimida a tamaño completo y la suma supera la RAM.
 - El modelo por defecto es `claude-opus-5-5` con esfuerzo «low». Cada consulta cuesta unos céntimos de API.
 
 ## Quitar
