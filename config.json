@@ -1,0 +1,42 @@
+{
+  "umbral_libre_pct": 25,
+  "umbral_swap_mb": 2500,
+  "umbral_libre_con_swap_pct": 45,
+  "minutos_entre_revisiones": 3,
+  "reglas": {
+    "gradle": true,
+    "simulador": true
+  },
+  "gradle_min_minutos": 10,
+  "gradle_max_cpu": 2.0,
+  "simulador_min_minutos": 15,
+  "simulador_max_cpu": 5.0,
+  "simulador_minutos_sin_frente": 15,
+  "simulador_minutos_sin_pruebas": 15,
+  "claude": {
+    "activo": true,
+    "modelo": "claude-opus-5-5",
+    "esfuerzo": "low",
+    "minutos_entre_consultas": 30,
+    "minutos_si_no_hubo_nada": 120,
+    "puede_cerrar_apps": true,
+    "candidato_min_mb": 300,
+    "minutos_sin_uso_para_cerrar": 30,
+    "max_candidatos": 12
+  },
+  "nunca_tocar": [
+    "com.anthropic.claudefordesktop",
+    "com.apple.finder",
+    "com.apple.Terminal",
+    "de.appgineers.energiza",
+    "com.apple.ActivityMonitor",
+    "com.apple.systempreferences"
+  ],
+  "solo_avisar": [
+    "com.apple.dt.Xcode",
+    "com.google.android.studio",
+    "com.apple.iphonesimulator"
+  ],
+  "minutos_entre_avisos": 60,
+  "notificaciones": true
+}

@@ -1,0 +1,8 @@
+# Nunca al repositorio: la clave de API y lo que cambia en cada Mac.
+clave-api
+estado.json
+pausa.json
+*.tmp
+venv/
+__pycache__/
+.DS_Store

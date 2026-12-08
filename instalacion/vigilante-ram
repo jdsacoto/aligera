@@ -1,0 +1,50 @@
+#!/bin/zsh
+# vigilante-ram: libera memoria de lo que ya no se usa (reglas + consulta a Claude).
+# Instalado el 2026-12-07 a pedido del usuario. Programa: ~/.claude/vigilante-ram/vigilante.py
+DIR="$HOME/.claude/vigilante-ram"
+PY="$DIR/venv/bin/python"
+ETIQUETA="local.vigilante-ram"
+PLIST="$HOME/Library/LaunchAgents/$ETIQUETA.plist"
+REGISTRO="$HOME/Library/Logs/vigilante-ram.log"
+
+servicio() {
+  if launchctl print "gui/$(id -u)/$ETIQUETA" >/dev/null 2>&1; then
+    echo "Servicio: encendido (revisa cada minuto)"
+  else
+    echo "Servicio: APAGADO (enciéndelo con: vigilante-ram iniciar)"
+  fi
+}
+
+case "${1:-estado}" in
+  estado)   servicio; exec "$PY" "$DIR/vigilante.py" estado ;;
+  revisar)  exec "$PY" "$DIR/vigilante.py" "$@" ;;
+  pausar|reanudar|tick|interruptor|anotar) exec "$PY" "$DIR/vigilante.py" "$@" ;;
+  icono)
+    ICONO="local.vigilante-ram-icono"
+    case "${2:-abrir}" in
+      abrir)  launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/$ICONO.plist" 2>/dev/null \
+                || launchctl kickstart "gui/$(id -u)/$ICONO" ;;
+      quitar) launchctl bootout "gui/$(id -u)/$ICONO" ;;
+      *) echo "Uso: vigilante-ram icono abrir|quitar" ;;
+    esac ;;
+  registro) [[ -f "$REGISTRO" ]] && tail -n "${2:-40}" "$REGISTRO" || echo "Todavía no hay registro." ;;
+  ajustes)  open -t "$DIR/config.json" ;;
+  pruebas)  exec "$PY" "$DIR/pruebas.py" ;;
+  iniciar)  launchctl bootstrap "gui/$(id -u)" "$PLIST" && servicio ;;
+  parar)    launchctl bootout "gui/$(id -u)/$ETIQUETA" && servicio ;;
+  *) cat <<AYUDA
+Uso: vigilante-ram [orden]
+  estado               cómo está la memoria ahora y si el servicio corre
+  revisar              simulacro: qué cerraría ahora (no cierra nada)
+  revisar --consultar  simulacro que además le pregunta a Claude (gasta unos céntimos de API)
+  pausar [minutos]     no hacer nada durante ese tiempo (120 si no se dice)
+  reanudar             quitar la pausa
+  registro [líneas]    lo último que hizo
+  ajustes              abrir los ajustes (umbrales, apps protegidas, modelo)
+  iniciar | parar      encender o apagar el servicio
+  interruptor claude|cierre|avisos [si|no]   ver o cambiar: consultar a Claude, dejarle cerrar apps, notificaciones
+  icono abrir|quitar   el icono de la barra de menús
+  pruebas              correr las pruebas del programa
+AYUDA
+  ;;
+esac

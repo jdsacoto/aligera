@@ -1,0 +1,673 @@
+// Aligera: icono y panel del Vigilante de RAM en la barra de menús.
+// (El usuario pidió «ponle logo, nombre a la app»; el nombre lo eligió Claude.)
+//
+// Hecho el 2026-12-07 a pedido del usuario: ver el estado, pausar, poner su
+// clave de API de Claude y decidir cuándo opina Claude. Ese mismo día pidió
+// «una interfaz más amigable»: por eso es un panel y no un menú de texto.
+//
+// Este panel solo muestra y cambia ajustes. Quien revisa y cierra cosas es
+// ~/.claude/vigilante-ram/vigilante.py, que macOS ejecuta cada minuto aunque
+// el icono esté cerrado.
+//
+// Compilar: ~/.claude/vigilante-ram/icono/compilar.sh
+
+import AppKit
+import Darwin
+import SwiftUI
+
+let casa = FileManager.default.homeDirectoryForCurrentUser
+let carpeta = casa.appendingPathComponent(".claude/vigilante-ram")
+let comando = casa.appendingPathComponent(".local/bin/vigilante-ram").path
+let python = carpeta.appendingPathComponent("venv/bin/python").path
+let programa = carpeta.appendingPathComponent("vigilante.py").path
+let rutaRegistro = casa.appendingPathComponent("Library/Logs/vigilante-ram.log")
+let rutaPausa = carpeta.appendingPathComponent("pausa.json")
+let rutaEstado = carpeta.appendingPathComponent("estado.json")
+let rutaAjustes = carpeta.appendingPathComponent("config.json")
+let rutaClave = carpeta.appendingPathComponent("clave-api")
+let etiquetaServicio = "local.vigilante-ram"
+
+// ------------------------------------------------------------------ lectura
+
+struct Memoria {
+    var librePct: Int
+    var nivel: Int
+    var swapMB: Double
+}
+
+func enteroDelSistema(_ nombre: String) -> Int? {
+    var valor: Int32 = 0
+    var tam = MemoryLayout<Int32>.size
+    return sysctlbyname(nombre, &valor, &tam, nil, 0) == 0 ? Int(valor) : nil
+}
+
+func leerMemoria() -> Memoria {
+    var swap = xsw_usage()
+    var tam = MemoryLayout<xsw_usage>.size
+    let ok = sysctlbyname("vm.swapusage", &swap, &tam, nil, 0) == 0
+    return Memoria(librePct: enteroDelSistema("kern.memorystatus_level") ?? 100,
+                   nivel: enteroDelSistema("kern.memorystatus_vm_pressure_level") ?? 1,
+                   swapMB: ok ? Double(swap.xsu_used) / 1_048_576 : 0)
+}
+
+func leerJSON(_ url: URL) -> [String: Any] {
+    guard let datos = try? Data(contentsOf: url),
+          let objeto = try? JSONSerialization.jsonObject(with: datos) as? [String: Any] else { return [:] }
+    return objeto
+}
+
+func numero(_ dic: [String: Any], _ clave: String, _ porDefecto: Double) -> Double {
+    (dic[clave] as? NSNumber)?.doubleValue ?? porDefecto
+}
+
+/// La misma cuenta que hace vigilante.py para decidir si hay presión.
+func hayPresion(_ m: Memoria) -> Bool {
+    let c = leerJSON(rutaAjustes)
+    if m.nivel >= 2 { return true }
+    if Double(m.librePct) < numero(c, "umbral_libre_pct", 25) { return true }
+    return m.swapMB > numero(c, "umbral_swap_mb", 2500)
+        && Double(m.librePct) < numero(c, "umbral_libre_con_swap_pct", 45)
+}
+
+func pausadoHasta() -> Date? {
+    let hasta = numero(leerJSON(rutaPausa), "hasta", 0)
+    return hasta > Date().timeIntervalSince1970 ? Date(timeIntervalSince1970: hasta) : nil
+}
+
+@discardableResult
+func correr(_ ruta: String, _ argumentos: [String]) -> (codigo: Int32, salida: String) {
+    let proceso = Process()
+    proceso.executableURL = URL(fileURLWithPath: ruta)
+    proceso.arguments = argumentos
+    let tubo = Pipe()
+    proceso.standardOutput = tubo
+    proceso.standardError = tubo
+    do { try proceso.run() } catch { return (-1, "No se pudo ejecutar \(ruta): \(error.localizedDescription)") }
+    let datos = tubo.fileHandleForReading.readDataToEndOfFile()
+    proceso.waitUntilExit()
+    return (proceso.terminationStatus, String(data: datos, encoding: .utf8) ?? "")
+}
+
+func servicioEncendido() -> Bool {
+    correr("/bin/launchctl", ["print", "gui/\(getuid())/\(etiquetaServicio)"]).codigo == 0
+}
+
+func hayClaveGuardada() -> Bool {
+    let tam = (try? FileManager.default.attributesOfItem(atPath: rutaClave.path)[.size] as? NSNumber)?.intValue ?? 0
+    return tam > 0
+}
+
+/// Guarda la clave en un archivo que solo el usuario puede leer (permisos 600).
+func guardarClave(_ clave: String, en destino: URL) -> Bool {
+    try? FileManager.default.removeItem(at: destino)
+    return FileManager.default.createFile(atPath: destino.path, contents: Data(clave.utf8),
+                                          attributes: [.posixPermissions: 0o600])
+}
+
+func hace(_ fecha: Date) -> String {
+    let s = Int(Date().timeIntervalSince(fecha))
+    if s < 90 { return "hace \(max(s, 0)) s" }
+    if s < 5400 { return "hace \(s / 60) min" }
+    if s < 172_800 { return "hace \(s / 3600) h" }
+    return "hace \(s / 86_400) días"
+}
+
+func hora(_ fecha: Date) -> String {
+    let f = DateFormatter()
+    f.dateFormat = "HH:mm"
+    return f.string(from: fecha)
+}
+
+func tamano(_ mb: Double) -> String {
+    mb >= 1000 ? String(format: "%.1f GB", mb / 1024).replacingOccurrences(of: ".", with: ",")
+               : "\(Int(mb.rounded())) MB"
+}
+
+// -------------------------------------------------- datos que da vigilante.py
+
+struct Ocupa: Codable, Identifiable {
+    var nombre: String
+    var mb: Double
+    var nota: String
+    var id: String { nombre }
+}
+
+struct Hecho: Codable, Identifiable {
+    var cuando: Double
+    var origen: String
+    var texto: String
+    var id: String { "\(cuando) \(texto)" }
+}
+
+struct DatosPanel: Codable {
+    var total_gb: Double
+    var credencial: Bool
+    var consulta: Bool
+    var cierre: Bool
+    var avisos: Bool
+    var ocupan: [Ocupa]
+    var hechos: [Hecho]
+}
+
+struct Linea: Codable, Identifiable {
+    var tipo: String
+    var texto: String
+    var id: String { tipo + texto }
+}
+
+struct Resultado: Codable {
+    var lineas: [Linea]
+    var liberado_mb: Double
+}
+
+// ------------------------------------------------------------------- modelo
+
+final class Modelo: ObservableObject {
+    @Published var memoria = leerMemoria()
+    @Published var presion = false
+    @Published var pausa: Date? = nil
+    @Published var encendido = true
+    @Published var ultimaRevision: Date? = nil
+    @Published var datos: DatosPanel? = nil
+    @Published var consulta = true
+    @Published var cierre = true
+    @Published var avisos = true
+    @Published var hayClave = false
+    @Published var trabajando: String? = nil
+    @Published var tituloResultado = ""
+    @Published var resultado: Resultado? = nil
+    @Published var pidiendoClave = false
+    @Published var avisoClave: String? = nil
+
+    /// Lo barato: se refresca cada pocos segundos, también con el panel cerrado.
+    func refrescarRapido() {
+        memoria = leerMemoria()
+        presion = hayPresion(memoria)
+        pausa = pausadoHasta()
+    }
+
+    /// Lo completo: al abrir el panel y después de cada acción.
+    func cargar() {
+        refrescarRapido()
+        hayClave = hayClaveGuardada()
+        ultimaRevision = (try? FileManager.default.attributesOfItem(atPath: rutaEstado.path))?[.modificationDate] as? Date
+        DispatchQueue.global(qos: .userInitiated).async {
+            let encendido = servicioEncendido()
+            let salida = correr(python, [programa, "panel"]).salida
+            let datos = try? JSONDecoder().decode(DatosPanel.self, from: Data(salida.utf8))
+            DispatchQueue.main.async {
+                self.encendido = encendido
+                if let datos = datos {
+                    self.datos = datos
+                    self.consulta = datos.consulta
+                    self.cierre = datos.cierre
+                    self.avisos = datos.avisos
+                }
+            }
+        }
+    }
+
+    func liberar(simular: Bool) {
+        guard trabajando == nil else { return }
+        trabajando = simular ? "Mirando qué se podría cerrar…" : "Liberando memoria…"
+        resultado = nil
+        DispatchQueue.global(qos: .userInitiated).async {
+            let salida = correr(python, [programa, "liberar"] + (simular ? ["--simular"] : [])).salida
+            let r = (try? JSONDecoder().decode(Resultado.self, from: Data(salida.utf8)))
+                ?? Resultado(lineas: [Linea(tipo: "error", texto: "No pude completar la revisión. Mira el registro para ver el detalle.")],
+                             liberado_mb: 0)
+            DispatchQueue.main.async {
+                self.trabajando = nil
+                self.tituloResultado = simular ? "Esto es lo que haría"
+                    : (r.liberado_mb > 0 ? "Liberé unos \(tamano(r.liberado_mb))" : "Revisión hecha")
+                self.resultado = r
+                self.cargar()
+            }
+        }
+    }
+
+    func pausar(_ minutos: Int) {
+        correr(comando, ["pausar", String(minutos)])
+        refrescarRapido()
+    }
+
+    func reanudar() {
+        correr(comando, ["reanudar"])
+        refrescarRapido()
+    }
+
+    func cambiar(_ nombre: String, _ valor: Bool) {
+        correr(python, [programa, "interruptor", nombre, valor ? "si" : "no"])
+    }
+
+    func cambiarServicio() {
+        correr(comando, [encendido ? "parar" : "iniciar"])
+        encendido = servicioEncendido()
+    }
+
+    func guardar(clave cruda: String) {
+        let clave = cruda.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clave.isEmpty else { return }
+        if guardarClave(clave, en: rutaClave) {
+            correr(comando, ["anotar", "Clave de API guardada desde el icono"])
+            avisoClave = clave.hasPrefix("sk-ant-") ? nil
+                : "Guardada, aunque no parece una clave de Claude (suelen empezar por «sk-ant-»)."
+            pidiendoClave = false
+        } else {
+            avisoClave = "No se pudo guardar la clave."
+        }
+        cargar()
+    }
+
+    func borrarClave() {
+        try? FileManager.default.removeItem(at: rutaClave)
+        correr(comando, ["anotar", "Clave de API borrada desde el icono"])
+        avisoClave = nil
+        cargar()
+    }
+}
+
+// -------------------------------------------------------------------- panel
+
+struct Tarjeta<Contenido: View>: View {
+    var titulo: String? = nil
+    @ViewBuilder var contenido: Contenido
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let titulo = titulo {
+                Text(titulo.uppercased())
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .tracking(0.6)
+            }
+            contenido
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.055)))
+    }
+}
+
+struct Barra: View {
+    var parte: Double
+    var color: Color
+    var alto: CGFloat = 8
+
+    var body: some View {
+        GeometryReader { g in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.primary.opacity(0.10))
+                Capsule().fill(color).frame(width: max(alto, g.size.width * min(max(parte, 0), 1)))
+            }
+        }
+        .frame(height: alto)
+    }
+}
+
+struct Panel: View {
+    @ObservedObject var m: Modelo
+    @State private var claveNueva = ""
+
+    var color: Color {
+        if !m.encendido || m.pausa != nil { return .gray }
+        if m.memoria.nivel >= 4 { return .red }
+        return m.presion ? .orange : .green
+    }
+
+    var estado: String {
+        if !m.encendido { return "Apagado" }
+        if let pausa = m.pausa { return "En pausa hasta las \(hora(pausa))" }
+        if m.memoria.nivel >= 4 { return "Memoria al límite" }
+        return m.presion ? "Memoria justa" : "Todo bien"
+    }
+
+    var explicacion: String {
+        if !m.encendido { return "El vigilante está apagado: no cerrará nada hasta que lo enciendas." }
+        if m.pausa != nil { return "En pausa: mira la memoria, pero no cierra nada." }
+        if m.presion {
+            let extra = m.memoria.swapMB > 1000
+                ? " La Mac usa \(tamano(m.memoria.swapMB)) de disco como memoria extra, y eso la vuelve lenta." : ""
+            return "Queda poca memoria. Estoy atento para cerrar lo que no uses." + extra
+        }
+        return "Hay memoria de sobra. No hace falta cerrar nada."
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            cabecera
+            memoria
+            botones
+            if let trabajando = m.trabajando {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(trabajando).font(.callout).foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 4)
+            }
+            if let r = m.resultado { tarjetaResultado(r) }
+            if let datos = m.datos, !datos.ocupan.isEmpty { tarjetaOcupan(datos.ocupan) }
+            tarjetaClaude
+            // Con el cuadro de la clave abierto se oculta «Lo último», para que el panel no crezca de más.
+            if !m.pidiendoClave, let datos = m.datos, !datos.hechos.isEmpty { tarjetaHechos(datos.hechos) }
+            pie
+        }
+        .padding(14)
+        .frame(width: 372)
+    }
+
+    var cabecera: some View {
+        HStack(spacing: 8) {
+            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 34, height: 34)
+            VStack(alignment: .leading, spacing: 0) {
+                Text("Aligera").font(.system(size: 16, weight: .bold, design: .rounded))
+                Text("Vigilante de RAM").font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Text(estado)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(color)
+                .padding(.horizontal, 9).padding(.vertical, 4)
+                .background(Capsule().fill(color.opacity(0.16)))
+        }
+    }
+
+    var memoria: some View {
+        Tarjeta {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("\(m.memoria.librePct) %").font(.system(size: 30, weight: .bold, design: .rounded))
+                Text("de memoria disponible").font(.callout).foregroundStyle(.secondary)
+                Spacer()
+            }
+            Barra(parte: Double(m.memoria.librePct) / 100, color: color, alto: 10)
+            if let total = m.datos?.total_gb, total > 0 {
+                Text("Unos \(tamano(total * 1024 * Double(m.memoria.librePct) / 100)) libres de \(Int(total.rounded())) GB")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Text(explicacion).font(.callout).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    var botones: some View {
+        HStack(spacing: 8) {
+            Button { m.liberar(simular: false) } label: {
+                Label("Liberar ahora", systemImage: "sparkles").frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(m.trabajando != nil)
+            .help("Cierra ya lo que es seguro cerrar: ayudantes de compilación y simuladores sin uso, y lo que Claude vea abandonado.")
+
+            Button("Ver antes") { m.liberar(simular: true) }
+            .fixedSize()
+            .disabled(m.trabajando != nil)
+            .help("Muestra qué cerraría, sin cerrar nada.")
+
+            if m.pausa != nil {
+                Button("Reanudar") { m.reanudar() }.fixedSize()
+            } else {
+                Menu {
+                    Button("30 minutos") { m.pausar(30) }
+                    Button("1 hora") { m.pausar(60) }
+                    Button("2 horas") { m.pausar(120) }
+                    Button("8 horas") { m.pausar(480) }
+                } label: { Text("Pausar") }
+                .fixedSize()
+                .disabled(!m.encendido)
+            }
+        }
+        .controlSize(.large)
+    }
+
+    func tarjetaResultado(_ r: Resultado) -> some View {
+        Tarjeta {
+            HStack {
+                Text(m.tituloResultado).font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Button { m.resultado = nil } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain).foregroundStyle(.secondary).help("Ocultar")
+            }
+            ForEach(r.lineas) { linea in
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Image(systemName: simbolo(linea.tipo)).foregroundStyle(colorDe(linea.tipo)).frame(width: 16)
+                    Text(linea.texto).font(.callout).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    func simbolo(_ tipo: String) -> String {
+        switch tipo {
+        case "ok": return "checkmark.circle.fill"
+        case "aviso": return "exclamationmark.triangle.fill"
+        case "error": return "xmark.octagon.fill"
+        case "claude": return "bubble.left.fill"
+        default: return "info.circle.fill"
+        }
+    }
+
+    func colorDe(_ tipo: String) -> Color {
+        switch tipo {
+        case "ok": return .green
+        case "aviso": return .orange
+        case "error": return .red
+        case "claude": return .purple
+        default: return .secondary
+        }
+    }
+
+    func tarjetaOcupan(_ filas: [Ocupa]) -> some View {
+        let mayor = max(filas.map(\.mb).max() ?? 1, 1)
+        return Tarjeta(titulo: "Lo que más ocupa") {
+            ForEach(filas) { fila in
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(fila.nombre).font(.system(size: 12.5, weight: .medium)).lineLimit(1)
+                        Text(fila.nota).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text(tamano(fila.mb)).font(.system(size: 12, design: .rounded)).monospacedDigit()
+                    }
+                    Barra(parte: fila.mb / mayor,
+                          color: fila.nota.hasPrefix("sin usar") ? .orange : Color.accentColor.opacity(0.75), alto: 4)
+                }
+            }
+            Text("Cuenta también la memoria comprimida y la que está en disco; por eso puede sumar más que la RAM de la Mac.")
+                .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    var tarjetaClaude: some View {
+        Tarjeta(titulo: "Claude") {
+            Toggle(isOn: Binding(get: { m.consulta }, set: { m.consulta = $0; m.cambiar("claude", $0) })) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Pedirle opinión en los casos dudosos").font(.system(size: 12.5))
+                    Text("Si las reglas no alcanzan, Claude mira qué más sobra.").font(.caption).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            Toggle(isOn: Binding(get: { m.cierre && m.consulta }, set: { m.cierre = $0; m.cambiar("cierre", $0) })) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Dejarle cerrar apps sin uso").font(.system(size: 12.5))
+                    Text(m.cierre && m.consulta ? "Cierra lo abandonado. Si hay cambios sin guardar, la app pregunta antes."
+                                                : "Solo te avisa y tú decides.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .disabled(!m.consulta)
+
+            Divider()
+            HStack(spacing: 6) {
+                let lista = m.hayClave || (m.datos?.credencial ?? false)
+                Image(systemName: lista ? "key.fill" : "key")
+                    .foregroundStyle(lista ? Color.green : Color.orange)
+                Text(m.hayClave ? "Clave de API guardada" : (lista ? "Usa tu sesión de la API" : "Falta tu clave de API"))
+                    .font(.system(size: 12.5))
+                Spacer()
+                if !m.pidiendoClave {
+                    Button(m.hayClave ? "Cambiar" : "Poner clave") { claveNueva = ""; m.avisoClave = nil; m.pidiendoClave = true }
+                        .controlSize(.small)
+                }
+            }
+            if m.pidiendoClave {
+                SecureField("Pega aquí tu clave (sk-ant-…)", text: $claveNueva)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { m.guardar(clave: claveNueva); claveNueva = "" }
+                HStack(spacing: 8) {
+                    Button("Guardar") { m.guardar(clave: claveNueva); claveNueva = "" }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(claveNueva.trimmingCharacters(in: .whitespaces).isEmpty)
+                    Button("Cancelar") { claveNueva = ""; m.pidiendoClave = false }
+                    Spacer()
+                    if m.hayClave {
+                        Button("Borrar la guardada", role: .destructive) { m.borrarClave(); m.pidiendoClave = false }
+                    }
+                }
+                .controlSize(.small)
+                Text("Se guarda solo en esta Mac, en un archivo que solo tu usuario puede leer.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Button("¿No tienes clave? Créala en platform.claude.com") {
+                    if let url = URL(string: "https://platform.claude.com/settings/keys") { NSWorkspace.shared.open(url) }
+                }
+                .buttonStyle(.link).font(.caption)
+            }
+            if let aviso = m.avisoClave {
+                Text(aviso).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .toggleStyle(.switch)
+        .controlSize(.small)
+    }
+
+    func tarjetaHechos(_ hechos: [Hecho]) -> some View {
+        Tarjeta(titulo: "Lo último") {
+            ForEach(hechos.prefix(3)) { h in
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Image(systemName: h.origen == "claude" ? "bubble.left.fill" : (h.origen == "regla" ? "bolt.fill" : "circle.fill"))
+                        .font(.system(size: h.origen.isEmpty ? 5 : 10))
+                        .foregroundStyle(h.origen == "claude" ? Color.purple : (h.origen == "regla" ? Color.green : Color.secondary))
+                        .frame(width: 14)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(h.texto).font(.system(size: 12)).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                        Text(hace(Date(timeIntervalSince1970: h.cuando))).font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                .help(h.texto)
+            }
+        }
+    }
+
+    var pie: some View {
+        HStack(spacing: 6) {
+            if m.encendido, m.pausa == nil, let fecha = m.ultimaRevision {
+                Text("Revisó \(hace(fecha)). Mira la memoria cada minuto.").font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Menu {
+                Toggle("Mostrar notificaciones", isOn: Binding(get: { m.avisos }, set: { m.avisos = $0; m.cambiar("avisos", $0) }))
+                Divider()
+                Button("Ver todo lo que ha hecho") { correr("/usr/bin/open", ["-t", rutaRegistro.path]) }
+                Button("Ajustes avanzados…") { correr("/usr/bin/open", ["-t", rutaAjustes.path]) }
+                Divider()
+                Button(m.encendido ? "Apagar el vigilante" : "Encender el vigilante") { m.cambiarServicio() }
+                Button("Salir de Aligera (el vigilante sigue)") { NSApp.terminate(nil) }
+            } label: { Image(systemName: "ellipsis.circle") }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("Más opciones")
+        }
+        .padding(.horizontal, 2)
+    }
+}
+
+// -------------------------------------------------------------------- icono
+
+final class Icono: NSObject, NSApplicationDelegate {
+    var item: NSStatusItem!
+    var reloj: Timer?
+    let modelo = Modelo()
+    let globo = NSPopover()
+
+    func applicationDidFinishLaunching(_ aviso: Notification) {
+        ponerMenuDeEdicion()
+        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.target = self
+        item.button?.action = #selector(alternar)
+
+        let anfitrion = NSHostingController(rootView: Panel(m: modelo))
+        anfitrion.sizingOptions = [.preferredContentSize]
+        globo.contentViewController = anfitrion
+        globo.behavior = .transient
+        globo.animates = true
+
+        refrescar()
+        reloj = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in self?.refrescar() }
+        reloj?.tolerance = 5
+
+        // Modos de comprobación (no los usa el icono normal).
+        let args = CommandLine.arguments
+        if let i = args.firstIndex(of: "--probar-guardado"), i + 1 < args.count {
+            exit(guardarClave("texto-de-prueba", en: URL(fileURLWithPath: args[i + 1])) ? 0 : 1)
+        }
+        if args.contains("--abrir") {            // abre el panel al arrancar
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                if args.contains("--clave") { self.modelo.pidiendoClave = true }
+                self.alternar()
+                if args.contains("--simulacro") { self.modelo.liberar(simular: true) }
+            }
+        }
+    }
+
+    /// Si abren la app desde Aplicaciones o Spotlight estando ya en marcha, muestra el panel.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if !globo.isShown { alternar() }
+        return false
+    }
+
+    /// Sin un menú Edición, Cmd+V no pega en los cuadros de texto de una app sin Dock.
+    func ponerMenuDeEdicion() {
+        let principal = NSMenu()
+        let raiz = NSMenuItem()
+        principal.addItem(raiz)
+        let edicion = NSMenu(title: "Edición")
+        edicion.addItem(withTitle: "Cortar", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edicion.addItem(withTitle: "Copiar", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edicion.addItem(withTitle: "Pegar", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edicion.addItem(withTitle: "Seleccionar todo", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        raiz.submenu = edicion
+        NSApp.mainMenu = principal
+    }
+
+    @objc func alternar() {
+        guard let boton = item.button else { return }
+        if globo.isShown {
+            globo.performClose(nil)
+            return
+        }
+        modelo.cargar()
+        NSApp.activate(ignoringOtherApps: true)
+        globo.show(relativeTo: boton.bounds, of: boton, preferredEdge: .minY)
+        globo.contentViewController?.view.window?.makeKey()
+    }
+
+    func refrescar() {
+        modelo.refrescarRapido()
+        guard let boton = item.button else { return }
+        let m = modelo.memoria
+        let simbolo = modelo.pausa != nil ? "pause.circle" : (modelo.presion ? "memorychip.fill" : "memorychip")
+        let imagen = NSImage(systemSymbolName: simbolo, accessibilityDescription: "Aligera")
+        imagen?.isTemplate = true
+        boton.image = imagen
+        boton.imagePosition = .imageLeading
+        boton.attributedTitle = NSAttributedString(
+            string: " \(m.librePct) %",
+            attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: modelo.presion ? .semibold : .regular)])
+        boton.toolTip = "Aligera: \(m.librePct) % de memoria disponible"
+            + (modelo.presion ? ", memoria justa" : "") + (modelo.pausa != nil ? " (en pausa)" : "")
+    }
+}
+
+let app = NSApplication.shared
+let icono = Icono()
+app.delegate = icono
+app.setActivationPolicy(.accessory)
+app.run()
