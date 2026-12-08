@@ -967,13 +967,13 @@ struct Panel: View {
     }
 }
 
-// ----------------------------------------------------------- ventana fija
-// Antes el panel era un globo de macOS (NSPopover). El 2026-12-07 el usuario dijo
-// que «se mueve a la derecha y a veces baja»: el globo se recoloca solo cada vez
-// que cambia de alto y, si no cabe, macOS lo empuja. Esta ventana se coloca una
-// vez debajo del chip, con el borde de arriba fijo; al cambiar de alto solo se
-// mueve el borde de abajo, nunca se sale de la pantalla y, si no cabe, se desplaza
-// por dentro.
+// ------------------------------------------------------- panel estable
+// El 2026-12-07 el usuario dijo que el panel «se mueve a la derecha y a veces baja».
+// Causas: el chip cambiaba de ancho («87 %» → «100 %») y el globo crecía más que la
+// pantalla, y macOS lo empujaba. Se probó una ventana propia, pero perdía la
+// transición y el cierre con otro clic, que el usuario quiere como en ScreensControl.
+// Ahora: globo nativo (animación y cierre de macOS), chip de ancho fijo y alto
+// limitado a la pantalla; si el contenido no cabe, se desplaza por dentro.
 
 struct AltoDelPanel: PreferenceKey {
     static var defaultValue: CGFloat = 0
@@ -997,99 +997,6 @@ struct PanelConScroll: View {
 
 let anchoDelPanel: CGFloat = 372
 
-final class VentanaDelPanel: NSPanel {
-    override var canBecomeKey: Bool { true }      // para poder escribir la clave de API
-    var alPulsarEsc: (() -> Void)?
-    override func cancelOperation(_ sender: Any?) { alPulsarEsc?() }   // Esc la cierra
-}
-
-final class PanelFlotante: NSObject {
-    let ventana: VentanaDelPanel
-    private var altoContenido: CGFloat = 560
-    private var arriba: CGFloat = 0           // borde de arriba, fijo mientras está abierta
-    private var izquierda: CGFloat = 0
-    private var pantalla: NSRect = .zero
-    private var vigilaClics: Any?
-    var alCerrar: (() -> Void)?
-
-    var abierta: Bool { ventana.isVisible }
-
-    init(modelo: Modelo) {
-        ventana = VentanaDelPanel(contentRect: NSRect(x: 0, y: 0, width: anchoDelPanel, height: 560),
-                                  styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        super.init()
-        ventana.isOpaque = false
-        ventana.backgroundColor = .clear
-        ventana.hasShadow = true
-        ventana.level = .popUpMenu
-        ventana.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
-        ventana.isReleasedWhenClosed = false
-        ventana.hidesOnDeactivate = false
-
-        let fondo = NSVisualEffectView()
-        fondo.material = .popover
-        fondo.blendingMode = .behindWindow
-        fondo.state = .active
-        fondo.wantsLayer = true
-        fondo.layer?.cornerRadius = 12
-        fondo.layer?.masksToBounds = true
-        let anfitrion = NSHostingView(rootView: PanelConScroll(m: modelo) { [weak self] alto in self?.cambiarAlto(alto) })
-        anfitrion.sizingOptions = []
-        anfitrion.translatesAutoresizingMaskIntoConstraints = false
-        fondo.addSubview(anfitrion)
-        NSLayoutConstraint.activate([
-            anfitrion.leadingAnchor.constraint(equalTo: fondo.leadingAnchor),
-            anfitrion.trailingAnchor.constraint(equalTo: fondo.trailingAnchor),
-            anfitrion.topAnchor.constraint(equalTo: fondo.topAnchor),
-            anfitrion.bottomAnchor.constraint(equalTo: fondo.bottomAnchor),
-        ])
-        ventana.contentView = fondo
-        ventana.alPulsarEsc = { [weak self] in self?.cerrar(motivo: "Esc") }
-    }
-
-    /// Se coloca debajo del chip: centrada en él, sin salirse por los lados ni por abajo.
-    func abrir(debajoDe boton: NSStatusBarButton, activar: Bool) {
-        guard let ventanaChip = boton.window else { return }
-        let chip = ventanaChip.convertToScreen(boton.convert(boton.bounds, to: nil))
-        pantalla = (ventanaChip.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        arriba = min(chip.minY - 6, pantalla.maxY - 4)
-        izquierda = min(max(chip.midX - anchoDelPanel / 2, pantalla.minX + 8), pantalla.maxX - anchoDelPanel - 8)
-        colocar()
-        if activar {
-            NSApp.activate(ignoringOtherApps: true)
-            ventana.makeKeyAndOrderFront(nil)
-        } else {
-            ventana.orderFrontRegardless()
-        }
-        // Un clic en otra app la cierra, como un menú.
-        vigilaClics = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            self?.cerrar(motivo: "clic en otra app")
-        }
-    }
-
-    func cerrar(motivo: String = "") {
-        if ProcessInfo.processInfo.environment["ALIGERA_DEPURAR"] != nil {
-            FileHandle.standardError.write(Data("panel cerrado: \(motivo)\n".utf8))
-        }
-        if let v = vigilaClics { NSEvent.removeMonitor(v); vigilaClics = nil }
-        ventana.orderOut(nil)
-        alCerrar?()
-    }
-
-    private func cambiarAlto(_ alto: CGFloat) {
-        guard alto > 0, abs(alto - altoContenido) > 0.5 else { return }
-        altoContenido = alto
-        if abierta { colocar() }
-    }
-
-    /// Solo cambia el borde de abajo: el de arriba y los lados no se mueven.
-    private func colocar() {
-        let alto = min(ceil(altoContenido), arriba - pantalla.minY - 8)
-        ventana.setFrame(NSRect(x: izquierda, y: arriba - alto, width: anchoDelPanel, height: alto), display: true, animate: false)
-        ventana.invalidateShadow()
-    }
-}
-
 // -------------------------------------------------------------------- icono
 
 final class Icono: NSObject, NSApplicationDelegate {
@@ -1097,7 +1004,7 @@ final class Icono: NSObject, NSApplicationDelegate {
     var reloj: Timer?
     var relojVersiones: Timer?
     let modelo = Modelo()
-    lazy var panel = PanelFlotante(modelo: modelo)
+    let globo = NSPopover()
 
     func applicationDidFinishLaunching(_ aviso: Notification) {
         // Una sola copia en marcha (las pruebas, con argumentos, pueden abrir otra).
@@ -1106,14 +1013,16 @@ final class Icono: NSObject, NSApplicationDelegate {
             exit(0)
         }
         ponerMenuDeEdicion()
-        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item = NSStatusBar.system.statusItem(withLength: anchoDelChip())
         item.button?.target = self
         item.button?.action = #selector(alternar as () -> Void)
 
-        // Si se cambia a otra app (Cmd+Tab), el panel se cierra.
-        NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) {
-            [weak self] _ in if self?.panel.abierta == true { self?.panel.cerrar(motivo: "se cambió de app") }
-        }
+        let anfitrion = NSHostingController(rootView: PanelConScroll(m: modelo) { [weak self] alto in self?.ajustarAlto(alto) })
+        anfitrion.sizingOptions = []          // el tamaño lo pone ajustarAlto, no el contenido
+        globo.contentViewController = anfitrion
+        globo.contentSize = NSSize(width: anchoDelPanel, height: 560)
+        globo.behavior = .transient            // un clic fuera, Esc u otro clic en el chip lo cierran
+        globo.animates = true
 
         refrescar()
         reloj = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in self?.refrescar() }
@@ -1134,7 +1043,7 @@ final class Icono: NSObject, NSApplicationDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.modelo.buscarVersion(manual: true) }
         }
         if !modelo.instalado && !args.contains("--abrir") {   // primera vez: enseña el botón «Instalar»
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { if !self.panel.abierta { self.alternar() } }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { if !self.globo.isShown { self.alternar() } }
         }
         if args.contains("--abrir") {            // abre el panel al arrancar
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
@@ -1147,7 +1056,7 @@ final class Icono: NSObject, NSApplicationDelegate {
 
     /// Si abren la app desde Aplicaciones o Spotlight estando ya en marcha, muestra el panel.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        if !panel.abierta { alternar() }
+        if !globo.isShown { alternar() }
         return false
     }
 
@@ -1169,18 +1078,37 @@ final class Icono: NSObject, NSApplicationDelegate {
 
     func alternar(activar: Bool) {
         guard let boton = item.button else { return }
-        if panel.abierta {
-            panel.cerrar(motivo: "clic en el chip")
+        if globo.isShown {
+            globo.performClose(nil)
             return
         }
         modelo.cargar()
         if !modelo.buscandoVersion { modelo.avisoVersion = nil }
-        panel.abrir(debajoDe: boton, activar: activar)
+        if activar { NSApp.activate(ignoringOtherApps: true) }
+        globo.show(relativeTo: boton.bounds, of: boton, preferredEdge: .minY)
+        if activar { globo.contentViewController?.view.window?.makeKey() }
+    }
+
+    /// El alto sigue al contenido, pero nunca más que la pantalla: así macOS no tiene que empujar el globo.
+    func ajustarAlto(_ alto: CGFloat) {
+        let pantalla = (item.button?.window?.screen ?? NSScreen.main)?.visibleFrame.height ?? 800
+        let nuevo = min(ceil(alto), pantalla - 40)
+        guard nuevo > 0, abs(nuevo - globo.contentSize.height) > 1 else { return }
+        globo.contentSize = NSSize(width: anchoDelPanel, height: nuevo)
+    }
+
+    /// Ancho fijo del chip, el de «100 %» (más la flecha si hay versión nueva): no cambia con el número.
+    func anchoDelChip() -> CGFloat {
+        let texto = " 100 %" + (modelo.hayVersionNueva ? " ↑" : "")
+        let letra = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+        return ceil((texto as NSString).size(withAttributes: [.font: letra]).width) + 16 + 10
     }
 
     func refrescar() {
         modelo.refrescarRapido()
         guard let boton = item.button else { return }
+        let ancho = anchoDelChip()
+        if abs(item.length - ancho) > 0.5 { item.length = ancho }
         let m = modelo.memoria
         let simbolo = modelo.pausa != nil ? "pause.circle" : (modelo.presion ? "memorychip.fill" : "memorychip")
         let imagen = NSImage(systemSymbolName: simbolo, accessibilityDescription: "Aligera")
