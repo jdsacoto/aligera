@@ -1,11 +1,22 @@
 #!/bin/zsh
-# Compila Aligera (el icono y panel del Vigilante de RAM) y arma la app con su logo.
+# Compila Aligera (el icono y panel del Vigilante de RAM) y arma la app con su logo
+# y con una copia del vigilante dentro (Contents/Resources/motor), para instalarlo desde la app.
+#   compilar.sh            -> ~/Applications/Aligera.app
+#   compilar.sh <ruta.app> -> otra ruta (la usa hacer-dmg.sh)
 set -e
 AQUI="${0:A:h}"
-APP="$HOME/Applications/Aligera.app"
+RAIZ="${AQUI:h}"
+APP="${1:-$HOME/Applications/Aligera.app}"
+VERSION="$(cat "$RAIZ/VERSION")"
 TMP="$(mktemp -d)"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-xcrun swiftc -O -o "$APP/Contents/MacOS/Aligera" "$AQUI/main.swift" -framework AppKit -framework SwiftUI
+
+# Universal (Apple Silicon e Intel), para macOS 14 o más nuevo.
+for arq in arm64 x86_64; do
+  xcrun swiftc -O -target "$arq-apple-macos14.0" -o "$TMP/Aligera-$arq" "$AQUI/main.swift" \
+    -framework AppKit -framework SwiftUI
+done
+lipo -create "$TMP/Aligera-arm64" "$TMP/Aligera-x86_64" -output "$APP/Contents/MacOS/Aligera"
 
 # Logo: se dibuja con logo.swift y se convierte a los tamaños que pide macOS.
 xcrun swift "$AQUI/logo.swift" "$TMP/logo.png"
@@ -18,7 +29,16 @@ iconutil -c icns "$TMP/Aligera.iconset" -o "$APP/Contents/Resources/Aligera.icns
 cp "$TMP/logo.png" "$AQUI/logo.png"
 rm -rf "$TMP"
 
-cat > "$APP/Contents/Info.plist" <<'PLIST'
+# El vigilante que la app instala.
+MOTOR="$APP/Contents/Resources/motor"
+rm -rf "$MOTOR"
+mkdir -p "$MOTOR/instalacion"
+cp "$RAIZ/vigilante.py" "$RAIZ/pruebas.py" "$RAIZ/config.json" "$RAIZ/VERSION" "$MOTOR/"
+cp "$RAIZ/instalacion/vigilante-ram" "$RAIZ/instalacion/instalar-motor.sh" \
+   "$RAIZ/instalacion/local.vigilante-ram.plist" "$RAIZ/instalacion/local.vigilante-ram-icono.plist" "$MOTOR/instalacion/"
+chmod +x "$MOTOR/instalacion/vigilante-ram" "$MOTOR/instalacion/instalar-motor.sh"
+
+cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -29,13 +49,14 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleExecutable</key><string>Aligera</string>
   <key>CFBundleIconFile</key><string>Aligera</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.1</string>
-  <key>CFBundleVersion</key><string>2</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
+  <key>NSHumanReadableCopyright</key><string>© 2026 jdsacoto · Licencia MIT</string>
 </dict>
 </plist>
 PLIST
-codesign --force --sign - "$APP" >/dev/null 2>&1
+codesign --force --deep --sign - "$APP" >/dev/null 2>&1
 touch "$APP"
-echo "Compilado: $APP"
+echo "Compilado: $APP ($VERSION)"

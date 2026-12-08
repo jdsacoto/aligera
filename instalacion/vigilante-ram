@@ -1,7 +1,7 @@
 #!/bin/zsh
 # vigilante-ram: libera memoria de lo que ya no se usa (reglas + consulta a Claude).
-# Instalado el 2026-12-07 a pedido del usuario. Programa: ~/.claude/vigilante-ram/vigilante.py
-DIR="$HOME/.claude/vigilante-ram"
+# El programa (vigilante.py) está en la carpeta de arriba de este archivo, aunque se llame por un enlace.
+DIR="${0:A:h:h}"
 PY="$DIR/venv/bin/python"
 ETIQUETA="local.vigilante-ram"
 PLIST="$HOME/Library/LaunchAgents/$ETIQUETA.plist"

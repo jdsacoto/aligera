@@ -25,7 +25,8 @@ echo "4/5  Pruebas"
 
 echo "5/5  Arranque automático"
 for nombre in local.vigilante-ram local.vigilante-ram-icono; do
-  sed "s#__HOME__#$HOME#g" "$DESTINO/instalacion/$nombre.plist" > "$HOME/Library/LaunchAgents/$nombre.plist"
+  sed -e "s#__CARPETA__#$DESTINO#g" -e "s#__APP__#$HOME/Applications/Aligera.app#g" -e "s#__HOME__#$HOME#g" \
+    "$DESTINO/instalacion/$nombre.plist" > "$HOME/Library/LaunchAgents/$nombre.plist"
   launchctl bootout "gui/$(id -u)/$nombre" 2>/dev/null && sleep 2 || true
   launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/$nombre.plist"
 done

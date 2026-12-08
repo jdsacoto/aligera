@@ -19,7 +19,7 @@ Cómo trabaja, en cada revisión (macOS lo ejecuta cada minuto):
    pregunta si hay algo sin guardar) y solo si llevan rato sin usarse.
 
 Todo queda en ~/Library/Logs/vigilante-ram.log y avisa con una notificación.
-Ajustes: ~/.claude/vigilante-ram/config.json. Comando: vigilante-ram.
+Ajustes: config.json, en la misma carpeta que este archivo. Comando: vigilante-ram.
 """
 
 import json
@@ -31,7 +31,9 @@ import sys
 import time
 from pathlib import Path
 
-DIR = Path.home() / ".claude" / "vigilante-ram"
+# La carpeta donde está este archivo: ~/.claude/vigilante-ram en la copia de desarrollo,
+# ~/Library/Application Support/Aligera cuando lo instala la app.
+DIR = Path(__file__).resolve().parent
 RUTA_CONFIG = DIR / "config.json"
 RUTA_ESTADO = DIR / "estado.json"   # solo lo escribe la revisión automática
 RUTA_PAUSA = DIR / "pausa.json"     # lo escribe el comando `pausar`

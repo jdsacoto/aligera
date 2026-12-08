@@ -5,7 +5,7 @@
   <key>Label</key><string>local.vigilante-ram-icono</string>
   <key>ProgramArguments</key>
   <array>
-    <string>__HOME__/Applications/Aligera.app/Contents/MacOS/Aligera</string>
+    <string>__APP__/Contents/MacOS/Aligera</string>
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key>

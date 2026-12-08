@@ -6,7 +6,7 @@ Un vigilante para macOS que libera memoria de lo que ya no se usa. Tiene reglas 
 
 ## Qué hace
 
-macOS ejecuta `vigilante.py tick` cada minuto, con la app de Claude abierta o cerrada.
+macOS ejecuta `vigilante.py tick` cada minuto, con el panel abierto o cerrado.
 
 1. **Sin presión de memoria** solo anota qué app está al frente, para saber cuánto lleva cada una sin usarse.
 2. **Con presión, reglas fijas:**
@@ -29,19 +29,33 @@ A la API de Claude solo van nombres de apps y procesos, y números: memoria, CPU
 
 ## Instalar
 
-Requisitos: macOS, Python 3.9 o superior y Xcode (o sus herramientas de línea de comandos) para compilar la app.
+Requisitos: macOS 14 (Sonoma) o más nuevo, en Apple Silicon o Intel, y Python de Apple (viene con las herramientas de línea de comandos; si faltan, Aligera ofrece instalarlas).
+
+1. Descarga `Aligera-<versión>.dmg` de la página de [versiones](../../releases/latest).
+2. Ábrelo y arrastra **Aligera** a **Aplicaciones**.
+3. Abre Aligera desde Aplicaciones. La app no está firmada por Apple, así que la primera vez macOS la bloquea:
+   ve a **Ajustes del Sistema → Privacidad y seguridad**, baja hasta el aviso de Aligera y pulsa **Abrir igualmente**.
+4. Aparece el chip de memoria en la barra de menús y se abre el panel. Pulsa **Instalar**.
+   Aligera instala su vigilante en `~/Library/Application Support/Aligera`, crea el entorno de Python con el SDK `anthropic` y deja dos arranques automáticos en `~/Library/LaunchAgents`. No pide contraseña.
+5. Opcional: en «Más detalle → Claude», pon tu clave de API de Claude para que opine en los casos dudosos. Sin clave, Aligera funciona igual con sus reglas.
+
+La clave se guarda en `clave-api`, con permisos solo para tu usuario, y **nunca va al repositorio** (está en `.gitignore`).
+
+Cuando instalas una versión nueva de la app, el vigilante se actualiza solo al abrirla. Tus ajustes (`config.json`) no se tocan.
+
+### Desde el código
+
+Para desarrollar: clona el repositorio en `~/.claude/vigilante-ram` y corre `instalar.sh`. Necesita Xcode o sus herramientas de línea de comandos. Si existe esa carpeta, Aligera usa esa copia y no la actualiza nunca desde la app.
 
 ```bash
-git clone <este repositorio> ~/.claude/vigilante-ram
+git clone https://github.com/jdsacoto/aligera.git ~/.claude/vigilante-ram
 ```
 
 ```bash
 ~/.claude/vigilante-ram/instalar.sh
 ```
 
-El instalador crea el entorno de Python con el SDK `anthropic`, enlaza el comando `vigilante-ram` en `~/.local/bin`, compila `~/Applications/Aligera.app`, corre las pruebas y deja dos arranques automáticos en `~/Library/LaunchAgents`.
-
-Después abre Aligera desde el chip de la barra de menús y pon ahí tu clave de API de Claude. La clave se guarda en `clave-api`, con permisos solo para tu usuario, y **nunca va al repositorio** (está en `.gitignore`).
+Para armar el .dmg: `icono/hacer-dmg.sh` (deja `dist/Aligera-<versión>.dmg`). La versión está en `VERSION`.
 
 ## Usar
 
@@ -71,9 +85,11 @@ Desde la terminal:
 | `config.json` | Ajustes |
 | `icono/main.swift` | La app Aligera (SwiftUI) |
 | `icono/logo.swift` | Dibuja el logo |
-| `icono/compilar.sh` | Compila la app y arma su icono |
-| `instalacion/` | El comando `vigilante-ram` y las plantillas de arranque |
-| `instalar.sh` | Instalador |
+| `icono/compilar.sh` | Compila la app (universal), arma su icono y le mete una copia del vigilante |
+| `icono/hacer-dmg.sh` | Arma el .dmg para publicar |
+| `instalacion/` | El comando `vigilante-ram`, las plantillas de arranque e `instalar-motor.sh` (lo usa la app) |
+| `instalar.sh` | Instalador para desarrollo |
+| `VERSION` | Versión de la app y del vigilante |
 
 No se suben: `clave-api`, `estado.json`, `pausa.json` y `venv/`. El registro está en `~/Library/Logs/vigilante-ram.log`.
 
@@ -96,4 +112,8 @@ Después de cambiar `icono/main.swift`:
 vigilante-ram parar; vigilante-ram icono quitar
 ```
 
-Y borrar `~/.claude/vigilante-ram`, `~/Applications/Aligera.app`, `~/.local/bin/vigilante-ram` y los dos archivos `local.vigilante-ram*.plist` de `~/Library/LaunchAgents`.
+Y borrar `~/Library/Application Support/Aligera` (o `~/.claude/vigilante-ram` si lo instalaste desde el código), la app Aligera, `~/.local/bin/vigilante-ram` y los dos archivos `local.vigilante-ram*.plist` de `~/Library/LaunchAgents`.
+
+## Licencia
+
+[MIT](LICENSE).

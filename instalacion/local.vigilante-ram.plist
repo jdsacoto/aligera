@@ -5,9 +5,9 @@
   <key>Label</key><string>local.vigilante-ram</string>
   <key>ProgramArguments</key>
   <array>
-    <string>__HOME__/.claude/vigilante-ram/venv/bin/python</string>
+    <string>__CARPETA__/venv/bin/python</string>
     <string>-u</string>
-    <string>__HOME__/.claude/vigilante-ram/vigilante.py</string>
+    <string>__CARPETA__/vigilante.py</string>
     <string>tick</string>
   </array>
   <key>StartInterval</key><integer>60</integer>

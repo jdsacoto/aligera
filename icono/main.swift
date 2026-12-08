@@ -6,18 +6,29 @@
 // «una interfaz más amigable»: por eso es un panel y no un menú de texto.
 //
 // Este panel solo muestra y cambia ajustes. Quien revisa y cierra cosas es
-// ~/.claude/vigilante-ram/vigilante.py, que macOS ejecuta cada minuto aunque
-// el icono esté cerrado.
+// vigilante.py, que macOS ejecuta cada minuto aunque el icono esté cerrado.
+// La app trae una copia del vigilante (Contents/Resources/motor) y la instala
+// en ~/Library/Application Support/Aligera al pulsar «Instalar». Si ya existe
+// la copia de desarrollo de ~/.claude/vigilante-ram, usa esa.
 //
-// Compilar: ~/.claude/vigilante-ram/icono/compilar.sh
+// Compilar: icono/compilar.sh (y icono/hacer-dmg.sh para el .dmg).
 
 import AppKit
 import Darwin
 import SwiftUI
 
 let casa = FileManager.default.homeDirectoryForCurrentUser
-let carpeta = casa.appendingPathComponent(".claude/vigilante-ram")
-let comando = casa.appendingPathComponent(".local/bin/vigilante-ram").path
+let carpeta: URL = {
+    let args = CommandLine.arguments
+    if let i = args.firstIndex(of: "--carpeta"), i + 1 < args.count {   // solo para pruebas
+        return URL(fileURLWithPath: args[i + 1])
+    }
+    let desarrollo = casa.appendingPathComponent(".claude/vigilante-ram")
+    if FileManager.default.fileExists(atPath: desarrollo.appendingPathComponent("vigilante.py").path) { return desarrollo }
+    return casa.appendingPathComponent("Library/Application Support/Aligera")
+}()
+let comando = carpeta.appendingPathComponent("instalacion/vigilante-ram").path
+let motorEnApp = Bundle.main.resourceURL?.appendingPathComponent("motor")
 let python = carpeta.appendingPathComponent("venv/bin/python").path
 let programa = carpeta.appendingPathComponent("vigilante.py").path
 let rutaRegistro = casa.appendingPathComponent("Library/Logs/vigilante-ram.log")
@@ -124,6 +135,16 @@ func correr(_ ruta: String, _ argumentos: [String]) -> (codigo: Int32, salida: S
     return (proceso.terminationStatus, String(data: datos, encoding: .utf8) ?? "")
 }
 
+func motorInstalado() -> Bool {
+    FileManager.default.fileExists(atPath: python) && FileManager.default.fileExists(atPath: programa)
+}
+
+func versionEn(_ url: URL?) -> String? {
+    guard let url = url, let texto = try? String(contentsOf: url.appendingPathComponent("VERSION"), encoding: .utf8)
+    else { return nil }
+    return texto.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
 func servicioEncendido() -> Bool {
     correr("/bin/launchctl", ["print", "gui/\(getuid())/\(etiquetaServicio)"]).codigo == 0
 }
@@ -215,6 +236,49 @@ final class Modelo: ObservableObject {
     @Published var resultado: Resultado? = nil
     @Published var pidiendoClave = false
     @Published var avisoClave: String? = nil
+    @Published var instalado = motorInstalado()
+    @Published var instalando = false
+    @Published var avisoInstalacion: String? = nil
+    @Published var faltaPython = false
+
+    /// Instala (o actualiza) el vigilante con la copia que trae la app.
+    func instalar() {
+        guard !instalando else { return }
+        guard let motor = motorEnApp,
+              FileManager.default.fileExists(atPath: motor.appendingPathComponent("vigilante.py").path) else {
+            avisoInstalacion = "Esta copia de Aligera no trae el vigilante."
+            return
+        }
+        instalando = true
+        avisoInstalacion = nil
+        DispatchQueue.global(qos: .userInitiated).async {
+            let r = correr("/bin/zsh", [motor.appendingPathComponent("instalacion/instalar-motor.sh").path,
+                                        carpeta.path, Bundle.main.bundlePath])
+            DispatchQueue.main.async {
+                self.instalando = false
+                self.instalado = motorInstalado()
+                self.faltaPython = r.codigo == 3
+                switch r.codigo {
+                case 0: self.avisoInstalacion = nil
+                case 3: self.avisoInstalacion = "Falta Python de Apple. Instala las herramientas de Apple y vuelve a pulsar «Instalar»."
+                case 4: self.avisoInstalacion = "Primero arrastra Aligera a la carpeta Aplicaciones y ábrela desde ahí."
+                default:
+                    let ultima = r.salida.split(separator: "\n").last.map(String.init) ?? ""
+                    self.avisoInstalacion = "No se pudo instalar. \(ultima)"
+                }
+                self.cargar()
+            }
+        }
+    }
+
+    /// Si la app es más nueva que el vigilante instalado, lo actualiza en silencio.
+    /// Nunca toca una copia de desarrollo (con .git).
+    func actualizarSiHaceFalta() {
+        guard instalado,
+              !FileManager.default.fileExists(atPath: carpeta.appendingPathComponent(".git").path),
+              let nueva = versionEn(motorEnApp), nueva != versionEn(carpeta) else { return }
+        instalar()
+    }
 
     /// Lo barato: se refresca cada pocos segundos, también con el panel cerrado.
     func refrescarRapido() {
@@ -349,12 +413,13 @@ struct Panel: View {
     @AppStorage("detalle") private var detalle = false
 
     var color: Color {
-        if !m.encendido || m.pausa != nil { return .gray }
+        if !m.instalado || !m.encendido || m.pausa != nil { return .gray }
         if m.memoria.nivel >= 4 { return .red }
         return m.presion ? .orange : .green
     }
 
     var estado: String {
+        if !m.instalado { return "Sin instalar" }
         if !m.encendido { return "Apagado" }
         if let pausa = m.pausa { return "En pausa hasta las \(hora(pausa))" }
         if m.memoria.nivel >= 4 { return "Memoria al límite" }
@@ -362,6 +427,7 @@ struct Panel: View {
     }
 
     var explicacion: String {
+        if !m.instalado { return "Todavía no vigila: falta instalar su servicio." }
         if !m.encendido { return "El vigilante está apagado: no cerrará nada hasta que lo enciendas." }
         if m.pausa != nil { return "En pausa: mira la memoria, pero no cierra nada." }
         if m.presion {
@@ -375,6 +441,43 @@ struct Panel: View {
         VStack(alignment: .leading, spacing: 10) {
             cabecera
             memoria
+            if !m.instalado || m.instalando {
+                tarjetaBienvenida
+                pie
+            } else {
+                contenido
+            }
+        }
+        .padding(14)
+        .frame(width: 372)
+    }
+
+    var tarjetaBienvenida: some View {
+        Tarjeta(titulo: "Primer paso") {
+            Text("Aligera vigila la memoria cada minuto, aunque cierres este panel. Para eso instala un pequeño servicio en tu usuario. No pide contraseña.")
+                .font(.callout).fixedSize(horizontal: false, vertical: true)
+            Text("Cuando falta memoria, cierra ayudantes de compilación y simuladores sin uso. Con tu clave de API, además le pregunta a Claude qué más sobra.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if let aviso = m.avisoInstalacion {
+                Text(aviso).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 8) {
+                Button { m.instalar() } label: {
+                    Label(m.instalando ? "Instalando…" : "Instalar", systemImage: "arrow.down.circle")
+                }
+                .buttonStyle(.borderedProminent)
+                .focusable(false)            // solo con un clic: una tecla suelta no debe instalar nada
+                .disabled(m.instalando)
+                if m.instalando { ProgressView().controlSize(.small) }
+                if m.faltaPython {
+                    Button("Instalar herramientas de Apple") { correr("/usr/bin/xcode-select", ["--install"]) }
+                }
+            }
+        }
+    }
+
+    var contenido: some View {
+        VStack(alignment: .leading, spacing: 10) {
             botones
             if let trabajando = m.trabajando {
                 HStack(spacing: 8) {
@@ -397,8 +500,6 @@ struct Panel: View {
             botonDetalle
             pie
         }
-        .padding(14)
-        .frame(width: 372)
     }
 
     var cabecera: some View {
@@ -751,10 +852,15 @@ final class Icono: NSObject, NSApplicationDelegate {
     let globo = NSPopover()
 
     func applicationDidFinishLaunching(_ aviso: Notification) {
+        // Una sola copia en marcha (las pruebas, con argumentos, pueden abrir otra).
+        if CommandLine.arguments.count == 1, let id = Bundle.main.bundleIdentifier,
+           NSRunningApplication.runningApplications(withBundleIdentifier: id).count > 1 {
+            exit(0)
+        }
         ponerMenuDeEdicion()
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.target = self
-        item.button?.action = #selector(alternar)
+        item.button?.action = #selector(alternar as () -> Void)
 
         let anfitrion = NSHostingController(rootView: Panel(m: modelo))
         anfitrion.sizingOptions = [.preferredContentSize]
@@ -771,10 +877,14 @@ final class Icono: NSObject, NSApplicationDelegate {
         if let i = args.firstIndex(of: "--probar-guardado"), i + 1 < args.count {
             exit(guardarClave("texto-de-prueba", en: URL(fileURLWithPath: args[i + 1])) ? 0 : 1)
         }
+        modelo.actualizarSiHaceFalta()
+        if !modelo.instalado && !args.contains("--abrir") {   // primera vez: enseña el botón «Instalar»
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { if !self.globo.isShown { self.alternar() } }
+        }
         if args.contains("--abrir") {            // abre el panel al arrancar
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                 if args.contains("--clave") { self.modelo.pidiendoClave = true }
-                self.alternar()
+                self.alternar(activar: false)   // sin quitarle el teclado a la app que se esté usando
                 if args.contains("--simulacro") { self.modelo.liberar(simular: true) }
             }
         }
@@ -800,16 +910,18 @@ final class Icono: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = principal
     }
 
-    @objc func alternar() {
+    @objc func alternar() { alternar(activar: true) }
+
+    func alternar(activar: Bool) {
         guard let boton = item.button else { return }
         if globo.isShown {
             globo.performClose(nil)
             return
         }
         modelo.cargar()
-        NSApp.activate(ignoringOtherApps: true)
+        if activar { NSApp.activate(ignoringOtherApps: true) }
         globo.show(relativeTo: boton.bounds, of: boton, preferredEdge: .minY)
-        globo.contentViewController?.view.window?.makeKey()
+        if activar { globo.contentViewController?.view.window?.makeKey() }
     }
 
     func refrescar() {
