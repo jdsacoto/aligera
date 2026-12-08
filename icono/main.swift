@@ -186,8 +186,9 @@ struct Ocupa: Codable, Identifiable {
     var nombre: String
     var mb: Double
     var nota: String
+    var detalle: String?   // una frase más, solo en «Más detalle» (p. ej., cuándo se apaga un simulador)
     var pct: Double
-    var id: String { nombre }
+    var id: String { nombre + "|" + nota }
 }
 
 struct Hecho: Codable, Identifiable {
@@ -819,15 +820,26 @@ struct Panel: View {
         return Tarjeta(titulo: "Quién carga más la memoria") {
             ForEach(vistas) { fila in
                 VStack(alignment: .leading, spacing: 3) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(fila.nombre).font(.system(size: 12.5, weight: .medium)).lineLimit(1)
-                        Text(fila.nota).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        Spacer(minLength: 4)
-                        Text(fila.pct < 1 ? "<1 %" : "\(Int(fila.pct)) %")
-                            .font(.system(size: 12, design: .rounded)).monospacedDigit()
+                    let pct = Text(fila.pct < 1 ? "<1 %" : "\(Int(fila.pct)) %")
+                        .font(.system(size: 12, design: .rounded)).monospacedDigit()
+                    let nombre = Text(fila.nombre).font(.system(size: 12.5, weight: .medium)).lineLimit(1)
+                    let nota = Text(fila.nota).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    // Si la nota no cabe al lado del nombre, pasa a la línea de abajo.
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            nombre.fixedSize(); nota.fixedSize(); Spacer(minLength: 4); pct
+                        }
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack(alignment: .firstTextBaseline, spacing: 6) { nombre; Spacer(minLength: 4); pct }
+                            nota
+                        }
                     }
                     Barra(parte: fila.pct / mayor,
-                          color: fila.nota.hasPrefix("sin usar") ? .orange : Color.accentColor.opacity(0.75), alto: 4)
+                          color: fila.nota.contains("sin usar") ? .orange : Color.accentColor.opacity(0.75), alto: 4)
+                    if todas, let detalle = fila.detalle {
+                        Text(detalle).font(.caption2).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 .help("Pide \(tamano(fila.mb)) (la columna Memoria del Monitor de Actividad, sumando sus procesos).")
             }

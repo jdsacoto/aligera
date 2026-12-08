@@ -98,6 +98,8 @@ CONFIG_BASE = {
 }
 
 PRUEBAS_EN_CURSO = re.compile(r"(^|/)(xcodebuild|xctest|XCTRunner)(\s|$)|-Runner\.app/")
+PROYECTO_EN_PRUEBAS = re.compile(r"\s-(?:project|workspace)\s+(.+?)\.(?:xcodeproj|xcworkspace)/?(?=\s|$)")
+ESQUEMA_EN_PRUEBAS = re.compile(r"\s-scheme\s+(\S+)")
 CLIENTE_GRADLE = re.compile(r"GradleWrapperMain|org\.gradle\.launcher\.GradleMain|(^|/|\s)gradlew(\s|$)")
 DEMONIO_GRADLE = re.compile(r"org\.gradle\.launcher\.daemon|GradleDaemon")
 DEMONIO_KOTLIN = re.compile(r"KotlinCompileDaemon|kotlin\.daemon")
@@ -390,14 +392,40 @@ def arbol_de_simulador(procesos, udid):
     return raiz, sum(procesos[x]["cpu"] for x in pids), sum(procesos[x]["mem_mb"] for x in pids)
 
 
+def proyecto_de_simulador(procesos, udid):
+    """El proyecto que usa un simulador: el de las pruebas que corren en él o, si no hay,
+    la app instalada (no de Apple) que esté abierta dentro. None si no se sabe."""
+    udid = udid.upper()
+    for p in procesos.values():
+        c = p["comando"]
+        if not PRUEBAS_EN_CURSO.search(c):
+            continue
+        m = UDID_EN_RUTA.search(c) or UDID_EN_DESTINO.search(c)
+        if not m or m.group(1).upper() != udid:
+            continue
+        m = PROYECTO_EN_PRUEBAS.search(c) or ESQUEMA_EN_PRUEBAS.search(c)
+        if m:
+            return os.path.basename(m.group(1))
+    app_dentro = re.compile(r"/Devices/%s/data/Containers/Bundle/Application/[^/]+/([^/]+)\.app/" % re.escape(udid),
+                            re.IGNORECASE)
+    mejor = None
+    for p in procesos.values():
+        m = app_dentro.search(p["comando"])
+        if m and not m.group(1).endswith("-Runner") and (mejor is None or p["mem_mb"] > mejor[1]):
+            mejor = (m.group(1), p["mem_mb"])
+    return mejor[0] if mejor else None
+
+
 def registrar_uso_simuladores(procesos, simuladores, estado, cfg, ahora, frente_simulador, con_pruebas):
-    """Cada minuto: anota la última vez que se usó cada simulador encendido.
+    """Cada minuto: anota la última vez que se usó cada simulador encendido, y su nombre
+    y proyecto para el panel.
 
     Cuenta como uso: tener pruebas, estar haciendo algo (CPU), tener el Simulador al
     frente, o acabar de verse encendido por primera vez.
     """
     uso = estado.setdefault("sim_ultimo_uso", {})
     pruebas = estado.setdefault("sim_ultima_prueba", {})
+    info = estado.setdefault("sim_info", {})
     encendidos = set()
     for sim in simuladores:
         udid = sim["udid"].upper()
@@ -407,7 +435,13 @@ def registrar_uso_simuladores(procesos, simuladores, estado, cfg, ahora, frente_
             pruebas[udid] = ahora
         if udid not in uso or frente_simulador or udid in con_pruebas or cpu > cfg["simulador_max_cpu"]:
             uso[udid] = ahora
-    for mapa in (uso, pruebas):
+        datos = info.setdefault(udid, {})
+        if sim.get("nombre"):
+            datos["nombre"] = sim["nombre"]
+        proyecto = proyecto_de_simulador(procesos, udid)
+        if proyecto:
+            datos["proyecto"] = proyecto   # se recuerda aunque terminen las pruebas
+    for mapa in (uso, pruebas, info):
         for udid in [u for u in mapa if u not in encendidos]:
             del mapa[udid]
 
@@ -1058,18 +1092,21 @@ def lo_que_ocupa(procesos, apps, estado, cfg, ahora, cuantos=6):
             nota = "sin usar hace %s" % duracion(minutos) if minutos >= 5 else "usada hace poco"
         filas.append({"nombre": app["nombre"], "mb": sum(p["mem_mb"] for p in suyos), "nota": nota})
 
-    del_simulador, encendidos = set(), 0
+    del_simulador = {}   # pid -> UDID del simulador donde corre
     for p in procesos.values():
         if ES_SIMULADOR.search(p["comando"]):
-            encendidos += 1
-            del_simulador.update([p["pid"]] + descendientes(procesos, p["pid"]))
+            m = UDID_EN_RUTA.search(p["comando"])
+            udid = m.group(1).upper() if m else "?%d" % p["pid"]
+            for pid in [p["pid"]] + descendientes(procesos, p["pid"]):
+                del_simulador[pid] = udid
+    con_pruebas, sin_destino = simuladores_con_pruebas(p["comando"] for p in procesos.values())
     grupos = {}
     for p in procesos.values():
         c = p["comando"]
         if p["pid"] in contados:
             continue
         if p["pid"] in del_simulador:
-            grupo, nota = "Simuladores de iOS", "%d encendido%s" % (encendidos, "" if encendidos == 1 else "s")
+            grupo, nota = "sim:" + del_simulador[p["pid"]], ""
         elif CHAT_DE_CLAUDE.search(c):
             grupo, nota = "Chats de Claude Code", "abiertos"
         elif "qemu-system" in c and "-avd" in c:
@@ -1086,16 +1123,62 @@ def lo_que_ocupa(procesos, apps, estado, cfg, ahora, cuantos=6):
         g["mb"] += p["mem_mb"]
         g["n"] += 1 if (grupo != "Chats de Claude Code" or p["mem_mb"] >= 100) else 0
     for g in grupos.values():
+        detalle = None
         if g["nombre"] == "Chats de Claude Code":
             g["nota"] = "%d abierto%s" % (g["n"], "" if g["n"] == 1 else "s")
-        filas.append({"nombre": g["nombre"], "mb": g["mb"], "nota": g["nota"]})
+        elif g["nombre"].startswith("sim:"):
+            udid = g["nombre"][4:]
+            g["nombre"], g["nota"], detalle = describir_simulador(
+                udid, proyecto_de_simulador(procesos, udid), estado, cfg, ahora, con_pruebas, sin_destino)
+        filas.append({"nombre": g["nombre"], "mb": g["mb"], "nota": g["nota"], "detalle": detalle})
     filas = [f for f in filas if f["mb"] >= 100]
     filas.sort(key=lambda f: -f["mb"])
     # `pct`: parte de toda la memoria que piden los programas. La suma en GB supera la RAM
     # (macOS comprime y manda a disco), así que el porcentaje dice mejor quién carga la Mac.
     pedido = sum(p["mem_mb"] for p in procesos.values()) or 1
-    return [{"nombre": f["nombre"], "mb": round(f["mb"]), "nota": f["nota"],
+    return [{"nombre": f["nombre"], "mb": round(f["mb"]), "nota": f["nota"], "detalle": f.get("detalle"),
              "pct": round(100 * f["mb"] / pedido)} for f in filas[:cuantos]]
+
+
+def describir_simulador(udid, proyecto, estado, cfg, ahora, con_pruebas, sin_destino):
+    """Nombre, nota y una frase de detalle de un simulador encendido, para el panel.
+
+    Ej.: («Simulador iPad Air 11 M», «Finanzas · pruebas en curso», «Xcode está probando…»).
+    """
+    info = estado.get("sim_info", {}).get(udid, {})
+    proyecto = proyecto or info.get("proyecto")
+    modelo = info.get("nombre") or ""
+    if proyecto and modelo.lower().startswith(proyecto.lower() + " "):
+        modelo = modelo[len(proyecto) + 1:]   # «Finanzas iPad Air» ya dice el proyecto en la nota
+    nombre = "Simulador " + modelo if modelo else "Simulador de iOS"
+    ultimo_uso = estado.get("sim_ultimo_uso", {}).get(udid)
+    ultima_prueba = estado.get("sim_ultima_prueba", {}).get(udid)
+    if udid in con_pruebas:
+        como = "pruebas en curso"
+        detalle = "Xcode está probando en él. No se apaga mientras sigan las pruebas."
+    elif sin_destino:
+        como = "puede tener pruebas"
+        detalle = "Hay pruebas de Xcode que no dicen en qué simulador corren; no se apaga ninguno mientras sigan."
+    else:
+        sin_uso = int((ahora - ultimo_uso) / 60) if ultimo_uso else 0
+        desde_prueba = int((ahora - ultima_prueba) / 60) if ultima_prueba else None
+        if sin_uso >= 5:
+            como = "sin usar hace %s" % duracion(sin_uso)
+        elif desde_prueba is not None and desde_prueba < 5:
+            como = "pruebas recién terminadas"
+        else:
+            como = "en uso"
+        if cfg["reglas"].get("simulador") and cfg.get("simulador_sin_presion"):
+            falta = cfg["simulador_minutos_sin_uso"] - sin_uso
+            if desde_prueba is not None:
+                falta = max(falta, cfg["simulador_minutos_sin_pruebas"] - desde_prueba)
+            detalle = "Si nadie lo usa, Aligera lo apaga en unos %s." % duracion(max(falta, 1))
+        elif cfg["reglas"].get("simulador"):
+            detalle = "El apagado automático está desactivado: solo se apaga si falta memoria."
+        else:
+            detalle = "Aligera no apaga simuladores (regla desactivada)."
+    nota = "%s · %s" % (proyecto, como) if proyecto else como
+    return nombre, nota, detalle
 
 
 def hechos_del_registro(texto, cuantos=4):

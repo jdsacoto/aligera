@@ -697,10 +697,61 @@ class Panel(unittest.TestCase):
             ("Safari", 2000, "la estás usando"),
             ("Claude", 1500, "protegida"),
             ("Notion", 900, "sin usar hace 2 h"),
-            ("Simuladores de iOS", 820, "1 encendido"),
+            ("Simulador de iOS", 820, "en uso"),
             ("Chats de Claude Code", 640, "2 abiertos"),
         ])
         self.assertEqual(len(v.lo_que_ocupa(procesos, apps, estado, cfg(), AHORA, cuantos=3)), 3)
+
+    XCODEBUILD = ("/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test -onlyUsePackageVersionsFromResolvedFile"
+                  " -project Finanzas.xcodeproj -scheme Finanzas -destination platform=iOS Simulator,id=%s" % UDID)
+
+    def test_dice_de_que_proyecto_es_un_simulador(self):
+        dentro = "/Users/x/Library/Developer/CoreSimulator/Devices/%s/data/Containers/Bundle/Application/AB12/%s.app/%s"
+        self.assertEqual(v.proyecto_de_simulador(tabla(proc(1, self.XCODEBUILD)), UDID), "Finanzas")
+        self.assertIsNone(v.proyecto_de_simulador(tabla(proc(1, self.XCODEBUILD)), OTRO_UDID))
+        con_espacios = "/x/xcodebuild test -workspace /Users/x/Mi App/Mi App.xcworkspace -destination id=%s" % UDID
+        self.assertEqual(v.proyecto_de_simulador(tabla(proc(1, con_espacios)), UDID), "Mi App")
+        solo_esquema = "/x/xcodebuild test -scheme Pianissimo -destination id=%s" % UDID
+        self.assertEqual(v.proyecto_de_simulador(tabla(proc(1, solo_esquema)), UDID), "Pianissimo")
+        # Sin pruebas: la app abierta dentro del simulador (no la que corre las pruebas).
+        apps = tabla(proc(2, dentro % (OTRO_UDID, "Pianissimo", "Pianissimo"), 250),
+                     proc(3, dentro % (OTRO_UDID, "PianissimoUITests-Runner", "PianissimoUITests-Runner"), 400))
+        self.assertEqual(v.proyecto_de_simulador(apps, OTRO_UDID), "Pianissimo")
+        self.assertIsNone(v.proyecto_de_simulador(apps, UDID))
+
+    def test_una_fila_por_simulador_con_su_proyecto_y_lo_que_hace(self):
+        otro_sim = LAUNCHD_SIM.replace(UDID, OTRO_UDID)
+        procesos = tabla(
+            proc(80, LAUNCHD_SIM, 20), proc(81, "/algo/RuntimeRoot/usr/libexec/backboardd", 3000, ppid=80),
+            proc(90, otro_sim, 20), proc(91, "/algo/RuntimeRoot/usr/libexec/backboardd", 1500, ppid=90),
+            proc(5, self.XCODEBUILD, 120),
+        )
+        estado = {"sim_info": {UDID: {"nombre": "Finanzas iPad Air 11 M"},
+                               OTRO_UDID: {"nombre": "iPhone 17", "proyecto": "Pianissimo"}},
+                  "sim_ultimo_uso": {UDID: AHORA, OTRO_UDID: AHORA - 12 * 60},
+                  "sim_ultima_prueba": {OTRO_UDID: AHORA - 40 * 60}}
+        filas = v.lo_que_ocupa(procesos, [], estado, cfg(), AHORA, cuantos=10)
+        self.assertEqual([(f["nombre"], f["mb"], f["nota"]) for f in filas], [
+            ("Simulador iPad Air 11 M", 3020, "Finanzas · pruebas en curso"),
+            ("Simulador iPhone 17", 1520, "Pianissimo · sin usar hace 12 min"),
+            ("Pruebas de Xcode", 120, "en curso"),
+        ])
+        self.assertIn("No se apaga mientras sigan", filas[0]["detalle"])
+        self.assertEqual(filas[1]["detalle"], "Si nadie lo usa, Aligera lo apaga en unos 18 min.")
+        # Con el apagado automático desactivado lo dice.
+        sin_auto = v.lo_que_ocupa(procesos, [], estado, cfg(simulador_sin_presion=False), AHORA, cuantos=10)
+        self.assertIn("desactivado", sin_auto[1]["detalle"])
+
+    def test_recuerda_el_proyecto_de_un_simulador_al_terminar_las_pruebas(self):
+        sims = [{"udid": UDID, "nombre": "Finanzas iPad Air 11 M"}]
+        estado = {}
+        con = tabla(proc(80, LAUNCHD_SIM, 20), proc(5, self.XCODEBUILD, 120))
+        v.registrar_uso_simuladores(con, sims, estado, cfg(), AHORA, False, {UDID})
+        self.assertEqual(estado["sim_info"], {UDID: {"nombre": "Finanzas iPad Air 11 M", "proyecto": "Finanzas"}})
+        v.registrar_uso_simuladores(tabla(proc(80, LAUNCHD_SIM, 20)), sims, estado, cfg(), AHORA + 60, False, set())
+        self.assertEqual(estado["sim_info"][UDID]["proyecto"], "Finanzas")
+        v.registrar_uso_simuladores({}, [], estado, cfg(), AHORA + 120, False, set())
+        self.assertEqual(estado["sim_info"], {})   # ya apagado
 
     def test_hechos_del_registro(self):
         registro = ("2026-12-07 19:29:33  Consulta a Claude fallida: falta iniciar sesión\n"
