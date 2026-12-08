@@ -116,6 +116,7 @@ After changing `icono/main.swift`:
 - App usage is sampled once a minute by checking which app is in front; a use of a few seconds may not count.
 - Used memory is computed as in Activity Monitor (total minus file cache minus free), from `vm_stat`.
 - The «Quién carga más la memoria» (What uses the most memory) list is a percentage of what all programs request. It is not in GB because each process's footprint counts compressed memory at full size, and the sum exceeds the RAM.
+- Each iOS simulator gets its own row, with its model, the project using it and what it is doing (for example, «Finanzas · pruebas en curso», tests running, or «sin usar hace 12 min», unused for 12 min). The project comes from the Xcode test command or from the app open inside the simulator. «Más detalle» says when Aligera would shut it down.
 - The default model is `claude-opus-5-5` with «low» effort. Each request costs a few cents of API usage.
 
 ## Uninstall
