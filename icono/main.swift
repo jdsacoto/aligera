@@ -1008,9 +1008,16 @@ final class Icono: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ aviso: Notification) {
         // Una sola copia en marcha (las pruebas, con argumentos, pueden abrir otra).
-        if CommandLine.arguments.count == 1, let id = Bundle.main.bundleIdentifier,
-           NSRunningApplication.runningApplications(withBundleIdentifier: id).count > 1 {
-            exit(0)
+        // Al reiniciar, la copia vieja puede tardar en cerrarse: solo cuentan las que siguen vivas,
+        // y se vuelve a mirar al rato para no apagar la nueva por error.
+        func hayOtraCopia() -> Bool {
+            guard CommandLine.arguments.count == 1, let id = Bundle.main.bundleIdentifier else { return false }
+            return NSRunningApplication.runningApplications(withBundleIdentifier: id)
+                .contains { $0 != NSRunningApplication.current && !$0.isTerminated }
+        }
+        if hayOtraCopia() {
+            Thread.sleep(forTimeInterval: 2)
+            if hayOtraCopia() { exit(0) }
         }
         ponerMenuDeEdicion()
         item = NSStatusBar.system.statusItem(withLength: anchoDelChip())
