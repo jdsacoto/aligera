@@ -19,7 +19,7 @@ JBR = "/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin/java"
 GRADLE = JBR + " -Xmx2g -cp /Users/x/.gradle/lib/gradle-daemon-main-8.9.jar org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.9"
 KOTLIN = JBR + " -Dkotlin.daemon.jvm.options=x org.jetbrains.kotlin.daemon.KotlinCompileDaemon"
 UDID = "0A4A8DC7-017A-40C7-AD9A-C5C449EA4B63"
-OTRO_UDID = "F9E770AD-949F-4008-9166-42AA57246C1E"
+OTRO_UDID = "5B1E2C3D-4F50-4A6B-8C7D-9E0F1A2B3C4D"
 LAUNCHD_SIM = "launchd_sim /Users/x/Library/Developer/CoreSimulator/Devices/%s/data/var/run/launchd_bootstrap.plist" % UDID
 
 
