@@ -38,6 +38,7 @@ struct Memoria {
     var comprimidaMB: Double
     var cacheMB: Double
     var swapMB: Double
+    var swapTotalMB: Double = 0
     var nivel: Int
     var usadaPct: Int { totalMB > 0 ? Int((100 * usadaMB / totalMB).rounded()) : 0 }
     var librePct: Int { max(0, 100 - usadaPct) }
@@ -81,6 +82,7 @@ func leerMemoria() -> Memoria {
                    comprimidaMB: Double(info.compressor_page_count) * aMB,
                    cacheMB: cache,
                    swapMB: haySwap ? Double(swap.xsu_used) / 1_048_576 : 0,
+                   swapTotalMB: haySwap ? Double(swap.xsu_total) / 1_048_576 : 0,
                    nivel: enteroDelSistema("kern.memorystatus_vm_pressure_level") ?? 1)
 }
 
@@ -435,11 +437,44 @@ struct Panel: View {
                 leyenda(.orange, "Sistema", mem.fijaMB)
                 leyenda(.yellow, "Comprimida", mem.comprimidaMB)
             }
-            Text("Libre de verdad: \(tamano(mem.disponibleMB))  ·  En disco (swap): \(tamano(mem.swapMB))")
+            Text("Libre de verdad: \(tamano(mem.disponibleMB))")
                 .font(.caption).foregroundStyle(.secondary)
+            swapFila(mem)
             Text(explicacion).font(.callout).fixedSize(horizontal: false, vertical: true)
         }
         .help("Las mismas cifras que el Monitor de Actividad, pestaña Memoria.")
+    }
+
+    /// «Swap usado», como en el Monitor de Actividad: lo que macOS pasó al disco.
+    func swapFila(_ mem: Memoria) -> some View {
+        let colorSwap: Color = mem.swapMB > 4096 ? .red : (mem.swapMB > 1024 ? .orange : .green)
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline) {
+                Image(systemName: "internaldrive").foregroundStyle(colorSwap)
+                Text("Swap usado").font(.callout.weight(.semibold))
+                Spacer()
+                Text(tamano(mem.swapMB)).font(.system(size: 15, weight: .semibold, design: .rounded))
+                    .foregroundStyle(colorSwap)
+                if mem.swapTotalMB > 0 {
+                    Text("de \(tamano(mem.swapTotalMB))").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if mem.swapTotalMB > 0 {
+                GeometryReader { g in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.primary.opacity(0.10))
+                        Capsule().fill(colorSwap)
+                            .frame(width: g.size.width * min(1, mem.swapMB / mem.swapTotalMB))
+                    }
+                }
+                .frame(height: 6)
+            }
+            Text(mem.swapMB < 1 ? "Nada en el disco: todo cabe en la RAM."
+                 : "Memoria que macOS pasó al disco porque no cabía en la RAM. Mientras más, más lenta la Mac.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.top, 2)
+        .help("Lo mismo que «Swap usado» en el Monitor de Actividad. macOS crea y agranda el archivo de swap según lo necesite.")
     }
 
     func leyenda(_ color: Color, _ nombre: String, _ mb: Double) -> some View {
@@ -724,7 +759,7 @@ final class Icono: NSObject, NSApplicationDelegate {
         boton.attributedTitle = NSAttributedString(
             string: " \(m.usadaPct) %",
             attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: modelo.presion ? .semibold : .regular)])
-        boton.toolTip = "Aligera: \(m.usadaPct) % de memoria usada (\(tamano(m.usadaMB)) de \(Int((m.totalMB / 1024).rounded())) GB)"
+        boton.toolTip = "Aligera: \(m.usadaPct) % de memoria usada (\(tamano(m.usadaMB)) de \(Int((m.totalMB / 1024).rounded())) GB) · swap usado \(tamano(m.swapMB))"
             + (modelo.presion ? ", memoria justa" : "") + (modelo.pausa != nil ? " (en pausa)" : "")
     }
 }
