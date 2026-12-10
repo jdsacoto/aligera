@@ -16,6 +16,8 @@ macOS ejecuta `vigilante.py tick` cada minuto, con el panel abierto o cerrado.
    - apaga los simuladores de iOS sin pruebas recientes y casi sin actividad.
 3. **Si sigue la presión, consulta a Claude:** le manda la lista de lo que más ocupa y Claude decide para cada cosa: cerrar, avisar o dejar. Como mucho una consulta cada 30 minutos (120 si no hubo nada que hacer).
 
+Aparte de la memoria, **limpia el disco de los simuladores apagados**. El sistema de cada simulador de iOS acumula fondos de pantalla (`PRBPosterExtensionDataStore`) y registros (`diagnostics`) que pueden sumar decenas de GB, y que él mismo vuelve a crear al encender. Cada 6 horas Aligera mide esas dos carpetas en los simuladores que llevan 30 minutos o más apagados y las borra donde pasan de 1 GB. Las apps instaladas y sus datos quedan igual. Se puede apagar en «Más detalle → Automático».
+
 ### Protecciones
 
 Mandan sobre lo que diga Claude:
@@ -24,6 +26,7 @@ Mandan sobre lo que diga Claude:
 - Solo cierra apps con ventana que llevan 30 minutos o más sin usarse, y con el cierre normal de macOS: una app con cambios sin guardar pregunta antes.
 - De Xcode, Android Studio, el Simulador y los procesos de fondo (por ejemplo, el emulador de Android) solo avisa.
 - No toca un simulador mientras tenga pruebas, ni justo después; si unas pruebas no dicen en qué simulador corren, no toca ninguno. Tampoco detiene los ayudantes de Gradle durante una compilación ni justo después.
+- La limpieza de disco solo entra en simuladores apagados, nunca en uno encendido ni en uno que Xcode esté por encender, y vuelve a comprobarlo justo antes de borrar. Solo borra esas dos carpetas: no sigue enlaces ni sale de la carpeta del simulador.
 
 ### Qué sale de la Mac
 
@@ -69,7 +72,7 @@ Para armar el .dmg: `icono/hacer-dmg.sh` (deja `dist/Aligera-<versión>.dmg`). L
 
 ## Usar
 
-Desde Aligera: «Liberar ahora», «Ver antes» (simulacro), «Pausar», los interruptores de Claude y el cuadro de la clave.
+Desde Aligera: «Liberar ahora», «Ver antes» (simulacro), «Pausar», los interruptores de «Automático» (apagar simuladores sin uso y limpiar su disco), los de Claude y el cuadro de la clave.
 
 Desde la terminal:
 
@@ -78,9 +81,11 @@ Desde la terminal:
 | `vigilante-ram estado` | Memoria actual y si el servicio corre |
 | `vigilante-ram revisar` | Simulacro: qué cerraría ahora, sin cerrar nada |
 | `vigilante-ram revisar --consultar` | Simulacro que además pregunta a Claude |
+| `vigilante-ram disco --simular` | Simulacro: qué simuladores apagados limpiaría y cuánto disco liberaría |
+| `vigilante-ram disco` | Limpia ya el disco de los simuladores apagados, sin esperar las 6 horas |
 | `vigilante-ram pausar [min]` / `reanudar` | Pausa (120 minutos si no se dice) |
 | `vigilante-ram registro [líneas]` | Lo último que hizo |
-| `vigilante-ram interruptor claude\|cierre\|avisos\|simuladores [si\|no]` | Ver o cambiar: consultar a Claude, dejarle cerrar apps, notificaciones, apagar simuladores sin uso aunque sobre memoria |
+| `vigilante-ram interruptor claude\|cierre\|avisos\|simuladores\|disco [si\|no]` | Ver o cambiar: consultar a Claude, dejarle cerrar apps, notificaciones, apagar simuladores sin uso aunque sobre memoria, limpiar el disco de los simuladores apagados |
 | `vigilante-ram ajustes` | Abre `config.json` (umbrales, apps protegidas, modelo) |
 | `vigilante-ram iniciar` / `parar` | Enciende o apaga el servicio |
 | `vigilante-ram icono abrir\|quitar` | La app de la barra de menús |
@@ -91,7 +96,7 @@ Desde la terminal:
 | Archivo | Para qué |
 |---|---|
 | `vigilante.py` | El programa: reglas, consulta a Claude, protecciones y órdenes |
-| `pruebas.py` | Pruebas con dobles; no tocan la Mac ni la API |
+| `pruebas.py` | Pruebas con dobles; no tocan la Mac ni la API (las de disco borran solo en una carpeta temporal) |
 | `config.json` | Ajustes |
 | `icono/main.swift` | La app Aligera (SwiftUI) |
 | `icono/logo.swift` | Dibuja el logo |
@@ -115,6 +120,7 @@ Después de cambiar `icono/main.swift`:
 - La memoria usada se calcula como en el Monitor de Actividad (total menos caché de archivos y menos lo libre), a partir de `vm_stat`.
 - La lista «Quién carga más la memoria» va en porcentaje de lo que piden todos los programas. No va en GB porque la huella de cada proceso cuenta la memoria comprimida a tamaño completo y la suma supera la RAM.
 - Cada simulador de iOS sale en su propia fila, con su modelo, el proyecto que lo usa y lo que hace (por ejemplo, «Finanzas · pruebas en curso» o «sin usar hace 12 min»). El proyecto sale de la orden de pruebas de Xcode o de la app abierta dentro del simulador. En «Más detalle» dice cuándo lo apagaría Aligera.
+- La limpieza de disco no borra los recursos que cada simulador descarga (`MobileAsset`, unos 2 GB fijos por simulador): se vuelven a descargar al encender, así que borrarlos no ahorra nada. Para recuperar ese espacio hay que borrar los simuladores que ya no se usan. Un simulador limpio vuelve a acumular basura mientras está encendido, y se limpia otra vez cuando pasa de 1 GB.
 - El modelo por defecto es `claude-opus-5-5` con esfuerzo «low». Cada consulta cuesta unos céntimos de API.
 
 ## Quitar

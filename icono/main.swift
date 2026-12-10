@@ -206,6 +206,7 @@ struct DatosPanel: Codable {
     var avisos: Bool
     var simuladores: Bool?            // opcionales: un vigilante viejo no los manda
     var minutos_simuladores: Int?
+    var disco: Bool?                  // limpiar el disco de los simuladores apagados
     var ocupan: [Ocupa]
     var hechos: [Hecho]
 }
@@ -219,6 +220,7 @@ struct Linea: Codable, Identifiable {
 struct Resultado: Codable {
     var lineas: [Linea]
     var liberado_mb: Double
+    var disco_mb: Double? = nil       // disco liberado en simuladores apagados (un vigilante viejo no lo manda)
 }
 
 // ------------------------------------------------------- versiones nuevas
@@ -262,6 +264,8 @@ final class Modelo: ObservableObject {
     @Published var avisos = true
     @Published var simuladores = true
     @Published var minutosSimuladores = 30
+    @Published var disco = false
+    @Published var hayDisco = false   // el vigilante instalado sabe limpiar el disco de los simuladores
     @Published var hayClave = false
     @Published var trabajando: String? = nil
     @Published var tituloResultado = ""
@@ -402,6 +406,8 @@ final class Modelo: ObservableObject {
                     self.avisos = datos.avisos
                     self.simuladores = datos.simuladores ?? true
                     self.minutosSimuladores = datos.minutos_simuladores ?? 30
+                    self.disco = datos.disco ?? false
+                    self.hayDisco = datos.disco != nil
                 }
             }
         }
@@ -419,7 +425,8 @@ final class Modelo: ObservableObject {
             DispatchQueue.main.async {
                 self.trabajando = nil
                 self.tituloResultado = simular ? "Esto es lo que haría"
-                    : (r.liberado_mb > 0 ? "Liberé unos \(tamano(r.liberado_mb))" : "Revisión hecha")
+                    : (r.liberado_mb > 0 ? "Liberé unos \(tamano(r.liberado_mb))"
+                       : ((r.disco_mb ?? 0) > 0 ? "Liberé \(tamano(r.disco_mb ?? 0)) de disco" : "Revisión hecha"))
                 self.resultado = r
                 self.cargar()
             }
@@ -890,6 +897,18 @@ struct Panel: View {
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if m.hayDisco {
+                Toggle(isOn: Binding(get: { m.disco }, set: { m.disco = $0; m.cambiar("disco", $0) })) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Limpiar el disco de los simuladores apagados").font(.system(size: 12.5))
+                        Text(m.disco
+                             ? "Borra los fondos de pantalla y registros que acumulan (pueden ser decenas de GB). Tus apps y sus datos quedan igual."
+                             : "No limpia el disco de los simuladores.")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
         }
         .toggleStyle(.switch)

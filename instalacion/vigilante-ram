@@ -18,7 +18,7 @@ servicio() {
 case "${1:-estado}" in
   estado)   servicio; exec "$PY" "$DIR/vigilante.py" estado ;;
   revisar)  exec "$PY" "$DIR/vigilante.py" "$@" ;;
-  pausar|reanudar|tick|interruptor|anotar) exec "$PY" "$DIR/vigilante.py" "$@" ;;
+  pausar|reanudar|tick|interruptor|anotar|disco) exec "$PY" "$DIR/vigilante.py" "$@" ;;
   icono)
     ICONO="local.vigilante-ram-icono"
     case "${2:-abrir}" in
@@ -37,13 +37,16 @@ Uso: vigilante-ram [orden]
   estado               cómo está la memoria ahora y si el servicio corre
   revisar              simulacro: qué cerraría ahora (no cierra nada)
   revisar --consultar  simulacro que además le pregunta a Claude (gasta unos céntimos de API)
+  disco --simular      simulacro: qué simuladores apagados limpiaría y cuánto disco liberaría
+  disco                limpiar ya el disco de los simuladores apagados (fondos de pantalla y registros)
   pausar [minutos]     no hacer nada durante ese tiempo (120 si no se dice)
   reanudar             quitar la pausa
   registro [líneas]    lo último que hizo
   ajustes              abrir los ajustes (umbrales, apps protegidas, modelo)
   iniciar | parar      encender o apagar el servicio
-  interruptor claude|cierre|avisos|simuladores [si|no]   ver o cambiar: consultar a Claude, dejarle cerrar apps,
-                       notificaciones, apagar simuladores sin uso aunque sobre memoria
+  interruptor claude|cierre|avisos|simuladores|disco [si|no]   ver o cambiar: consultar a Claude, dejarle cerrar
+                       apps, notificaciones, apagar simuladores sin uso aunque sobre memoria, limpiar el disco
+                       de los simuladores apagados
   icono abrir|quitar   el icono de la barra de menús
   pruebas              correr las pruebas del programa
 AYUDA

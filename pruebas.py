@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Pruebas del vigilante de RAM. No tocan la Mac ni la API: usan dobles.
+(Las de «DiscoDeVerdad» borran archivos de verdad, pero solo en una carpeta temporal.)
 
 Correr con:  ~/.claude/vigilante-ram/venv/bin/python ~/.claude/vigilante-ram/pruebas.py
 """
 
 import copy
 import json
+import os
+import plistlib
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -45,11 +49,14 @@ MEM_MAL = {"nivel_presion": 2, "libre_pct": 12, "swap_mb": 3000.0}
 
 
 class SistemaFalso:
-    def __init__(self, memorias, procesos=None, apps=None, sims=None):
+    def __init__(self, memorias, procesos=None, apps=None, sims=None, apagados=None):
         self.memorias = list(memorias)
         self._procesos, self._apps, self._sims = procesos or {}, apps or [], sims or []
+        self._apagados = apagados or []   # simuladores apagados, con su basura ya medida
         self.llamadas, self.notas, self.avisos = [], [], []
         self.cierre_funciona = True
+        self.mediciones_de_disco = 0      # cuántas veces se midió el disco de los simuladores
+        self.limpieza_libera = None       # MB que «libera» limpiar_simulador; None: toda la basura
         self.actividad = {"pruebas_ios": False, "gradle": False}
 
     def actividad_de_desarrollo(self):
@@ -91,6 +98,16 @@ class SistemaFalso:
     def apagar_simulador(self, udid):
         self.llamadas.append(("apagar_simulador", udid))
         return True
+
+    def simuladores_apagados(self, min_minutos=0):
+        self.mediciones_de_disco += 1
+        return [s for s in self._apagados if s["minutos_apagado"] >= min_minutos]
+
+    def limpiar_simulador(self, udid):
+        self.llamadas.append(("limpiar_simulador", udid))
+        if self.limpieza_libera is not None:
+            return self.limpieza_libera
+        return next(s["basura_mb"] for s in self._apagados if s["udid"] == udid)
 
     def notificar(self, titulo, texto):
         self.avisos.append((titulo, texto))
@@ -776,6 +793,423 @@ class Panel(unittest.TestCase):
         self.assertEqual([l["tipo"] for l in r["lineas"]], ["info", "error"])
         r = v.resumen_amigable(dict(base, acciones=[], consulta={"resumen": "Todo está en uso", "uso": {}}))
         self.assertEqual(r["lineas"][-1], {"tipo": "claude", "texto": "Claude: Todo está en uso"})
+
+
+# ------------------------------------------------- disco de los simuladores
+
+def apagado(udid=UDID, nombre="Finanzas iPad Air 11 M", minutos=120.0, basura=22_500.0):
+    return {"udid": udid, "nombre": nombre, "minutos_apagado": minutos, "basura_mb": basura}
+
+
+class ReglaDiscoSimuladores(unittest.TestCase):
+    def test_limpia_el_apagado_con_mucha_basura(self):
+        acciones = v.regla_disco_simuladores([apagado()], set(), cfg())
+        self.assertEqual(len(acciones), 1)
+        a = acciones[0]
+        self.assertEqual((a["tipo"], a["udid"], a["disco_mb"], a["mem_mb"], a["origen"]),
+                         ("limpiar_simulador", UDID, 22_500, 0, "regla"))
+        self.assertEqual(a["nombre"], "Simulador «Finanzas iPad Air 11 M»")
+        self.assertEqual(a["motivo"], "apagado hace 2 h: fondos de pantalla y registros acumulados")
+
+    def test_no_toca_el_recien_apagado(self):
+        # 29 min: puede ser la pausa entre dos corridas de pruebas de un chat
+        self.assertEqual(v.regla_disco_simuladores([apagado(minutos=29)], set(), cfg()), [])
+        self.assertEqual(len(v.regla_disco_simuladores([apagado(minutos=30)], set(), cfg())), 1)
+
+    def test_no_toca_el_que_tiene_poca_basura(self):
+        self.assertEqual(v.regla_disco_simuladores([apagado(basura=1023)], set(), cfg()), [])
+        self.assertEqual(len(v.regla_disco_simuladores([apagado(basura=1024)], set(), cfg())), 1)
+        self.assertEqual(len(v.regla_disco_simuladores([apagado(basura=300)], set(), cfg(disco_sim_min_mb=200))), 1)
+
+    def test_no_toca_el_que_xcode_esta_por_encender(self):
+        # xcodebuild ya corre con -destination id=<este>: está apagado solo un instante más
+        otro = apagado(udid=OTRO_UDID, nombre="iPhone 17")
+        acciones = v.regla_disco_simuladores([apagado(), otro], {UDID}, cfg())
+        self.assertEqual([a["udid"] for a in acciones], [OTRO_UDID])
+        self.assertEqual(v.regla_disco_simuladores([apagado(udid=UDID.lower())], {UDID}, cfg()), [])
+
+    def test_regla_apagada(self):
+        self.assertEqual(v.regla_disco_simuladores([apagado()], set(), cfg(reglas={"disco_simuladores": False})), [])
+
+    def test_de_fabrica_viene_encendida_y_con_umbrales_prudentes(self):
+        self.assertTrue(v.CONFIG_BASE["reglas"]["disco_simuladores"])
+        self.assertGreaterEqual(v.CONFIG_BASE["disco_sim_min_mb"], 1024)
+        self.assertGreaterEqual(v.CONFIG_BASE["disco_sim_minutos_apagado"], 30)
+        # los 30 min apagado cubren de sobra la pausa que protege a los simuladores encendidos
+        self.assertGreaterEqual(v.CONFIG_BASE["disco_sim_minutos_apagado"], v.CONFIG_BASE["simulador_minutos_sin_pruebas"])
+
+    def test_solo_se_borran_fondos_y_registros(self):
+        # Ni las apps y sus datos (Containers) ni los recursos descargados (MobileAsset).
+        self.assertEqual(v.BASURA_DE_SIMULADOR, (("Library", "Application Support", "PRBPosterExtensionDataStore"),
+                                                 ("var", "db", "diagnostics")))
+
+
+class LimpiezaDeDisco(unittest.TestCase):
+    """El paso de disco dentro de la revisión de cada minuto."""
+
+    def nunca(self):
+        self.fail("no debía consultar a Claude")
+
+    def test_limpia_aunque_sobre_memoria_y_no_vuelve_a_medir_enseguida(self):
+        sis = SistemaFalso([MEM_BIEN], apagados=[apagado(), apagado(OTRO_UDID, "iPhone 17", basura=40)])
+        estado = {}
+        informe = v.ciclo(sis, cfg(), estado, crear=self.nunca)
+        self.assertEqual(sis.hizo("limpiar_simulador"), [("limpiar_simulador", UDID)])   # el de 40 MB no
+        self.assertEqual(estado["ultima_limpieza_disco"], AHORA)
+        self.assertTrue(informe["revisado"])
+        self.assertEqual([(a["tipo"], a["hecho"], a["disco_mb"]) for a in informe["acciones"]],
+                         [("limpiar_simulador", True, 22_500)])
+        self.assertNotIn(("procesos",), sis.llamadas)   # sin presión sigue sin pagar las muestras de top
+        # un minuto después no vuelve a medir
+        v.ciclo(sis, cfg(), estado, crear=self.nunca)
+        self.assertEqual(sis.mediciones_de_disco, 1)
+        # pasadas las horas, sí
+        estado["ultima_limpieza_disco"] = AHORA - 6 * 3600
+        v.ciclo(sis, cfg(), estado, crear=self.nunca)
+        self.assertEqual(sis.mediciones_de_disco, 2)
+
+    def test_anota_lo_que_de_verdad_se_libero(self):
+        sis = SistemaFalso([MEM_BIEN], apagados=[apagado()])
+        sis.limpieza_libera = 21_000.4
+        informe = v.ciclo(sis, cfg(), {}, crear=self.nunca)
+        self.assertEqual(informe["acciones"][0]["disco_mb"], 21_000)
+
+    def test_con_pruebas_sin_destino_ni_mide_ni_da_la_revision_por_hecha(self):
+        sis = SistemaFalso([MEM_BIEN], apagados=[apagado()])
+        sis.actividad = {"pruebas_ios": True, "gradle": False,
+                         "comandos_pruebas": ["/usr/bin/xcodebuild test -scheme Finanzas"]}
+        estado = {}
+        v.ciclo(sis, cfg(), estado, crear=self.nunca)
+        self.assertEqual((sis.mediciones_de_disco, sis.hizo("limpiar_simulador")), (0, []))
+        self.assertNotIn("ultima_limpieza_disco", estado)
+        # y tampoco en los minutos que siguen a esas pruebas
+        sis = SistemaFalso([MEM_BIEN], apagados=[apagado()])
+        estado = {"ultima_prueba_ios": AHORA - 5 * 60}
+        v.ciclo(sis, cfg(), estado, crear=self.nunca)
+        self.assertEqual(sis.mediciones_de_disco, 0)
+        self.assertNotIn("ultima_limpieza_disco", estado)
+        # 20 minutos después de las pruebas, ya sí
+        v.ciclo(sis, cfg(), {"ultima_prueba_ios": AHORA - 20 * 60}, crear=self.nunca)
+        self.assertEqual(sis.hizo("limpiar_simulador"), [("limpiar_simulador", UDID)])
+
+    def test_las_pruebas_en_un_simulador_solo_protegen_a_ese(self):
+        sis = SistemaFalso([MEM_BIEN], apagados=[apagado(), apagado(OTRO_UDID, "iPhone 17")])
+        sis.actividad = {"pruebas_ios": True, "gradle": False, "comandos_pruebas": [
+            "/usr/bin/xcodebuild test -scheme Finanzas -destination platform=iOS Simulator,id=%s" % OTRO_UDID]}
+        v.ciclo(sis, cfg(), {}, crear=self.nunca)
+        self.assertEqual(sis.hizo("limpiar_simulador"), [("limpiar_simulador", UDID)])
+
+    def test_en_pausa_no_limpia(self):
+        sis = SistemaFalso([MEM_BIEN], apagados=[apagado()])
+        estado = {"pausado_hasta": AHORA + 60}
+        informe = v.ciclo(sis, cfg(), estado, crear=self.nunca)
+        self.assertEqual((sis.mediciones_de_disco, sis.hizo("limpiar_simulador")), (0, []))
+        self.assertEqual(informe["notas"], ["en pausa"])
+
+    def test_simular_no_borra_ni_da_la_revision_por_hecha(self):
+        sis = SistemaFalso([MEM_BIEN], apagados=[apagado()])
+        estado = {}
+        informe = v.ciclo(sis, cfg(), estado, simular=True, crear=self.nunca)
+        self.assertEqual(sis.hizo("limpiar_simulador"), [])
+        self.assertNotIn("ultima_limpieza_disco", estado)
+        self.assertEqual([(a["tipo"], a["hecho"]) for a in informe["acciones"]], [("limpiar_simulador", True)])
+        self.assertEqual(v.resumen_amigable(informe)["lineas"][0]["texto"],
+                         "Limpiaría Simulador «Finanzas iPad Air 11 M» (22,0 GB de disco): "
+                         "apagado hace 2 h: fondos de pantalla y registros acumulados")
+
+    def test_liberar_ahora_no_se_pone_a_medir_el_disco(self):
+        # «Liberar ahora» y «Ver antes» fuerzan la revisión de memoria; el disco sigue su horario.
+        sis = SistemaFalso([MEM_BIEN], apagados=[apagado()])
+        estado = {"ultima_limpieza_disco": AHORA - 60}
+        informe = v.ciclo(sis, cfg(), estado, forzar=True, permitir_consulta=False)
+        self.assertEqual((sis.mediciones_de_disco, sis.hizo("limpiar_simulador")), (0, []))
+        self.assertEqual([a["tipo"] for a in informe["acciones"]], [])
+        # pero si ya tocaba, la hace en esa misma revisión
+        informe = v.ciclo(sis, cfg(), {}, forzar=True, permitir_consulta=False)
+        self.assertEqual(sis.hizo("limpiar_simulador"), [("limpiar_simulador", UDID)])
+
+    def test_la_orden_disco_no_espera_las_horas_pero_respeta_las_protecciones(self):
+        reciente = {"ultima_limpieza_disco": AHORA - 60}
+        sis = SistemaFalso([MEM_BIEN], apagados=[apagado()])
+        self.assertEqual(v.limpieza_de_disco(sis, cfg(), dict(reciente), AHORA, False, False, set(), False), [])
+        self.assertEqual(len(v.limpieza_de_disco(sis, cfg(), dict(reciente), AHORA, False, True, set(), False)), 1)
+        self.assertEqual(v.limpieza_de_disco(sis, cfg(), dict(reciente), AHORA, False, True, set(), True), [])
+        self.assertEqual(v.limpieza_de_disco(sis, cfg(), dict(reciente), AHORA, False, True, {UDID}, False), [])
+
+    def test_la_orden_disco_limpia_ya_aunque_la_automatica_este_apagada(self):
+        apagada = cfg(reglas={"disco_simuladores": False})
+        sis = SistemaFalso([MEM_BIEN], apagados=[apagado(), apagado(OTRO_UDID, "iPhone 17", minutos=5)])
+        estado = {"ultima_limpieza_disco": AHORA - 60}
+        informe = v.revision_de_disco(sis, apagada, estado)
+        self.assertEqual(sis.hizo("limpiar_simulador"), [("limpiar_simulador", UDID)])   # el recién apagado, no
+        self.assertEqual((informe["simulacion"], informe["acciones"][0]["hecho"]), (False, True))
+        self.assertEqual(estado["ultima_limpieza_disco"], AHORA)
+        v.informar(sis, apagada, informe, estado)   # deja registro y aviso como la automática
+        self.assertEqual(len(sis.notas), 1)
+        self.assertEqual(sis.avisos[0][0], "Aligera: liberé 22,0 GB de disco")
+        self.assertFalse(apagada["reglas"]["disco_simuladores"])   # no cambia el ajuste
+
+    def test_el_simulacro_de_la_orden_disco_no_borra_nada(self):
+        sis = SistemaFalso([MEM_BIEN], apagados=[apagado()])
+        estado = {}
+        informe = v.revision_de_disco(sis, cfg(reglas={"disco_simuladores": False}), estado, simular=True)
+        self.assertEqual(sis.hizo("limpiar_simulador"), [])
+        self.assertEqual(estado, {})
+        self.assertEqual([(a["udid"], a["disco_mb"]) for a in informe["acciones"]], [(UDID, 22_500)])
+
+    def test_la_orden_disco_tampoco_limpia_con_pruebas_sin_simulador_conocido(self):
+        sis = SistemaFalso([MEM_BIEN], apagados=[apagado()])
+        sis.actividad = {"pruebas_ios": True, "gradle": False,
+                         "comandos_pruebas": ["/usr/bin/xcodebuild test -scheme Finanzas"]}
+        estado = {}
+        informe = v.revision_de_disco(sis, cfg(), estado)
+        self.assertEqual((sis.mediciones_de_disco, sis.hizo("limpiar_simulador"), informe["acciones"]), (0, [], []))
+        self.assertIn("no se limpia ningún simulador por ahora", informe["notas"][0])
+        self.assertEqual(estado["ultima_prueba_ios"], AHORA)   # y protege también a los encendidos
+        v.informar(sis, cfg(), informe, estado)
+        self.assertEqual((sis.notas, sis.avisos), ([], []))   # nada que anotar: no dice «poca memoria»
+
+    def test_lo_que_imprime_la_orden_disco(self):
+        import contextlib, io
+        sis = SistemaFalso([MEM_BIEN], apagados=[apagado(OTRO_UDID, "iPhone 17", basura=2048), apagado()])
+        apagada = cfg(reglas={"disco_simuladores": False})
+        salida = io.StringIO()
+        with contextlib.redirect_stdout(salida):
+            v.imprimir_disco(v.revision_de_disco(sis, apagada, {}, simular=True), apagada)
+        lineas = salida.getvalue().splitlines()
+        self.assertEqual(lineas[0], "Simulacro: limpiaría 2 simuladores apagados, 24,0 GB en total.")
+        self.assertEqual(lineas[1].strip(), "22,0 GB  Simulador «Finanzas iPad Air 11 M» (apagado hace 2 h)")   # el mayor primero
+        self.assertEqual(lineas[-1], "La limpieza automática está apagada. Para encenderla: vigilante-ram interruptor disco si")
+        salida = io.StringIO()
+        with contextlib.redirect_stdout(salida):
+            v.imprimir_disco(v.revision_de_disco(sis, cfg(), {}), cfg())
+        self.assertEqual(salida.getvalue().splitlines()[0], "Limpié 2 simuladores apagados: 24,0 GB de disco liberados.")
+        self.assertNotIn("automática está apagada", salida.getvalue())
+        # frenada por pruebas sin simulador conocido: dice por qué y nada más
+        sis.actividad = {"pruebas_ios": True, "gradle": False, "comandos_pruebas": ["/usr/bin/xcodebuild test -scheme X"]}
+        salida = io.StringIO()
+        with contextlib.redirect_stdout(salida):
+            v.imprimir_disco(v.revision_de_disco(sis, cfg(), {}, simular=True), cfg())
+        self.assertEqual(salida.getvalue().splitlines(), [
+            "No limpié nada: hay pruebas de Xcode que no dicen en qué simulador corren, o las hubo hace poco: "
+            "no se limpia ningún simulador por ahora."])
+
+    def test_interruptor_apagado_ni_mide(self):
+        sis = SistemaFalso([MEM_BIEN], apagados=[apagado()])
+        estado = {}
+        informe = v.ciclo(sis, cfg(reglas={"disco_simuladores": False}), estado, crear=self.nunca)
+        self.assertEqual((sis.mediciones_de_disco, sis.hizo("limpiar_simulador"), informe["acciones"]), (0, [], []))
+        self.assertFalse(informe["revisado"])
+
+    def test_con_falta_de_memoria_tambien_limpia_y_las_reglas_de_memoria_siguen(self):
+        sis = SistemaFalso([MEM_MAL, MEM_BIEN], tabla(proc(1, GRADLE, 1800, 0.1, 45)), apagados=[apagado()])
+        informe = v.ciclo(sis, cfg(), {}, crear=self.nunca)
+        self.assertEqual([a["tipo"] for a in informe["acciones"]], ["limpiar_simulador", "terminar_pid"])
+        self.assertEqual(sis.hizo("terminar_pid"), [("terminar_pid", 1)])
+
+    def test_registro_y_notificacion_hablan_de_disco_no_de_memoria(self):
+        sis = SistemaFalso([MEM_BIEN], apagados=[apagado(), apagado(OTRO_UDID, "iPhone 17", basura=2048)])
+        estado = {}
+        informe = v.ciclo(sis, cfg(), estado, crear=self.nunca)
+        v.informar(sis, cfg(), informe, estado)
+        self.assertEqual(sis.notas, [
+            "[regla] Limpié el disco de Simulador «Finanzas iPad Air 11 M» (22,0 GB): "
+            "apagado hace 2 h: fondos de pantalla y registros acumulados",
+            "[regla] Limpié el disco de Simulador «iPhone 17» (2,0 GB): "
+            "apagado hace 2 h: fondos de pantalla y registros acumulados"])
+        self.assertEqual(sis.avisos, [("Aligera: liberé 24,0 GB de disco", "Fondos y registros de 2 simuladores apagados")])
+        # y «Lo último» del panel lo lee del registro tal cual
+        hechos = v.hechos_del_registro("2026-12-10 18:00:00  %s\n" % sis.notas[0])
+        self.assertEqual((hechos[0]["origen"], hechos[0]["texto"][:19]), ("regla", "Limpié el disco de "))
+        # uno solo: en singular
+        sis = SistemaFalso([MEM_BIEN], apagados=[apagado()])
+        v.informar(sis, cfg(), v.ciclo(sis, cfg(), {}, crear=self.nunca), {})
+        self.assertEqual(sis.avisos, [("Aligera: liberé 22,0 GB de disco", "Fondos y registros de 1 simulador apagado")])
+
+    def test_si_no_se_pudo_limpiar_queda_anotado_y_no_dice_que_libero(self):
+        sis = SistemaFalso([MEM_BIEN], apagados=[apagado()])
+        sis.limpieza_libera = 0.0   # p. ej. se encendió justo antes de borrar
+        estado = {}
+        informe = v.ciclo(sis, cfg(), estado, crear=self.nunca)
+        v.informar(sis, cfg(), informe, estado)
+        self.assertFalse(informe["acciones"][0]["hecho"])
+        self.assertTrue(sis.notas[0].startswith("[regla] No pude limpiar el disco de Simulador «Finanzas iPad Air 11 M»"))
+        self.assertEqual(sis.avisos, [])
+        r = v.resumen_amigable(informe)
+        self.assertEqual((r["lineas"][0]["tipo"], r["disco_mb"], r["liberado_mb"]), ("aviso", 0, 0))
+
+    def test_resumen_de_una_limpieza_hecha(self):
+        sis = SistemaFalso([MEM_BIEN], apagados=[apagado()])
+        r = v.resumen_amigable(v.ciclo(sis, cfg(), {}, crear=self.nunca))
+        self.assertEqual(r, {"lineas": [{"tipo": "ok", "texto": "Limpié Simulador «Finanzas iPad Air 11 M» (22,0 GB de disco)"}],
+                             "liberado_mb": 0, "disco_mb": 22_500})
+
+
+class SistemaConDisco(v.Sistema):
+    """El Sistema de verdad, pero con la hora fija y los «encendidos» que diga la prueba."""
+
+    def __init__(self):
+        self.encendidos = set()
+
+    def ahora(self):
+        return AHORA
+
+    def udids_encendidos(self):
+        return set(self.encendidos)
+
+
+class DiscoDeVerdad(unittest.TestCase):
+    """Mide y borra de verdad, dentro de una carpeta temporal que hace de «Devices»."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.raiz = Path(self._tmp.name) / "Devices"
+        self.raiz.mkdir()
+        original = v.CARPETA_SIMULADORES
+        v.CARPETA_SIMULADORES = self.raiz
+        self.addCleanup(setattr, v, "CARPETA_SIMULADORES", original)
+        self.sis = SistemaConDisco()
+
+    def simulador(self, udid=UDID, estado=1, minutos_apagado=120, nombre="Finanzas iPad Air 11 M", mb=2):
+        carpeta = self.raiz / udid
+        fondos = carpeta / "data" / "Library" / "Application Support" / "PRBPosterExtensionDataStore" / "61" / "Extensions"
+        registros = carpeta / "data" / "var" / "db" / "diagnostics" / "Persist"
+        for d in (fondos, registros, carpeta / "data" / "Containers" / "Data" / "Application" / "A",
+                  carpeta / "data" / "private" / "var" / "MobileAsset" / "AssetsV2",
+                  carpeta / "data" / "var" / "db" / "uuidtext"):
+            d.mkdir(parents=True)
+        (fondos / "textura.atx").write_bytes(b"x" * (mb * 1024 * 1024))
+        (registros / "0001.tracev3").write_bytes(b"y" * (mb * 1024 * 1024))
+        (carpeta / "data" / "Containers" / "Data" / "Application" / "A" / "datos-de-la-app.sqlite").write_bytes(b"app")
+        (carpeta / "data" / "private" / "var" / "MobileAsset" / "AssetsV2" / "modelo").write_bytes(b"m" * 4096)
+        (carpeta / "data" / "var" / "db" / "uuidtext" / "u").write_bytes(b"u")
+        plist = carpeta / "device.plist"
+        with plist.open("wb") as f:
+            plistlib.dump({"UDID": udid, "name": nombre, "state": estado, "isDeleted": False}, f)
+        cuando = AHORA - minutos_apagado * 60
+        os.utime(plist, (cuando, cuando))
+        return carpeta
+
+    def quedan(self, carpeta):
+        return sorted(str(p.relative_to(carpeta)) for p in carpeta.rglob("*") if p.is_file())
+
+    def test_lista_los_apagados_con_su_basura_y_su_tiempo(self):
+        self.simulador()
+        self.simulador(OTRO_UDID, minutos_apagado=10, nombre="iPhone 17")
+        (self.raiz / "device_set.plist").write_bytes(b"no es un simulador")
+        (self.raiz / "no-es-un-udid").mkdir()
+        lista = self.sis.simuladores_apagados()
+        self.assertEqual([(s["udid"], s["nombre"], round(s["minutos_apagado"])) for s in lista],
+                         [(UDID, "Finanzas iPad Air 11 M", 120), (OTRO_UDID, "iPhone 17", 10)])
+        self.assertTrue(4.0 <= lista[0]["basura_mb"] < 4.5, lista[0]["basura_mb"])   # 2 MB de fondos + 2 MB de registros
+        # con mínimo de 30 min apagado, el recién apagado ni se mide
+        self.assertEqual([s["udid"] for s in self.sis.simuladores_apagados(30)], [UDID])
+
+    def test_borra_solo_fondos_y_registros(self):
+        carpeta = self.simulador()
+        liberado = self.sis.limpiar_simulador(UDID)
+        self.assertTrue(4.0 <= liberado < 4.5, liberado)
+        self.assertEqual(self.quedan(carpeta), [
+            "data/Containers/Data/Application/A/datos-de-la-app.sqlite",
+            "data/private/var/MobileAsset/AssetsV2/modelo",
+            "data/var/db/uuidtext/u",
+            "device.plist"])
+        self.assertFalse((carpeta / "data" / "Library" / "Application Support" / "PRBPosterExtensionDataStore").exists())
+        self.assertFalse((carpeta / "data" / "var" / "db" / "diagnostics").exists())
+        self.assertTrue((carpeta / "data" / "Library" / "Application Support").is_dir())
+        # una segunda vez no hay nada que borrar
+        self.assertEqual(self.sis.limpiar_simulador(UDID), 0.0)
+
+    def test_no_toca_un_simulador_encendido(self):
+        carpeta = self.simulador(estado=3)
+        antes = self.quedan(carpeta)
+        self.assertEqual(self.sis.simuladores_apagados(), [])
+        self.assertEqual(self.sis.limpiar_simulador(UDID), 0.0)
+        self.assertEqual(self.quedan(carpeta), antes)
+        for de_paso in (2, 4):   # encendiéndose o apagándose
+            with (carpeta / "device.plist").open("wb") as f:
+                plistlib.dump({"UDID": UDID, "name": "x", "state": de_paso}, f)
+            self.assertEqual(self.sis.limpiar_simulador(UDID), 0.0)
+        self.assertEqual(self.quedan(carpeta), antes)
+
+    def test_no_toca_uno_con_su_proceso_corriendo_aunque_el_archivo_diga_apagado(self):
+        carpeta = self.simulador()
+        antes = self.quedan(carpeta)
+        self.sis.encendidos = {UDID}
+        self.assertEqual(self.sis.simuladores_apagados(), [])
+        self.assertEqual(self.sis.limpiar_simulador(UDID), 0.0)
+        self.assertEqual(self.quedan(carpeta), antes)
+
+    def test_si_se_enciende_entre_medir_y_borrar_no_lo_toca(self):
+        carpeta = self.simulador()
+        antes = self.quedan(carpeta)
+        accion = v.regla_disco_simuladores(self.sis.simuladores_apagados(30), set(), cfg(disco_sim_min_mb=1))[0]
+        self.sis.encendidos = {UDID}   # un chat lo encendió justo ahora
+        self.assertFalse(v.ejecutar(self.sis, accion, simular=False))
+        self.assertEqual(self.quedan(carpeta), antes)
+
+    def test_no_sigue_enlaces_ni_sale_de_la_carpeta_del_simulador(self):
+        carpeta = self.simulador()
+        afuera = Path(self._tmp.name) / "afuera"
+        afuera.mkdir()
+        (afuera / "importante.txt").write_bytes(b"z" * (1024 * 1024))
+        fondos = carpeta / "data" / "Library" / "Application Support" / "PRBPosterExtensionDataStore"
+        v.shutil.rmtree(fondos)
+        fondos.symlink_to(afuera, target_is_directory=True)
+        lista = self.sis.simuladores_apagados()
+        self.assertTrue(2.0 <= lista[0]["basura_mb"] < 2.5, lista[0]["basura_mb"])   # solo los registros
+        self.sis.limpiar_simulador(UDID)
+        self.assertTrue((afuera / "importante.txt").exists())
+        self.assertTrue(fondos.is_symlink())
+
+    def test_no_sale_por_un_enlace_a_mitad_de_camino(self):
+        # `data/var` es un enlace a otra parte: `var/db/diagnostics` existe, pero fuera del simulador.
+        carpeta = self.simulador(OTRO_UDID)
+        ajeno = Path(self._tmp.name) / "ajeno" / "db" / "diagnostics"
+        ajeno.mkdir(parents=True)
+        (ajeno / "no-es-del-simulador.log").write_bytes(b"z" * (3 * 1024 * 1024))
+        v.shutil.rmtree(carpeta / "data" / "var")
+        (carpeta / "data" / "var").symlink_to(ajeno.parent.parent, target_is_directory=True)
+        self.assertTrue((carpeta / "data" / "var" / "db" / "diagnostics").is_dir())
+        lista = self.sis.simuladores_apagados()
+        self.assertTrue(2.0 <= lista[0]["basura_mb"] < 2.5, lista[0]["basura_mb"])   # solo los fondos
+        liberado = self.sis.limpiar_simulador(OTRO_UDID)
+        self.assertTrue(2.0 <= liberado < 2.5, liberado)
+        self.assertTrue((ajeno / "no-es-del-simulador.log").exists())
+
+    def test_ignora_udid_raros_y_archivos_rotos(self):
+        carpeta = self.simulador()
+        for raro in ("../" + UDID, UDID + "/..", "", "no-es-un-udid", None):
+            self.assertEqual(self.sis.limpiar_simulador(raro), 0.0)
+        # una carpeta con pinta de simulador pero sin nombre de UDID (una copia a mano): ni se lista ni se toca
+        copia = self.raiz / "copia-a-mano"
+        v.shutil.copytree(carpeta, copia)
+        self.assertEqual([s["udid"] for s in self.sis.simuladores_apagados()], [UDID])
+        self.assertEqual(self.sis.limpiar_simulador("copia-a-mano"), 0.0)
+        self.assertEqual(self.sis.limpiar_simulador("x/../" + UDID), 0.0)
+        self.assertEqual(len(self.quedan(copia)), 6)   # intacta: 5 archivos y su device.plist
+        v.shutil.rmtree(copia)
+        (carpeta / "device.plist").write_bytes(b"esto no es un plist")
+        self.assertEqual(self.sis.simuladores_apagados(), [])
+        self.assertEqual(self.sis.limpiar_simulador(UDID), 0.0)
+        (carpeta / "device.plist").unlink()
+        self.assertEqual(self.sis.simuladores_apagados(), [])
+        self.assertEqual(self.sis.limpiar_simulador(UDID), 0.0)
+        self.assertEqual(len(self.quedan(carpeta)), 5)   # no se borró nada
+
+    def test_sin_carpeta_de_simuladores_no_falla(self):
+        v.CARPETA_SIMULADORES = self.raiz / "no-existe"
+        self.assertEqual(self.sis.simuladores_apagados(), [])
+        self.assertEqual(self.sis.limpiar_simulador(UDID), 0.0)
+
+    def test_lee_los_encendidos_de_la_lista_de_procesos(self):
+        sis = v.Sistema()
+        sis.correr = lambda args, timeout=25: ("812 /Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/launchd_sim "
+                                               "/Users/x/Library/Developer/CoreSimulator/Devices/%s/data/var/run/launchd_bootstrap.plist\n" % UDID.lower())
+        self.assertEqual(sis.udids_encendidos(), {UDID})
+        sis.correr = lambda args, timeout=25: ""
+        self.assertEqual(sis.udids_encendidos(), set())
 
 
 class Ajustes(unittest.TestCase):

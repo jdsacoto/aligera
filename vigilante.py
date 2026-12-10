@@ -18,13 +18,19 @@ Cómo trabaja, en cada revisión (macOS lo ejecuta cada minuto):
    toca lo de «nunca_tocar», solo cierra apps (con el cierre normal, que
    pregunta si hay algo sin guardar) y solo si llevan rato sin usarse.
 
+Aparte de la memoria, cada pocas horas limpia el DISCO de los simuladores
+apagados: borra los fondos de pantalla y los registros que el sistema del
+simulador acumula (decenas de GB) y que él mismo vuelve a crear al encender.
+
 Todo queda en ~/Library/Logs/vigilante-ram.log y avisa con una notificación.
 Ajustes: config.json, en la misma carpeta que este archivo. Comando: vigilante-ram.
 """
 
 import json
 import os
+import plistlib
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -52,7 +58,7 @@ CONFIG_BASE = {
     "umbral_libre_con_swap_pct": 25,
     # Con presión sostenida, la revisión completa se repite como mucho cada tanto.
     "minutos_entre_revisiones": 3,
-    "reglas": {"gradle": True, "simulador": True},
+    "reglas": {"gradle": True, "simulador": True, "disco_simuladores": True},
     "gradle_min_minutos": 10,
     "gradle_max_cpu": 2.0,
     # Con poca memoria, un simulador se apaga tras estos minutos sin uso.
@@ -66,6 +72,14 @@ CONFIG_BASE = {
     # Minutos desde la última prueba o compilación vista, para no apagar nada
     # en la pausa entre dos corridas de pruebas de un chat.
     "simulador_minutos_sin_pruebas": 15,
+    # Disco (regla «disco_simuladores», pedida el 2026-12-10: 44 simuladores ocupaban 209 GB,
+    # casi todo basura del sistema del simulador). A un simulador apagado se le borran los
+    # fondos de pantalla y los registros si entre los dos pasan de `disco_sim_min_mb` y
+    # lleva apagado `disco_sim_minutos_apagado`. Medir cuesta: no más seguido que cada
+    # `disco_sim_horas_entre_revisiones`.
+    "disco_sim_min_mb": 1024,
+    "disco_sim_minutos_apagado": 30,
+    "disco_sim_horas_entre_revisiones": 6,
     "claude": {
         "activo": True,
         "modelo": "claude-opus-5-5",
@@ -108,6 +122,21 @@ ES_SIMULADOR = re.compile(r"^(\S*/)?launchd_sim\s")   # el proceso raíz de cada
 # Dónde corren unas pruebas: la ruta del simulador (…/Devices/<UDID>/…) o el destino de xcodebuild (id=<UDID>).
 UDID_EN_RUTA = re.compile(r"/Devices/([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})/")
 UDID_EN_DESTINO = re.compile(r"\bid=([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})")
+UDID_SOLO = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
+# Donde Xcode guarda cada simulador: <UDID>/device.plist y <UDID>/data/ (su disco).
+CARPETA_SIMULADORES = Path.home() / "Library" / "Developer" / "CoreSimulator" / "Devices"
+# Lo único que borra la limpieza de disco, dentro de `data/` de un simulador APAGADO.
+# Las dos carpetas las vuelve a crear el propio simulador al encender (comprobado el
+# 2026-12-10 en uno de prueba: arranca igual, mismo fondo, y las apps siguen instaladas).
+#  - PRBPosterExtensionDataStore: texturas y temporales de los fondos de pantalla; crece sin tope.
+#  - diagnostics: el registro del sistema del simulador.
+# Fuera a propósito: private/var/MobileAsset (unos 2 GB fijos por simulador, que se vuelven
+# a descargar al encender: borrarlos no ahorra nada) y Containers (las apps y sus datos).
+BASURA_DE_SIMULADOR = (
+    ("Library", "Application Support", "PRBPosterExtensionDataStore"),
+    ("var", "db", "diagnostics"),
+)
+SIMULADOR_APAGADO = 1   # `state` en device.plist: 1 apagado, 3 encendido (2 y 4, de paso)
 CHAT_DE_CLAUDE = re.compile(r"/claude\.app/Contents/MacOS/claude(\s|$)")
 DE_CLAUDE = re.compile(r"/claude\.app/|/Claude\.app/")
 RUTAS_DEL_SISTEMA = ("/System/", "/usr/libexec/", "/usr/sbin/", "/usr/bin/", "/sbin/", "/bin/", "/Library/Apple/")
@@ -490,6 +519,59 @@ def regla_simulador(procesos, simuladores, estado, cfg, ahora, presion=True):
     return acciones
 
 
+def regla_disco_simuladores(apagados, con_pruebas, cfg):
+    """Simuladores APAGADOS con mucha basura del sistema en su disco (fondos y registros).
+
+    `apagados` es lo que da Sistema.simuladores_apagados(): udid, nombre, minutos_apagado
+    y basura_mb. No toca el recién apagado (puede ser la pausa entre dos corridas de
+    pruebas) ni el que tiene pruebas dirigidas a él (Xcode está por encenderlo). Los
+    encendidos ni siquiera llegan aquí.
+    """
+    if not cfg["reglas"].get("disco_simuladores"):
+        return []
+    acciones = []
+    for sim in apagados:
+        if sim["udid"].upper() in con_pruebas:
+            continue
+        if sim["minutos_apagado"] < cfg["disco_sim_minutos_apagado"]:
+            continue
+        if sim["basura_mb"] < cfg["disco_sim_min_mb"]:
+            continue
+        acciones.append({
+            "tipo": "limpiar_simulador", "udid": sim["udid"],
+            "nombre": "Simulador «%s»" % sim["nombre"], "mem_mb": 0,
+            "disco_mb": round(sim["basura_mb"]), "origen": "regla",
+            "motivo": "apagado hace %s: fondos de pantalla y registros acumulados" % duracion(sim["minutos_apagado"]),
+        })
+    return acciones
+
+
+def pruebas_sin_simulador_conocido(estado, cfg, ahora, sin_destino):
+    """¿Hay pruebas de Xcode que no dicen en qué simulador corren, o las hubo hace poco?
+    Entonces cualquier simulador puede estar por usarse."""
+    return bool(sin_destino) or (ahora - estado.get("ultima_prueba_ios", 0)) / 60 < cfg["simulador_minutos_sin_pruebas"]
+
+
+def limpieza_de_disco(sis, cfg, estado, ahora, simular, ya, con_pruebas, sin_destino):
+    """El paso de disco de una revisión: qué simuladores apagados hay que limpiar.
+
+    No depende de la memoria. Como medir cuesta (unos 20 s con 40 simuladores), se hace
+    cada `disco_sim_horas_entre_revisiones`; con `ya` (la orden `disco`), sin esperar.
+    Si hay pruebas que no dicen en qué simulador corren, o las hubo hace poco, ni mide
+    ni da la revisión por hecha: lo reintenta en la siguiente.
+    """
+    if not cfg["reglas"].get("disco_simuladores"):
+        return []
+    if not ya and ahora - estado.get("ultima_limpieza_disco", 0) < cfg["disco_sim_horas_entre_revisiones"] * 3600:
+        return []
+    if pruebas_sin_simulador_conocido(estado, cfg, ahora, sin_destino):
+        return []
+    apagados = sis.simuladores_apagados(cfg["disco_sim_minutos_apagado"])
+    if not simular:
+        estado["ultima_limpieza_disco"] = ahora
+    return regla_disco_simuladores(apagados, con_pruebas, cfg)
+
+
 # ------------------------------------------------------- candidatos y Claude
 
 def armar_candidatos(procesos, apps, estado, cfg, ahora, ya_atendidos=()):
@@ -847,6 +929,87 @@ class Sistema:
         self.correr(["/usr/bin/xcrun", "simctl", "shutdown", udid], timeout=40)
         return not any(s["udid"] == udid for s in self.simuladores())
 
+    # --- disco de los simuladores apagados
+
+    def tam_carpeta_mb(self, ruta):
+        """MB que ocupa una carpeta en disco (0 si no existe o no se pudo medir)."""
+        m = re.match(r"\s*(\d+)", self.correr(["/usr/bin/du", "-sk", str(ruta)], timeout=120))
+        return int(m.group(1)) / 1024 if m else 0.0
+
+    def udids_encendidos(self):
+        """UDID de los simuladores con su proceso raíz corriendo (por procesos, sin simctl)."""
+        salida = self.correr(["/usr/bin/pgrep", "-fl", "launchd_sim"])
+        return {m.group(1).upper() for m in UDID_EN_RUTA.finditer(salida)}
+
+    def plist_de_simulador(self, carpeta):
+        """Los datos de device.plist y la fecha en que cambió: CoreSimulator lo reescribe
+        al encender y al apagar, así que esa fecha dice desde cuándo está como está."""
+        try:
+            ruta = Path(carpeta) / "device.plist"
+            with ruta.open("rb") as f:
+                return plistlib.load(f), ruta.stat().st_mtime
+        except Exception:   # archivo ausente, a medio escribir o ilegible: no se toca
+            return None, 0.0
+
+    def basura_de(self, carpeta):
+        """Las carpetas de BASURA_DE_SIMULADOR que existen de verdad dentro de un simulador.
+        Nunca un enlace ni nada que termine fuera de la carpeta del simulador."""
+        rutas = []
+        try:
+            raiz = str(Path(carpeta).resolve()) + os.sep
+        except OSError:
+            return rutas
+        for partes in BASURA_DE_SIMULADOR:
+            ruta = Path(carpeta).joinpath("data", *partes)
+            try:
+                dentro = str(ruta.resolve()).startswith(raiz)
+            except OSError:
+                continue
+            if dentro and ruta.is_dir() and not ruta.is_symlink():
+                rutas.append(ruta)
+        return rutas
+
+    def simuladores_apagados(self, min_minutos=0):
+        """Los simuladores apagados hace `min_minutos` o más, con lo que ocupa su basura.
+
+        Apagado quiere decir: lo dice su device.plist y no hay proceso suyo corriendo.
+        Solo mide (es lo que cuesta) los que pasan ese filtro.
+        """
+        ahora, encendidos, salida = self.ahora(), self.udids_encendidos(), []
+        try:
+            carpetas = sorted(p for p in CARPETA_SIMULADORES.iterdir() if UDID_SOLO.fullmatch(p.name))
+        except OSError:
+            return salida
+        for carpeta in carpetas:
+            datos, cambio = self.plist_de_simulador(carpeta)
+            if not datos or datos.get("state") != SIMULADOR_APAGADO or datos.get("isDeleted"):
+                continue
+            if carpeta.name.upper() in encendidos:
+                continue
+            minutos = (ahora - cambio) / 60
+            if minutos < min_minutos:
+                continue
+            salida.append({"udid": carpeta.name, "nombre": str(datos.get("name") or "sin nombre"),
+                           "minutos_apagado": minutos,
+                           "basura_mb": sum(self.tam_carpeta_mb(r) for r in self.basura_de(carpeta))})
+        return salida
+
+    def limpiar_simulador(self, udid):
+        """Borra la basura de disco de un simulador apagado. Devuelve los MB liberados (0: nada)."""
+        if not UDID_SOLO.fullmatch(str(udid)):
+            return 0.0
+        carpeta = CARPETA_SIMULADORES / str(udid)
+        # Vuelve a mirar, justo antes de borrar, que siga apagado.
+        datos, _ = self.plist_de_simulador(carpeta)
+        if not datos or datos.get("state") != SIMULADOR_APAGADO or str(udid).upper() in self.udids_encendidos():
+            return 0.0
+        liberado = 0.0
+        for ruta in self.basura_de(carpeta):
+            antes = self.tam_carpeta_mb(ruta)
+            shutil.rmtree(ruta, ignore_errors=True)
+            liberado += max(0.0, antes - (self.tam_carpeta_mb(ruta) if ruta.exists() else 0.0))
+        return liberado
+
     def notificar(self, titulo, texto):
         seguro = lambda s: str(s).replace("\\", " ").replace('"', "'")[:230]
         self.correr(["/usr/bin/osascript", "-e",
@@ -893,6 +1056,11 @@ def ejecutar(sis, accion, simular):
         return sis.apagar_simulador(accion["udid"])
     if accion["tipo"] == "cerrar_app":
         return sis.cerrar_app(accion["pid"])
+    if accion["tipo"] == "limpiar_simulador":
+        liberado = sis.limpiar_simulador(accion["udid"])
+        if liberado:
+            accion["disco_mb"] = round(liberado)   # lo que de verdad se liberó
+        return bool(liberado)
     return False
 
 
@@ -925,10 +1093,17 @@ def ciclo(sis, cfg, estado, simular=False, forzar=False, permitir_consulta=True,
             frente = any(a["al_frente"] and a["bundle"] == "com.apple.iphonesimulator" for a in apps)
             registrar_uso_simuladores(ligeros, sims, estado, cfg, ahora, frente, con_pruebas)
 
+    if not forzar and estado.get("pausado_hasta", 0) > ahora:
+        informe["notas"].append("en pausa")
+        return informe
+
+    # Disco: la basura de los simuladores apagados. No depende de la memoria y va por su
+    # propio horario, también al forzar: «Liberar ahora» es de memoria y no debe esperar a medir.
+    for accion in limpieza_de_disco(sis, cfg, estado, ahora, simular, False, con_pruebas, sin_destino):
+        accion["hecho"] = ejecutar(sis, accion, simular)
+        informe["acciones"].append(accion)
+
     if not forzar:
-        if estado.get("pausado_hasta", 0) > ahora:
-            informe["notas"].append("en pausa")
-            return informe
         if not informe["presion"]:
             # Sin falta de memoria, solo se apagan los simuladores que llevan rato sin uso.
             for accion in regla_simulador(ligeros, sims, estado, cfg, ahora, presion=False):
@@ -1003,7 +1178,57 @@ def ciclo(sis, cfg, estado, simular=False, forzar=False, permitir_consulta=True,
     return informe
 
 
+def revision_de_disco(sis, cfg, estado, simular=False):
+    """Solo el paso de disco, ya y aunque la limpieza automática esté apagada: es la orden
+    `disco`, que alguien pidió a mano. Las protecciones valen igual. Devuelve un informe
+    como el de `ciclo`."""
+    ahora = sis.ahora()
+    mem = sis.memoria()
+    informe = {"simulacion": simular, "revisado": False, "acciones": [], "avisos": [], "consulta": None,
+               "notas": [], "memoria": mem, "presion": hay_presion(mem, cfg)}
+    actividad = sis.actividad_de_desarrollo()
+    con_pruebas, sin_destino = simuladores_con_pruebas(actividad.get("comandos_pruebas") or [])
+    if actividad["pruebas_ios"] and (sin_destino or not con_pruebas):
+        estado["ultima_prueba_ios"] = ahora
+    if pruebas_sin_simulador_conocido(estado, cfg, ahora, sin_destino):
+        informe["notas"].append("hay pruebas de Xcode que no dicen en qué simulador corren, o las hubo hace poco: "
+                                "no se limpia ningún simulador por ahora")
+        return informe
+    encendida = mezclar(cfg, {"reglas": {"disco_simuladores": True}})
+    for accion in limpieza_de_disco(sis, encendida, estado, ahora, simular, True, con_pruebas, sin_destino):
+        accion["hecho"] = ejecutar(sis, accion, simular)
+        informe["acciones"].append(accion)
+    return informe
+
+
+def imprimir_disco(informe, cfg):
+    """Lo que hizo o haría la orden `disco`, en palabras."""
+    if informe["notas"]:   # no se llegó a medir: solo se dice por qué
+        for nota in informe["notas"]:
+            print("No limpié nada: %s." % nota)
+        return
+    acciones = sorted(informe["acciones"], key=lambda a: -a["disco_mb"])
+    hechas = [a for a in acciones if a.get("hecho")]
+    if informe["simulacion"]:
+        print("Simulacro: limpiaría %d simulador%s apagado%s, %s en total."
+              % ((len(acciones),) + (("", "") if len(acciones) == 1 else ("es", "s")) + (tam(sum(a["disco_mb"] for a in acciones)),)))
+    else:
+        print("Limpié %d simulador%s apagado%s: %s de disco liberados."
+              % ((len(hechas),) + (("", "") if len(hechas) == 1 else ("es", "s")) + (tam(sum(a["disco_mb"] for a in hechas)),)))
+    for a in acciones:
+        print("  %9s  %s (%s)%s" % (tam(a["disco_mb"]), a["nombre"], a["motivo"].split(":")[0],
+                                   "" if a.get("hecho") else "  <- no se pudo limpiar"))
+    print("Solo borra fondos de pantalla y registros del sistema del simulador; las apps y sus datos quedan igual.")
+    print("No toca los encendidos, los apagados hace menos de %d min ni los que juntan menos de %s."
+          % (cfg["disco_sim_minutos_apagado"], tam(cfg["disco_sim_min_mb"])))
+    if not cfg["reglas"].get("disco_simuladores"):
+        print("La limpieza automática está apagada. Para encenderla: vigilante-ram interruptor disco si")
+
+
 def describir(accion):
+    if accion["tipo"] == "limpiar_simulador":
+        verbo = "Limpié el disco de" if accion.get("hecho", True) else "No pude limpiar el disco de"
+        return "%s %s (%s): %s" % (verbo, accion["nombre"], tam(accion["disco_mb"]), accion["motivo"])
     verbo = {"terminar_pid": "Detuve", "apagar_simulador": "Apagué", "cerrar_app": "Cerré"}.get(accion["tipo"], "Aviso:")
     if not accion.get("hecho", True):
         verbo = "Pedí cerrar, pero sigue abierto:"
@@ -1031,8 +1256,15 @@ def informar(sis, cfg, informe, estado):
                    % mem["libre_pct"])
     if not cfg["notificaciones"]:
         return
-    hechas = [a for a in informe["acciones"] if a.get("hecho")]
-    fallidas = [a for a in informe["acciones"] if not a.get("hecho")]
+    # El disco se cuenta aparte de la memoria, y si no se pudo limpiar basta con el registro.
+    de_disco = [a for a in informe["acciones"] if a["tipo"] == "limpiar_simulador" and a.get("hecho")]
+    if de_disco:
+        sis.notificar("Aligera: liberé %s de disco" % tam(sum(a["disco_mb"] for a in de_disco)),
+                      "Fondos y registros de %d simulador%s apagado%s"
+                      % ((len(de_disco),) + (("", "") if len(de_disco) == 1 else ("es", "s"))))
+    de_memoria = [a for a in informe["acciones"] if a["tipo"] != "limpiar_simulador"]
+    hechas = [a for a in de_memoria if a.get("hecho")]
+    fallidas = [a for a in de_memoria if not a.get("hecho")]
     if hechas:
         total = sum(a["mem_mb"] for a in hechas)
         sis.notificar("Aligera: liberé unos %d MB" % total,
@@ -1201,7 +1433,15 @@ def resumen_amigable(informe):
     simulado = informe["simulacion"]
     lineas = []
     for a in informe["acciones"]:
-        if simulado:
+        if a["tipo"] == "limpiar_simulador":
+            disco = "%s (%s de disco)" % (a["nombre"], tam(a["disco_mb"]))
+            if simulado:
+                lineas.append({"tipo": "info", "texto": "Limpiaría %s: %s" % (disco, a["motivo"])})
+            elif a.get("hecho"):
+                lineas.append({"tipo": "ok", "texto": "Limpié %s" % disco})
+            else:
+                lineas.append({"tipo": "aviso", "texto": "No pude limpiar el disco de %s." % a["nombre"]})
+        elif simulado:
             verbo = {"terminar_pid": "Detendría", "apagar_simulador": "Apagaría", "cerrar_app": "Cerraría"}[a["tipo"]]
             lineas.append({"tipo": "info", "texto": "%s %s (%s): %s" % (verbo, a["nombre"], tam(a["mem_mb"]), a["motivo"])})
         elif a.get("hecho"):
@@ -1219,7 +1459,8 @@ def resumen_amigable(informe):
     if not informe["acciones"] and not informe["avisos"]:
         lineas.insert(0, {"tipo": "info", "texto": "No encontré nada seguro que cerrar: lo que ocupa memoria está en uso o protegido."})
     liberado = 0 if simulado else sum(a["mem_mb"] for a in informe["acciones"] if a.get("hecho"))
-    return {"lineas": lineas, "liberado_mb": liberado}
+    disco = 0 if simulado else sum(a.get("disco_mb", 0) for a in informe["acciones"] if a.get("hecho"))
+    return {"lineas": lineas, "liberado_mb": liberado, "disco_mb": disco}
 
 
 # ------------------------------------------------------------------- comando
@@ -1313,6 +1554,7 @@ def principal(argv):
             "cierre": cfg["claude"]["puede_cerrar_apps"], "avisos": cfg["notificaciones"],
             "simuladores": bool(cfg["reglas"].get("simulador") and cfg.get("simulador_sin_presion")),
             "minutos_simuladores": cfg["simulador_minutos_sin_uso"],
+            "disco": bool(cfg["reglas"].get("disco_simuladores")),
             "ocupan": lo_que_ocupa(sis.procesos(con_cpu=False), apps, estado, cfg, sis.ahora()),
             "hechos": hechos_del_registro(registro),
         }, ensure_ascii=False))
@@ -1325,22 +1567,35 @@ def principal(argv):
             # La revisión automática pudo guardar mientras tanto: solo se pisan estos datos.
             fresco = cargar_json(RUTA_ESTADO, {})
             for clave in ("ultima_revision", "ultima_consulta", "espera_consulta_min", "ultimo_aviso",
-                          "ultimo_registro_sin_nada"):
+                          "ultimo_registro_sin_nada", "ultima_limpieza_disco"):
                 if clave in estado:
                     fresco[clave] = estado[clave]
             guardar_json(RUTA_ESTADO, fresco)
         print(json.dumps(resumen_amigable(informe), ensure_ascii=False))
         return 0
+    if orden == "disco":  # limpiar ya el disco de los simuladores apagados; con --simular solo dice qué haría
+        simular = "--simular" in argv
+        informe = revision_de_disco(sis, cfg, estado, simular=simular)
+        if not simular:
+            informar(sis, cfg, informe, estado)
+            fresco = cargar_json(RUTA_ESTADO, {})   # como en `liberar`: solo se pisa lo propio
+            for clave in ("ultima_limpieza_disco", "ultima_prueba_ios"):
+                if clave in estado:
+                    fresco[clave] = estado[clave]
+            guardar_json(RUTA_ESTADO, fresco)
+        imprimir_disco(informe, cfg)
+        return 0
     if orden == "anotar":  # una línea en el registro (la usa el icono)
         sis.anotar(" ".join(argv[2:])[:300])
         return 0
     if orden == "interruptor":
-        # vigilante.py interruptor claude|cierre|avisos|simuladores [si|no]: lo usan el icono y el comando.
+        # vigilante.py interruptor claude|cierre|avisos|simuladores|disco [si|no]: lo usan el icono y el comando.
         donde = {"claude": ("claude", "activo"), "cierre": ("claude", "puede_cerrar_apps"),
                  "avisos": (None, "notificaciones"),
-                 "simuladores": (None, "simulador_sin_presion")}.get(argv[2] if len(argv) > 2 else "")
+                 "simuladores": (None, "simulador_sin_presion"),
+                 "disco": ("reglas", "disco_simuladores")}.get(argv[2] if len(argv) > 2 else "")
         if not donde:
-            print("Uso: vigilante.py interruptor claude|cierre|avisos|simuladores [si|no]")
+            print("Uso: vigilante.py interruptor claude|cierre|avisos|simuladores|disco [si|no]")
             return 2
         seccion, clave = donde
         if len(argv) > 3:
@@ -1352,7 +1607,7 @@ def principal(argv):
             cfg = cargar_config()
         print("si" if (cfg[seccion] if seccion else cfg)[clave] else "no")
         return 0
-    print("Uso: vigilante.py tick | estado | revisar [--consultar] | pausar [min] | reanudar | interruptor …")
+    print("Uso: vigilante.py tick | estado | revisar [--consultar] | disco [--simular] | pausar [min] | reanudar | interruptor …")
     return 2
 
 

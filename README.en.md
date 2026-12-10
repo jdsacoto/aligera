@@ -18,6 +18,8 @@ macOS runs `vigilante.py tick` every minute, whether the panel is open or not.
    - shuts down iOS simulators with no recent tests and almost no activity.
 3. **Still under pressure, it asks Claude:** it sends the list of what uses the most memory, and Claude decides for each item: close, warn, or leave it. At most one request every 30 minutes (120 if there was nothing to do).
 
+Separately from memory, **it cleans the disk of shut-down simulators**. The system inside each iOS simulator piles up wallpaper data (`PRBPosterExtensionDataStore`) and logs (`diagnostics`) that can add up to tens of GB, and that it recreates by itself on the next boot. Every 6 hours Aligera measures those two folders in simulators that have been shut down for 30 minutes or more, and deletes them where they exceed 1 GB. Installed apps and their data are left as they are. You can turn this off under «Más detalle → Automático».
+
 ### Safeguards
 
 These override whatever Claude says:
@@ -26,6 +28,7 @@ These override whatever Claude says:
 - It only closes windowed apps that have gone unused for 30 minutes or more, and with the normal macOS quit: an app with unsaved changes asks first.
 - For Xcode, Android Studio, Simulator and background processes (such as the Android emulator) it only warns.
 - It does not touch a simulator while it has tests running, or right after; if some tests don't say which simulator they run on, it touches none. It also leaves Gradle daemons alone during a build and right after.
+- Disk cleaning only goes into shut-down simulators, never a booted one or one Xcode is about to boot, and it checks again right before deleting. It only deletes those two folders: it does not follow links or leave the simulator's folder.
 
 ### What leaves your Mac
 
@@ -71,7 +74,7 @@ To build the .dmg: `icono/hacer-dmg.sh` (creates `dist/Aligera-<version>.dmg`). 
 
 ## Use
 
-From Aligera: «Liberar ahora» (Free up now), «Ver antes» (dry run), «Pausar» (Pause), the Claude switches and the API key box.
+From Aligera: «Liberar ahora» (Free up now), «Ver antes» (dry run), «Pausar» (Pause), the «Automático» switches (shut down unused simulators and clean their disk), the Claude switches and the API key box.
 
 From the terminal:
 
@@ -80,9 +83,11 @@ From the terminal:
 | `vigilante-ram estado` | Current memory and whether the service is running |
 | `vigilante-ram revisar` | Dry run: what it would close now, without closing anything |
 | `vigilante-ram revisar --consultar` | Dry run that also asks Claude |
+| `vigilante-ram disco --simular` | Dry run: which shut-down simulators it would clean and how much disk that would free |
+| `vigilante-ram disco` | Cleans the disk of shut-down simulators now, without waiting for the 6 hours |
 | `vigilante-ram pausar [min]` / `reanudar` | Pause (120 minutes by default) / resume |
 | `vigilante-ram registro [lines]` | What it did last |
-| `vigilante-ram interruptor claude\|cierre\|avisos\|simuladores [si\|no]` | Show or change: ask Claude, let it close apps, notifications, shut down unused simulators even with memory to spare |
+| `vigilante-ram interruptor claude\|cierre\|avisos\|simuladores\|disco [si\|no]` | Show or change: ask Claude, let it close apps, notifications, shut down unused simulators even with memory to spare, clean the disk of shut-down simulators |
 | `vigilante-ram ajustes` | Opens `config.json` (thresholds, protected apps, model) |
 | `vigilante-ram iniciar` / `parar` | Turns the service on or off |
 | `vigilante-ram icono abrir\|quitar` | The menu bar app |
@@ -93,7 +98,7 @@ From the terminal:
 | File | Purpose |
 |---|---|
 | `vigilante.py` | The program: rules, Claude requests, safeguards and commands |
-| `pruebas.py` | Tests with fakes; they touch neither the Mac nor the API |
+| `pruebas.py` | Tests with fakes; they touch neither the Mac nor the API (the disk ones delete only inside a temporary folder) |
 | `config.json` | Settings |
 | `icono/main.swift` | The Aligera app (SwiftUI) |
 | `icono/logo.swift` | Draws the logo |
@@ -117,6 +122,7 @@ After changing `icono/main.swift`:
 - Used memory is computed as in Activity Monitor (total minus file cache minus free), from `vm_stat`.
 - The «Quién carga más la memoria» (What uses the most memory) list is a percentage of what all programs request. It is not in GB because each process's footprint counts compressed memory at full size, and the sum exceeds the RAM.
 - Each iOS simulator gets its own row, with its model, the project using it and what it is doing (for example, «Finanzas · pruebas en curso», tests running, or «sin usar hace 12 min», unused for 12 min). The project comes from the Xcode test command or from the app open inside the simulator. «Más detalle» says when Aligera would shut it down.
+- Disk cleaning does not delete the assets each simulator downloads (`MobileAsset`, a fixed 2 GB or so per simulator): they are downloaded again on boot, so deleting them saves nothing. To get that space back, delete the simulators you no longer use. A cleaned simulator piles up data again while it is booted, and is cleaned again once it exceeds 1 GB.
 - The default model is `claude-opus-5-5` with «low» effort. Each request costs a few cents of API usage.
 
 ## Uninstall
