@@ -1573,7 +1573,7 @@ def principal(argv):
             guardar_json(RUTA_ESTADO, fresco)
         print(json.dumps(resumen_amigable(informe), ensure_ascii=False))
         return 0
-    if orden == "disco" and len(argv) > 2 and argv[2] in ("analizar", "informe", "aplicar"):
+    if orden == "disco" and len(argv) > 2 and argv[2] in ("analizar", "informe", "aplicar", "ajustes", "ajuste", "carpeta"):
         # El análisis del disco vive en disco.py y solo se carga aquí: la revisión de cada minuto no lo toca.
         import disco
         return disco.principal(argv[2:], cfg, sis.anotar)
@@ -1611,7 +1611,8 @@ def principal(argv):
             cfg = cargar_config()
         print("si" if (cfg[seccion] if seccion else cfg)[clave] else "no")
         return 0
-    print("Uso: vigilante.py tick | estado | revisar [--consultar] | disco [--simular] | disco analizar|informe|aplicar … | "
+    print("Uso: vigilante.py tick | estado | revisar [--consultar] | disco [--simular] | "
+          "disco analizar|informe|aplicar|ajustes|ajuste|carpeta … | "
           "pausar [min] | reanudar | interruptor …")
     return 2
 

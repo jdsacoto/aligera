@@ -20,20 +20,33 @@ Aparte de la memoria, **limpia el disco de los simuladores apagados**. El sistem
 
 ### Análisis del disco
 
-La tarjeta «Disco» del panel muestra el espacio libre y tiene el botón «Analizar». El análisis solo mira (tarda unos minutos) y dice **qué ocupa el disco y qué es cada cosa**: compilaciones y símbolos de Xcode, simuladores, proyectos y sus carpetas de compilación, chats guardados de Claude Code, descargas, apps y cachés. Después reparte lo que encontró en cuatro grupos:
+La tarjeta «Disco» del panel muestra el espacio libre, tiene el botón «Analizar» y abre la ventana «Disco», donde se hace todo lo demás con botones. El análisis solo mira (tarda unos minutos) y dice **qué ocupa el disco y qué es cada cosa**: compilaciones y símbolos de Xcode, simuladores, proyectos y sus carpetas de compilación, chats guardados de Claude Code, descargas, apps y cachés. Después reparte lo que encontró en cuatro grupos:
 
 | Grupo | Qué entra | Qué hace Aligera |
 |---|---|---|
 | **Aligera puede limpiarlo sola** | Lo que se vuelve a crear solo: compilaciones de Xcode sin uso hace 14 días o de proyectos que ya no están en el disco, y símbolos de dispositivos de versiones anteriores (de cada dispositivo se queda la más nueva) | Lo borra con el botón «Limpiar lo seguro» |
-| **Te recomiendo borrarlo; decides tú** | Proyectos viejos que están completos en su repositorio en internet, carpetas de trabajo (worktrees) viejas y sin cambios, carpetas `build`, `node_modules` y parecidas de proyectos quietos, chats de hace más de 30 días, descargas grandes sin abrir, simuladores sin uso y cachés grandes | Pide un sí por cada cosa. Lo que no se vuelve a crear va a la Papelera |
+| **Te recomiendo borrarlo; decides tú** | Proyectos viejos que están completos en su repositorio en internet, carpetas de trabajo (worktrees) viejas y sin cambios, carpetas `build`, `node_modules` y parecidas de proyectos quietos, chats de hace más de 30 días, descargas grandes sin abrir, simuladores sin uso, cachés grandes, símbolos de un dispositivo que ya se actualizó a una versión más nueva y apps grandes sin señales de uso | Pide un sí por cada cosa. Lo que no se vuelve a crear va a la Papelera |
 | **Ocupa, pero no lo borres todavía** | Proyectos viejos a los que les falta algo: commits sin subir, cambios sin guardar, cambios apartados con «stash», sin repositorio en internet, o un repositorio que ya no tiene todo | Solo dice qué falta |
 | **En uso** | Lo que se tocó hace poco | Solo lo muestra |
 
 Para decir que un proyecto «está completo en internet», Aligera le pregunta al repositorio en ese momento (`git ls-remote`) y comprueba que tiene los commits de todas las ramas locales. Sin conexión no lo recomienda. Antes de borrar cualquier cosa la vuelve a comprobar, y si cambió desde el análisis no la toca.
 
-Las apps instaladas solo las señala: se borran a mano desde Aplicaciones.
+Para saber si un iPhone o iPad ya se actualizó, le pregunta a Xcode qué dispositivos conoce y en qué versión están (`devicectl`). Si no puede saberlo, deja los símbolos como estaban.
 
-Los umbrales (días y tamaños) y las carpetas donde busca proyectos se cambian en `config.json`, dentro de `"disco"`. Los de fábrica están al principio de `disco.py`.
+Una app grande sin señales de uso se puede llevar a la Papelera desde Aligera, con tu sí; sus datos y ajustes se quedan en la Mac. Solo lo hace con una app suelta dentro de Aplicaciones. Nunca con la propia Aligera, con las apps de tu lista de protegidas, con una app abierta ni con una carpeta que tiene varias apps: esas solo las señala. Si macOS pide tu contraseña para moverla, te lo dice y la arrastras tú desde el Finder.
+
+#### La ventana «Disco»
+
+Se abre con «Abrir la ventana de Disco», en la tarjeta «Disco» del panel. Tiene:
+
+- **Arriba**, el espacio libre, una barra con lo que ocupa cada zona y el botón «Analizar de nuevo».
+- **Resumen**: los cuatro grupos, con cuánto suma cada uno, y las zonas del disco de mayor a menor.
+- **Una lista por grupo y otra por zona** (Proyectos, Apps, Simuladores, Xcode, Claude, Descargas, Cachés). Cada cosa dice qué es, cuánto ocupa, la recomendación y dónde está, con «Mostrar en el Finder» y, si se puede borrar, «Borrar…» o «A la Papelera…». Las casillas sirven para elegir varias y borrarlas juntas, y hay un buscador en las listas largas.
+- **Antes de borrar**, un cuadro que separa lo que se borra del todo de lo que va a la Papelera y pide el sí. Después dice qué hizo con cada cosa y qué dejó sin tocar, y por qué.
+- **Lo que se ha hecho**: los análisis y los borrados, sacados del registro.
+- **Ajustes**: los días de cada regla, el tamaño mínimo, si pregunta a GitHub por los proyectos y las carpetas donde busca proyectos (solo dentro de tu carpeta personal: fuera de ella Aligera no borra nada), con «Volver a los de fábrica».
+
+Los umbrales (días y tamaños) y las carpetas donde busca proyectos se cambian ahí o con `vigilante-ram disco ajuste` y `disco carpeta`. Quedan en `config.json`, dentro de `"disco"`; un valor igual al de fábrica no se guarda. Los de fábrica están al principio de `disco.py`.
 
 ### Protecciones
 
@@ -44,7 +57,7 @@ Mandan sobre lo que diga Claude:
 - De Xcode, Android Studio, el Simulador y los procesos de fondo (por ejemplo, el emulador de Android) solo avisa.
 - No toca un simulador mientras tenga pruebas, ni justo después; si unas pruebas no dicen en qué simulador corren, no toca ninguno. Tampoco detiene los ayudantes de Gradle durante una compilación ni justo después.
 - La limpieza de disco solo entra en simuladores apagados, nunca en uno encendido ni en uno que Xcode esté por encender, y vuelve a comprobarlo justo antes de borrar. Solo borra esas dos carpetas: no sigue enlaces ni sale de la carpeta del simulador.
-- El análisis del disco no borra nada. Al borrar, cada cosa se comprueba otra vez en el momento. Nunca toca la carpeta `memory` de los chats, un proyecto con algo sin subir, una compilación mientras hay otra en marcha, ni nada fuera de los sitios que el propio análisis revisa. No sigue enlaces.
+- El análisis del disco no borra nada. Al borrar, cada cosa se comprueba otra vez en el momento. Nunca toca la carpeta `memory` de los chats, un proyecto con algo sin subir, una compilación mientras hay otra en marcha, una app abierta o protegida, ni nada fuera de los sitios que el propio análisis revisa. No sigue enlaces.
 
 ### Qué sale de la Mac
 
@@ -92,7 +105,7 @@ Para armar el .dmg: `icono/hacer-dmg.sh` (deja `dist/Aligera-<versión>.dmg`). L
 
 ## Usar
 
-Desde Aligera: «Liberar ahora», «Ver antes» (simulacro), «Pausar», la tarjeta «Disco» («Analizar», «Limpiar lo seguro» y un botón por cada recomendación), los interruptores de «Automático» (apagar simuladores sin uso y limpiar su disco), los de Claude y el cuadro de la clave.
+Desde Aligera: «Liberar ahora», «Ver antes» (simulacro), «Pausar», la tarjeta «Disco» («Analizar», «Limpiar lo seguro» y un botón por cada recomendación) y su ventana «Disco» (listas, borrado con confirmación, historial y ajustes), los interruptores de «Automático» (apagar simuladores sin uso y limpiar su disco), los de Claude y el cuadro de la clave.
 
 Desde la terminal:
 
@@ -107,6 +120,9 @@ Desde la terminal:
 | `vigilante-ram disco informe [--todo]` | Muestra el último informe; con `--todo`, también lo que está en uso y el id de cada cosa |
 | `vigilante-ram disco aplicar seguro` | Borra lo que Aligera puede limpiar sola |
 | `vigilante-ram disco aplicar <id>…` | Borra o lleva a la Papelera lo indicado, tras volver a comprobarlo |
+| `vigilante-ram disco ajustes` | Muestra los ajustes del análisis y cuáles cambiaste |
+| `vigilante-ram disco ajuste <clave> <valor>\|fabrica` | Cambia un umbral (por ejemplo `dias_proyecto 60`) o lo devuelve al de fábrica; `disco ajuste fabrica` los devuelve todos |
+| `vigilante-ram disco carpeta agregar\|quitar <carpeta>` | Agrega o quita una carpeta donde buscar proyectos |
 | `vigilante-ram pausar [min]` / `reanudar` | Pausa (120 minutos si no se dice) |
 | `vigilante-ram registro [líneas]` | Lo último que hizo |
 | `vigilante-ram interruptor claude\|cierre\|avisos\|simuladores\|disco [si\|no]` | Ver o cambiar: consultar a Claude, dejarle cerrar apps, notificaciones, apagar simuladores sin uso aunque sobre memoria, limpiar el disco de los simuladores apagados |
@@ -120,10 +136,11 @@ Desde la terminal:
 | Archivo | Para qué |
 |---|---|
 | `vigilante.py` | El programa: reglas, consulta a Claude, protecciones y órdenes |
-| `disco.py` | El análisis del disco: qué ocupa, qué es cada cosa y qué se puede borrar. Solo se carga con `disco analizar\|informe\|aplicar` |
+| `disco.py` | El análisis del disco: qué ocupa, qué es cada cosa y qué se puede borrar. Solo se carga con las órdenes `disco analizar`, `informe`, `aplicar`, `ajustes`, `ajuste` y `carpeta` |
 | `pruebas.py` | Pruebas con dobles; no tocan la Mac ni la API (las de disco borran solo en una carpeta temporal) |
 | `config.json` | Ajustes |
 | `icono/main.swift` | La app Aligera (SwiftUI) |
+| `icono/disco.swift` | La ventana «Disco» de la app |
 | `icono/logo.swift` | Dibuja el logo |
 | `icono/compilar.sh` | Compila la app (universal), arma su icono y le mete una copia del vigilante |
 | `icono/hacer-dmg.sh` | Arma el .dmg para publicar |
@@ -133,7 +150,7 @@ Desde la terminal:
 
 No se suben: `clave-api`, `estado.json`, `pausa.json`, `disco.json` (el informe del disco, con rutas tuyas) y `venv/`. El registro está en `~/Library/Logs/vigilante-ram.log`.
 
-Después de cambiar `icono/main.swift`:
+Después de cambiar `icono/main.swift` o `icono/disco.swift`:
 
 ```bash
 ~/.claude/vigilante-ram/icono/compilar.sh && launchctl kickstart -k gui/$(id -u)/local.vigilante-ram-icono
@@ -147,7 +164,7 @@ Después de cambiar `icono/main.swift`:
 - Cada simulador de iOS sale en su propia fila, con su modelo, el proyecto que lo usa y lo que hace (por ejemplo, «Finanzas · pruebas en curso» o «sin usar hace 12 min»). El proyecto sale de la orden de pruebas de Xcode o de la app abierta dentro del simulador. En «Más detalle» dice cuándo lo apagaría Aligera.
 - La limpieza de disco no borra los recursos que cada simulador descarga (`MobileAsset`, unos 2 GB fijos por simulador): se vuelven a descargar al encender, así que borrarlos no ahorra nada. Para recuperar ese espacio hay que borrar los simuladores que ya no se usan. Un simulador limpio vuelve a acumular basura mientras está encendido, y se limpia otra vez cuando pasa de 1 GB.
 - El análisis del disco busca proyectos en `~/Developer`, `~/Documents`, `~/Desktop` y otras carpetas habituales, hasta tres niveles. Lo que está en otro sitio no lo ve. Tampoco analiza fotos, música, correo ni los datos de otras apps.
-- macOS no deja a la vista cuándo se abrió cada app. Aligera junta pistas (Spotlight, lo que ella misma anota y la fecha de lo que la app deja en `~/Library`), así que de una app solo dice «sin señales de uso», y nunca la borra.
+- macOS no deja a la vista cuándo se abrió cada app. Aligera junta pistas (Spotlight, lo que ella misma anota y la fecha de lo que la app deja en `~/Library`), así que de una app solo dice «sin señales de uso». Nunca la borra por su cuenta: solo la lleva a la Papelera si tú lo pides. Una app que instaló el sistema o un instalador con permisos de administrador puede no dejarse mover; esa se arrastra a mano desde el Finder.
 - Lo que va a la Papelera no libera espacio hasta que la vacías. Los tamaños del análisis van como en el Finder (1 GB = 1000 MB).
 - El modelo por defecto es `claude-opus-5-5` con esfuerzo «low». Cada consulta cuesta unos céntimos de API.
 

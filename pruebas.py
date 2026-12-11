@@ -1274,6 +1274,10 @@ class DiscoDePrueba(dk.Disco):
         self.usos = {}               # ruta -> cuándo se abrió por última vez
         self.remotos_son_internet = True
         self.simuladores_borrados = []
+        self.dispositivos_conocidos = []     # los iPhone o iPad reales que Xcode diría que conoce
+
+    def dispositivos(self):
+        return list(self.dispositivos_conocidos)
 
     def du(self, ruta, niveles=0, timeout=900):
         medidas = super().du(ruta, niveles, timeout)
@@ -1463,14 +1467,17 @@ class DiscoProyectos(CasoDeDisco):
         git_de_prueba(otra, "commit", "-q", "-m", "desde otra Mac")
         git_de_prueba(otra, "push", "-q", "origin", "main")
         antes = self.como_esta(ruta)
-        temporales = set(Path(tempfile.gettempdir()).glob("aligera-git-*"))
+        propia = self.raiz / "temporales"       # una carpeta temporal solo de esta prueba: otra tanda a la vez no estorba
+        propia.mkdir()
+        self.addCleanup(setattr, tempfile, "tempdir", tempfile.tempdir)
+        tempfile.tempdir = str(propia)
         # Esta copia no conoce el commit nuevo. Aligera lo baja a una carpeta temporal para comparar…
         h = self.uno(self.hallazgos(dk.analizar_proyectos), "proyecto")
         self.assertEqual(h["clase"], "contigo")
         self.assertIn("comprobado ahora", h["consejo"])
         # …sin cambiar nada en el proyecto ni dejar la carpeta temporal.
         self.assertEqual(self.como_esta(ruta), antes)
-        self.assertEqual(set(Path(tempfile.gettempdir()).glob("aligera-git-*")), temporales)
+        self.assertEqual(list(propia.iterdir()), [])
 
     def test_el_remoto_fue_reescrito_y_ya_no_contiene_lo_local(self):
         ruta = self.proyecto()
@@ -1785,7 +1792,62 @@ class DiscoXcodeYSimuladores(CasoDeDisco):
         self.assertEqual(sorted(p.name for p in base.iterdir()),         # «seguro» deja la más nueva de cada dispositivo
                          ["Reloj7,1 12.10 (23S50)", "iPad14,5 27.2 (24C10)", "iPhone18,1 27.2 (24C10)"])
 
+    def test_simbolos_de_un_dispositivo_que_ya_se_actualizo(self):
+        base = self.casa / "Library" / "Developer" / "Xcode" / "iOS DeviceSupport"
+        for nombre, dias in (("iPhone18,1 27.2 (24C10)", 10), ("iPad14,5 27.2 (24C10)", 45), ("iPad14,5 27.1 (24B80)", 5),
+                             ("Reloj7,1 12.9 (23S10)", 10), ("iPhone15,2 27.2.0 (24C10)", 10)):
+            (base / nombre / "Symbols").mkdir(parents=True)
+            envejecer(base / nombre, dias)
+        telefono = {"modelo": "iPhone18,1", "nombre": "iPhone 17 Pro", "version": (27, 2, 1), "version_texto": "27.2.1"}
+        self.d.dispositivos_conocidos = [
+            telefono, {"modelo": "iPad14,5", "nombre": "iPad Pro", "version": (27, 3), "version_texto": "27.3"},
+            {"modelo": "iPhone15,2", "nombre": "iPhone 14 Pro", "version": (27, 2), "version_texto": "27.2"}]
+        por = {h["titulo"][len("Símbolos de "):].split(" (")[0]: h for h in self.hallazgos(dk.analizar_xcode)}
+        # Se usaron hace 10 días, pero el teléfono ya pasó a 27.2.1: no le sirven. Se pregunta; no se borran solos.
+        h = por["iPhone18,1 27.2"]
+        self.assertEqual((h["clase"], h["accion"], h["detalle"]), ("contigo", "borrar", "sin usar hace 10 días"))
+        self.assertEqual(h["consejo"], "Tu iPhone 17 Pro ya está en iOS 27.2.1, así que estos símbolos de la versión 27.2 ya no le "
+                                       "sirven para depurar. Solo harían falta para leer informes de fallos de esa versión.")
+        self.assertIn("Tu iPad Pro ya está en iOS 27.3", por["iPad14,5 27.2"]["consejo"])     # y no «no lo conectas hace…»
+        self.assertEqual(por["iPad14,5 27.1"]["clase"], "contigo")      # ni es la más nueva ni lleva 30 días, pero ya está superada
+        # Sin saber nada del dispositivo, o si sigue en esa versión (27.2.0 es 27.2), vale la regla de siempre.
+        self.assertEqual((por["Reloj7,1 12.9"]["clase"], por["iPhone15,2 27.2.0"]["clase"]), ("activo", "activo"))
+        # Dos dispositivos del mismo modelo: si uno sigue en esa versión, a ese todavía le sirven.
+        self.d.dispositivos_conocidos = [telefono, dict(telefono, version=(27, 2), version_texto="27.2")]
+        por = {h["titulo"]: h for h in self.hallazgos(dk.analizar_xcode)}
+        self.assertEqual(por["Símbolos de iPhone18,1 27.2 (24C10)"]["clase"], "activo")
+        self.d.dispositivos_conocidos = [dict(telefono, version=(27, 4), version_texto="27.4"), telefono]
+        por = {h["titulo"]: h for h in self.hallazgos(dk.analizar_xcode)}
+        self.assertIn("Tus 2 dispositivos de ese modelo ya están en iOS 27.2.1, así que estos símbolos de la versión 27.2 ya no les sirven",
+                      por["Símbolos de iPhone18,1 27.2 (24C10)"]["consejo"])
+
+    def test_los_dispositivos_reales_que_conoce_xcode(self):
+        respuesta = {"result": {"devices": [
+            {"hardwareProperties": {"reality": "physical", "productType": "iPhone18,1", "marketingName": "iPhone 17 Pro"},
+             "deviceProperties": {"osVersionNumber": "27.2.1", "name": "El teléfono de alguien"}},
+            {"hardwareProperties": {"reality": "simulated", "productType": "iPad16,9", "marketingName": "iPad Air"},
+             "deviceProperties": {"osVersionNumber": "27.2"}},
+            {"hardwareProperties": {"reality": "physical", "productType": "iPad14,5"}, "deviceProperties": {"osVersionNumber": "27.2.0"}},
+            {"hardwareProperties": {"reality": "physical", "productType": "Raro1,1"}, "deviceProperties": {}}]}}
+        llamadas = []
+
+        def correr(args, timeout=60, entorno=None):
+            llamadas.append(args)
+            Path(args[-1]).write_text(json.dumps(respuesta))
+            return 0, ""
+        self.d.correr = correr
+        self.assertEqual(dk.Disco.dispositivos(self.d), [       # solo los reales, con el nombre del modelo y no el que les puso su dueño
+            {"modelo": "iPhone18,1", "nombre": "iPhone 17 Pro", "version": (27, 2, 1), "version_texto": "27.2.1"},
+            {"modelo": "iPad14,5", "nombre": "iPad14,5", "version": (27, 2), "version_texto": "27.2.0"}])
+        self.assertEqual(llamadas[0][:5], ["/usr/bin/xcrun", "devicectl", "list", "devices", "--json-output"])
+        self.assertFalse(Path(llamadas[0][-1]).parent.exists())         # no deja nada temporal
+        respuesta["result"]["devices"].append("basura")
+        self.assertEqual(dk.Disco.dispositivos(self.d), [])             # ante algo raro, no afirma nada
+        self.d.correr = lambda args, timeout=60, entorno=None: (1, "")  # sin Xcode
+        self.assertEqual(dk.Disco.dispositivos(self.d), [])
+
     def test_la_version_de_una_carpeta_de_simbolos(self):
+        self.assertEqual(dk.version_de("iPhone15,2 27.2.0 (24C10)"), ("iPhone15,2", (27, 2)))     # 27.2.0 es 27.2
         self.assertEqual(dk.version_de("iPad14,5 27.0.1 (24A446)"), ("iPad14,5", (27, 0, 1)))
         self.assertEqual(dk.version_de("16.4 (20F66)"), ("", (16, 4)))            # las de Xcode antiguos no dicen el modelo
         self.assertEqual(dk.version_de("iPhone18,1 27.2 (24C10)"), ("iPhone18,1", (27, 2)))
@@ -1876,8 +1938,15 @@ class DiscoChatsDescargasAppsYCaches(CasoDeDisco):
         self.assertEqual((h["titulo"], h["clase"], h["accion"]), ("1 chat viejo de «Finanzas»", "contigo", "papelera"))
         self.assertEqual(h["extra"]["archivos"], [self.VIEJO, self.VIEJO + ".jsonl"])       # ni el nuevo ni «memory»
         self.assertEqual(h["detalle"], "1 chat de 2 · el más reciente, hace 50 días")
-        self.assertIn("ya no se pueden reabrir", h["consejo"])
+        self.assertEqual(h["consejo"], "No se abre hace 50 días. Va a la Papelera; después ya no se puede reabrir.")
         self.assertTrue((carpeta / (self.VIEJO + ".jsonl")).exists())
+        envejecer(carpeta, 50)                                              # ahora los dos son viejos
+        area, hallazgos = dk.analizar_chats(self.d, self.ajustes())
+        self.assertEqual(self.uno(hallazgos, "chats")["consejo"],
+                         "No se abren hace 50 días. Van a la Papelera; después ya no se pueden reabrir.")
+        (carpeta / (self.NUEVO + ".jsonl")).unlink()
+        shutil.rmtree(carpeta / self.NUEVO)
+        self.assertTrue(dk.analizar_chats(self.d, self.ajustes())[0]["detalle"].startswith("1 chat guardado de Claude Code ocupa 0 MB; 1 lleva"))
 
     def test_aplicar_se_lleva_solo_los_viejos_y_nunca_la_memoria(self):
         carpeta = self.chats()
@@ -1916,25 +1985,83 @@ class DiscoChatsDescargasAppsYCaches(CasoDeDisco):
         self.assertTrue((self.casa / ".Trash" / "Xcode_27.dmg").exists())
         self.assertEqual(informe["hallazgos"], [])
 
-    def test_apps_grandes_sin_abrir_solo_se_señalan(self):
+    def app(self, nombre, identidad=None):
+        ruta = self.casa / "Applications" / nombre
+        (ruta / "Contents").mkdir(parents=True)
+        if identidad:
+            with open(ruta / "Contents" / "Info.plist", "wb") as f:
+                plistlib.dump({"CFBundleIdentifier": identidad}, f)
+        return ruta
+
+    def test_apps_grandes_sin_abrir(self):
         apps = self.casa / "Applications"
         for nombre in ("Juego.app", "Editor.app", "Misterio.app", "Enorme.app"):
-            (apps / nombre / "Contents").mkdir(parents=True)
+            self.app(nombre)
+        (apps / "Estudio" / "2025" / "Dibujo.app" / "Contents").mkdir(parents=True)      # una carpeta con apps dentro
+        self.app("Xcode.app", "com.apple.dt.Xcode")
+        self.app("Aligera.app", dk.IDENTIDAD_PROPIA)
         self.d.usos = {str(apps / "Juego.app"): time.time() - 200 * DIA, str(apps / "Editor.app"): time.time() - 3 * DIA}
-        self.d.tamanos = {str(apps / "Juego.app"): 5000.0, str(apps / "Misterio.app"): 5000.0, str(apps / "Enorme.app"): 20000.0}
-        area, hallazgos = dk.analizar_apps(self.d, self.ajustes())
-        self.assertEqual(area["detalle"], "Las más grandes: Enorme (21,0 GB), Misterio (5,2 GB), Juego (5,2 GB).")
+        self.d.tamanos = {str(apps / "Juego.app"): 5000.0, str(apps / "Misterio.app"): 5000.0, str(apps / "Enorme.app"): 20000.0,
+                          str(apps / "Estudio"): 12000.0, str(apps / "Xcode.app"): 30000.0, str(apps / "Aligera.app"): 15000.0}
+        area, hallazgos = dk.analizar_apps(self.d, dk.ajustes(dict(self.cfg(), solo_avisar=["com.apple.dt.Xcode"])))
+        self.assertEqual(area["detalle"], "Las más grandes: Xcode (31,5 GB), Enorme (21,0 GB), Aligera (15,7 GB).")
         por = {h["titulo"]: h for h in hallazgos}
         # «Editor» se usa; de «Misterio» no hay pistas y no es enorme: no se recomienda nada sin saber.
-        self.assertEqual(sorted(por), ["App «Enorme»", "App «Juego»"])
+        self.assertEqual(sorted(por), ["App «Aligera»", "App «Enorme»", "App «Juego»", "App «Xcode»", "Carpeta de apps «Estudio»"])
         self.assertIn("No sé cuándo la abriste por última vez", por["App «Enorme»"]["consejo"])
         h = por["App «Juego»"]
-        self.assertEqual((h["clase"], h["accion"], h["detalle"]), ("contigo", None, "sin señales de uso hace 7 meses"))
+        self.assertEqual((h["clase"], h["accion"], h["detalle"]), ("contigo", "papelera", "sin señales de uso hace 7 meses"))
         self.assertIn("desde hace 7 meses (macOS no anota la fecha exacta)", h["consejo"])
-        informe = {"hallazgos": [h]}
-        r = dk.aplicar(self.d, self.cfg(), informe, [h["id"]])
+        self.assertIn("puedes llevarla a la Papelera desde aquí", h["consejo"])
+        # Una carpeta de apps, una app de la lista «solo avisar» y la propia Aligera solo se señalan.
+        self.assertEqual([por[t]["accion"] for t in ("Carpeta de apps «Estudio»", "App «Xcode»", "App «Aligera»")], [None, None, None])
+        self.assertIn("ábrela en el Finder", por["Carpeta de apps «Estudio»"]["consejo"])
+        self.assertIn("arrástrala a la Papelera desde Aplicaciones", por["App «Xcode»"]["consejo"])
+        r = dk.aplicar(self.d, self.cfg(), {"hallazgos": [por["App «Xcode»"]]}, [por["App «Xcode»"]["id"]])
         self.assertIn("esto no lo borra Aligera", r["lineas"][0]["texto"])
-        self.assertTrue((apps / "Juego.app").exists())
+        self.assertTrue((apps / "Xcode.app").exists())
+
+    def test_una_app_va_a_la_papelera_solo_si_sigue_sin_usarse(self):
+        juego = self.app("Juego.app", "com.ejemplo.juego")
+        self.d.usos = {str(juego): time.time() - 200 * DIA}
+        self.d.tamanos = {str(juego): 5000.0}
+        h = self.uno(dk.analizar_apps(self.d, self.ajustes())[1], "app")
+
+        def probar(cfg=None):
+            return dk.aplicar(self.d, cfg or self.cfg(), {"hallazgos": [dict(h)]}, [h["id"]])["lineas"][0]["texto"]
+        self.d.usos[str(juego)] = time.time()                    # abierta ahora, o usada después del análisis
+        self.assertIn("está abierta o hay señales de que la usaste hace poco", probar())
+        self.d.usos[str(juego)] = time.time() - 200 * DIA
+        self.assertIn("está en tu lista de apps que no se tocan", probar(dict(self.cfg(), nunca_tocar=["com.ejemplo.juego"])))
+        self.assertTrue(juego.exists())
+        r = dk.aplicar(self.d, self.cfg(), {"hallazgos": [h]}, [h["id"]])
+        self.assertEqual([l["texto"] for l in r["lineas"]], ["Llevé a la Papelera la app «Juego» (5,2 GB).",
+                                                             "Lo que fue a la Papelera libera su espacio cuando la vacíes (5,2 GB)."])
+        self.assertEqual((r["liberado_mb"], r["papelera_mb"]), (0, 5000.0))
+        self.assertFalse(juego.exists())
+        self.assertTrue((self.casa / ".Trash" / "Juego.app" / "Contents" / "Info.plist").exists())      # entera, y se puede recuperar
+
+    def test_una_app_solo_se_toca_si_esta_suelta_en_la_carpeta_de_apps(self):
+        juego = self.app("Juego.app")
+        otra = self.casa / "Developer" / "Otra.app"
+        (otra / "Contents").mkdir(parents=True)
+        enlace = self.casa / "Applications" / "Enlace.app"
+        enlace.symlink_to(otra)
+        dentro = self.casa / "Applications" / "Estudio" / "Dibujo.app"
+        (dentro / "Contents").mkdir(parents=True)
+        carpeta = self.casa / "Applications" / "Carpeta"
+        carpeta.mkdir()
+
+        def probar(ruta):
+            h = dk.hallazgo("app", str(ruta), "App «X»", "x", 5000.0, "contigo", "x", accion="papelera", ruta=ruta)
+            return dk.aplicar(self.d, self.cfg(), {"hallazgos": [h]}, [h["id"]])["lineas"][0]["texto"]
+        for ruta in (otra, enlace, dentro, carpeta):
+            self.assertIn("la ruta no es la esperada; no la toco", probar(ruta), ruta)
+            self.assertTrue(os.path.lexists(ruta))
+        self.assertFalse((self.casa / ".Trash").exists())
+        self.d.a_la_papelera = lambda ruta, nombre=None: None      # macOS no deja moverla: es del sistema o pide contraseña
+        self.assertIn("macOS no me deja moverla (suele pedir tu contraseña). Arrástrala tú a la Papelera desde el Finder", probar(juego))
+        self.assertTrue(juego.exists())
 
     def test_las_pistas_de_uso_de_una_app(self):
         app = self.casa / "Applications" / "Juego.app"
@@ -2022,6 +2149,19 @@ class DiscoAplicarConCuidado(CasoDeDisco):
         self.assertFalse(ruta.exists())
         self.assertTrue((self.casa / ".Trash" / "Finanzas" / ".git").is_dir())      # con su historial: se puede devolver
         self.assertEqual(informe["hallazgos"], [])
+
+    def test_un_proyecto_fuera_de_la_carpeta_personal_no_se_toca(self):
+        fuera = self.raiz / "otro-disco" / "Proyectos"       # alguien lo puso a mano en config.json
+        fuera.mkdir(parents=True)
+        os.rename(self.proyecto(), fuera / "Finanzas")
+        cfg = self.cfg(carpetas_proyectos=[str(fuera)])
+        informe = dk.analizar(self.d, cfg)
+        h = self.uno(informe["hallazgos"], "proyecto")
+        self.assertEqual((h["clase"], h["ruta"]), ("contigo", str(fuera / "Finanzas")))     # el análisis sí lo ve…
+        r = dk.aplicar(self.d, cfg, informe, [h["id"]])
+        self.assertEqual(r["lineas"][0], {"tipo": "aviso", "texto": "Proyecto «Finanzas»: está fuera de tu carpeta personal; no lo toco."})
+        self.assertTrue((fuera / "Finanzas" / ".git").is_dir())                             # …pero al borrar no lo toca
+        self.assertFalse((self.casa / ".Trash").exists())
 
     def test_no_pisa_lo_que_ya_hay_en_la_papelera_con_ese_nombre(self):
         (self.casa / ".Trash" / "Finanzas").mkdir(parents=True)
@@ -2159,12 +2299,15 @@ class DiscoInformeYOrdenes(CasoDeDisco):
         (bajadas / "peli.mkv").write_text("x")
         envejecer(bajadas / "peli.mkv", 100)
         (self.casa / "Applications" / "Juego.app").mkdir(parents=True)
-        self.d.tamanos.update({str(ruta): 4000.0, str(self.casa / "Developer" / "Finanzas"): 700.0,
+        en_uso = ruta.parent / "Nueva-abcdefghijklmnopqrstuvwxyzab"        # compilada hoy: se muestra, pero no se suma
+        (en_uso / "Build").mkdir(parents=True)
+        self.d.tamanos.update({str(ruta): 4000.0, str(self.casa / "Developer" / "Finanzas"): 700.0, str(en_uso): 2000.0,
                                str(bajadas / "peli.mkv"): 300.0, str(self.casa / "Applications" / "Juego.app"): 60000.0})
         informe = dk.analizar(self.d, self.cfg())
         self.assertEqual([(h["tipo"], h["clase"]) for h in informe["hallazgos"]],
-                         [("derived", "sola"), ("app", "contigo"), ("proyecto", "contigo"), ("descarga", "contigo")])
-        self.assertEqual((informe["sola_mb"], informe["contigo_mb"]), (4000.0, 1000.0))     # la app no cuenta: la borra el usuario
+                         [("derived", "sola"), ("app", "contigo"), ("proyecto", "contigo"), ("descarga", "contigo"), ("derived", "activo")])
+        self.assertEqual((informe["sola_mb"], informe["contigo_mb"]), (4000.0, 61000.0))    # lo mismo que suma la lista «decides tú»
+        self.assertEqual([h["area"] for h in informe["hallazgos"]], ["xcode", "apps", "proyectos", "descargas", "xcode"])
         self.assertEqual({a["clave"] for a in informe["areas"]} >= {"xcode", "simuladores", "proyectos", "claude", "descargas", "apps", "caches"}, True)
         self.assertTrue(all(a["que_es"] and h["que_es"] for a in informe["areas"] for h in informe["hallazgos"]))
         self.assertGreater(informe["disco"]["total_mb"], informe["disco"]["libre_mb"])
@@ -2210,6 +2353,71 @@ class DiscoInformeYOrdenes(CasoDeDisco):
         self.assertEqual(json.loads(texto)["lineas"][0]["tipo"], "ok")
         self.assertFalse(ruta.exists())
         self.assertEqual(json.loads(self.d.ruta_informe.read_text())["hallazgos"], [])      # el informe guardado queda al día
+
+    def test_los_ajustes_se_ven_y_se_cambian_con_ordenes(self):
+        config = self.d.carpeta / "config.json"
+        original = json.dumps({"umbral_libre_pct": 10, "reglas": {"gradle": True}, "nunca_tocar": ["com.apple.finder"]},
+                              ensure_ascii=False, indent=2) + "\n"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(original)
+        datos = json.loads(self.correr("ajustes", "--json")[1])
+        self.assertEqual((datos["numeros"]["dias_proyecto"], datos["de_fabrica"]["dias_proyecto"], datos["comprobar_en_linea"],
+                          datos["cambiado"], datos["error"]), (30, 30, True, False, None))
+        self.assertEqual(datos["carpetas"][:2], [{"ruta": "~/Developer", "existe": True}, {"ruta": "~/Documents", "existe": False}])
+        codigo, texto, anotado = self.correr("ajuste", "dias_proyecto", "45", "--json")
+        datos = json.loads(texto)
+        self.assertEqual((codigo, datos["numeros"]["dias_proyecto"], datos["de_fabrica"]["dias_proyecto"], datos["cambiado"]), (0, 45, 30, True))
+        self.assertEqual(anotado, ["Ajuste cambiado por el usuario: disco: dias_proyecto = 45"])
+        self.assertEqual(json.loads(config.read_text())["disco"], {"dias_proyecto": 45})
+        self.assertEqual(dk.ajustes(json.loads(config.read_text()))["dias_proyecto"], 45)       # y el análisis lo usa
+        for mal in (("dias_proyecto", "0"), ("dias_proyecto", "cien"), ("dias_proyecto", "99999"), ("dias_proyecto", "-5"),
+                    ("min_app_mb", "5"), ("carpetas_proyectos", "/"), ("comprobar_en_linea", "quizá"), ("dias_proyecto",)):
+            codigo, texto, anotado = self.correr("ajuste", *mal, "--json")
+            self.assertEqual((codigo, anotado), (1, []), mal)
+            self.assertTrue(json.loads(texto)["error"], mal)
+        self.assertEqual(json.loads(config.read_text())["disco"], {"dias_proyecto": 45})
+        self.correr("ajuste", "comprobar_en_linea", "no")
+        self.assertEqual(json.loads(config.read_text())["disco"], {"dias_proyecto": 45, "comprobar_en_linea": False})
+        self.assertFalse(json.loads(self.correr("ajustes", "--json")[1])["comprobar_en_linea"])
+        self.correr("ajuste", "comprobar_en_linea", "si")           # el de fábrica no se guarda: se quita la línea
+        self.correr("ajuste", "dias_proyecto", "fabrica")
+        self.assertEqual(config.read_text(), original)                # config.json queda como estaba, letra por letra
+        self.correr("ajuste", "min_mb", "500")
+        self.correr("ajuste", "dias_app", "120")
+        texto = self.correr("ajustes")[1]
+        self.assertIn("dias_app                       120   (de fábrica: 90)", texto)
+        self.correr("ajuste", "fabrica")
+        self.assertEqual(config.read_text(), original)
+
+    def test_las_carpetas_donde_se_buscan_proyectos(self):
+        (self.casa / "Trabajo").mkdir()
+        (self.casa / "Library" / "Cosas").mkdir(parents=True)
+        fuera = self.raiz / "fuera"
+        fuera.mkdir()
+        config = self.d.carpeta / "config.json"
+        codigo, texto, anotado = self.correr("carpeta", "agregar", str(self.casa / "Trabajo"), "--json")
+        self.assertEqual(codigo, 0)
+        self.assertEqual(anotado, ["Ajuste cambiado por el usuario: disco: ahora también se buscan proyectos en ~/Trabajo"])
+        self.assertIn({"ruta": "~/Trabajo", "existe": True}, json.loads(texto)["carpetas"])
+        self.assertEqual(self.correr("carpeta", "agregar", str(self.casa / "Trabajo"))[2], [])       # dos veces no la repite
+        lista = json.loads(config.read_text())["disco"]["carpetas_proyectos"]
+        self.assertEqual(lista, dk.CONFIG_DISCO["carpetas_proyectos"] + ["~/Trabajo"])
+        for mala in (str(self.casa), str(self.casa.parent), "/", str(fuera), str(self.casa / "Library" / "Cosas"),
+                     str(self.casa / "NoExiste"), "relativa"):
+            codigo, texto, anotado = self.correr("carpeta", "agregar", mala, "--json")
+            self.assertEqual((codigo, anotado), (1, []), mala)
+            self.assertTrue(json.loads(texto)["error"])
+        porque = lambda mala: json.loads(self.correr("carpeta", "agregar", mala, "--json")[1])["error"]
+        self.assertEqual(porque(str(self.casa)), "Elige una carpeta más concreta que tu carpeta personal entera.")
+        self.assertEqual(porque(str(fuera)), "Solo busco proyectos dentro de tu carpeta personal.")
+        self.assertEqual(json.loads(config.read_text())["disco"]["carpetas_proyectos"], lista)
+        self.assertEqual(self.correr("carpeta", "quitar", "~/NoEstaba")[0], 1)
+        self.correr("carpeta", "quitar", "~/Trabajo")
+        self.assertNotIn("disco", json.loads(config.read_text()))     # de vuelta a las de fábrica: no queda nada guardado
+        self.correr("carpeta", "quitar", "~/Developer")             # y el análisis busca donde dice la lista
+        raices = dk.raices_de_proyectos(self.d, dk.ajustes(json.loads(config.read_text())))
+        self.assertNotIn(self.casa / "Developer", raices)
+        self.assertIn(self.casa / "Documents", raices)
 
     def test_no_arranca_dos_analisis_a_la_vez(self):
         dk.guardar_json(self.d.ruta_progreso, {"pid": os.getppid(), "fase": "Proyectos", "paso": 3, "de": 7, "cuando": time.time()})

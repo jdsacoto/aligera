@@ -11,6 +11,8 @@
 // en ~/Library/Application Support/Aligera al pulsar «Instalar». Si ya existe
 // la copia de desarrollo de ~/.claude/vigilante-ram, usa esa.
 //
+// La ventana «Disco» (todo lo del disco, en grande) está en disco.swift.
+//
 // Compilar: icono/compilar.sh (y icono/hacer-dmg.sh para el .dmg).
 
 import AppKit
@@ -265,6 +267,7 @@ struct Hallazgo: Codable, Identifiable {
     var detalle: String
     var accion: String?      // borrar · papelera · simulador, o nada si lo borra el usuario a mano
     var ruta: String
+    var area: String?        // la zona a la que pertenece: xcode, proyectos, apps… (un análisis viejo no la trae)
 }
 
 struct InformeDeDisco: Codable {
@@ -339,6 +342,14 @@ final class Modelo: ObservableObject {
     @Published var aplicandoDisco: String? = nil       // el id (o «seguro») de lo que se está borrando
     @Published var resultadoDisco: ResultadoDeDisco? = nil
     private var relojDisco: Timer?
+    // Ventana «Disco» (disco.swift)
+    @Published var seccionDisco = "resumen"            // lo elegido en la barra lateral
+    @Published var busquedaDisco = ""
+    @Published var elegidosDisco: Set<String> = []     // lo marcado para borrar de una vez
+    @Published var confirmacionDisco: ConfirmacionDeDisco? = nil
+    @Published var ajustesDisco: AjustesDeDisco? = nil
+    @Published var avisoAjustesDisco: String? = nil
+    @Published var historialDisco: [HechoDeDisco] = []
     @Published var trabajando: String? = nil
     @Published var tituloResultado = ""
     @Published var resultado: Resultado? = nil
@@ -516,6 +527,10 @@ final class Modelo: ObservableObject {
         } else {
             informeDisco = nil
         }
+        // Lo elegido o por confirmar solo vale mientras siga en el análisis y se pueda borrar.
+        let borrables = Set(hallazgosDeDisco.filter { sePuedeBorrar($0) }.map(\.id))
+        if !elegidosDisco.isSubset(of: borrables) { elegidosDisco.formIntersection(borrables) }
+        if let pedido = confirmacionDisco, !Set(pedido.ids).isSubset(of: borrables) { confirmacionDisco = nil }
     }
 
     /// Analiza el disco (solo lee). Tarda unos minutos: va diciendo por dónde va.
@@ -1015,6 +1030,10 @@ struct Panel: View {
                     .help("Mira qué ocupa el disco y qué se puede borrar. Solo mira: no borra nada. Tarda unos minutos.")
             }
             Barra(parte: lleno, color: lleno > 0.92 ? .red : (lleno > 0.85 ? .orange : Color.accentColor.opacity(0.75)), alto: 5)
+            Button { (NSApp.delegate as? Icono)?.abrirDisco() } label: {
+                Label("Abrir la ventana de Disco", systemImage: "macwindow").frame(maxWidth: .infinity)
+            }
+            .help("Todo lo del disco, en grande: qué ocupa, qué se puede borrar, lo que ya se hizo y los ajustes.")
             if let avance = m.avanceDisco {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
@@ -1033,13 +1052,10 @@ struct Panel: View {
     }
 
     func resumenDeDisco(_ informe: InformeDeDisco) -> some View {
-        let nada = informe.sola_mb < 1 && informe.contigo_mb < 1
-        let cuidado = informe.hallazgos.filter { $0.clase == "cuidado" }.count
         return Button { discoAbierto.toggle() } label: {
             HStack(alignment: .firstTextBaseline, spacing: 4) {
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(nada ? (cuidado > 0 ? "Nada que convenga borrar ahora; hay \(cuidado) cosas para mirar." : "No encontré nada que convenga borrar.")
-                              : "Puedo limpiar sola \(tamanoDisco(informe.sola_mb)). Te recomiendo revisar \(tamanoDisco(informe.contigo_mb)).")
+                    Text(fraseDeDisco(informe))
                         .font(.system(size: 12.5)).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                     Text("Analizado \(hace(Date(timeIntervalSince1970: informe.cuando)))").font(.caption2).foregroundStyle(.secondary)
                 }
@@ -1163,11 +1179,12 @@ struct Panel: View {
     }
 
     func areasDeDisco(_ informe: InformeDeDisco) -> some View {
-        let mayor = max(informe.areas.map(\.tam_mb).max() ?? 1, 1)
+        let zonas = m.zonasDeDisco
+        let mayor = max(zonas.map(\.tam_mb).max() ?? 1, 1)
         return VStack(alignment: .leading, spacing: 7) {
             Divider()
             Text("Qué ocupa el disco").font(.system(size: 12, weight: .semibold))
-            ForEach(informe.areas) { area in
+            ForEach(zonas) { area in
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(alignment: .firstTextBaseline) {
                         Text(area.nombre).font(.system(size: 12.5, weight: .medium))
@@ -1408,6 +1425,7 @@ final class Icono: NSObject, NSApplicationDelegate {
     var relojVersiones: Timer?
     let modelo = Modelo()
     let globo = NSPopover()
+    var ventanaDisco: NSWindow?
 
     func applicationDidFinishLaunching(_ aviso: Notification) {
         // Una sola copia en marcha (las pruebas, con argumentos, pueden abrir otra).
@@ -1480,6 +1498,100 @@ final class Icono: NSObject, NSApplicationDelegate {
                 exit(0)
             }
         }
+        if let i = args.firstIndex(of: "--guion"), i + 1 < args.count {   // solo para pruebas: maneja la ventana «Disco»
+            seguirGuion(args[i + 1])
+        }
+    }
+
+    /// Solo para pruebas: la ventana «Disco» fuera de la pantalla, siguiendo un guion de pasos
+    /// (`seccion`, `busca`, `carpeta <ruta>`, `pulsa <botón>`, `clic <x> <y>`, `foto <png>`, `espera <s>`, `libre`, `estado`, `arbol`).
+    /// Pulsar botones solo vale sobre una copia de prueba: con `--carpeta` y otra carpeta personal.
+    func seguirGuion(_ ruta: String) {
+        guard let texto = try? String(contentsOfFile: ruta, encoding: .utf8) else { exit(2) }
+        let deMentira = CommandLine.arguments.contains("--carpeta")
+            && ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"] != nil
+        let argumentos = CommandLine.arguments
+        let alto = argumentos.firstIndex(of: "--alto").flatMap { $0 + 1 < argumentos.count ? Double(argumentos[$0 + 1]) : nil } ?? 720
+        let vista = NSHostingView(rootView: VentanaDisco(m: modelo).frame(width: 1040, height: alto))
+        let ventana = VentanaDePrueba(contentRect: NSRect(x: -20000, y: -20000, width: 1040, height: alto),
+                                      styleMask: [.borderless], backing: .buffered, defer: false)
+        ventana.backgroundColor = .windowBackgroundColor
+        ventana.contentView = vista
+        ventana.makeKeyAndOrderFront(nil)
+        var pasos = texto.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("#") }
+        var intentos = 0
+        func decir(_ algo: String) { FileHandle.standardOutput.write(Data((algo + "\n").utf8)) }
+        func siguiente() {
+            guard !pasos.isEmpty else { exit(0) }
+            let paso = pasos.removeFirst()
+            let partes = paso.split(separator: " ", maxSplits: 1).map(String.init)
+            let resto = partes.count > 1 ? partes[1] : ""
+            var espera = 0.7
+            let m = self.modelo
+            switch partes[0] {
+            case "espera": espera = Double(resto) ?? 1
+            case "libre":          // espera a que termine el análisis o el borrado (hasta 5 minutos)
+                if m.discoOcupado && intentos < 600 { intentos += 1; pasos.insert(paso, at: 0); espera = 0.5 } else { intentos = 0 }
+            case "foto":
+                vista.layoutSubtreeIfNeeded()
+                if let imagen = vista.bitmapImageRepForCachingDisplay(in: vista.bounds) {
+                    vista.cacheDisplay(in: vista.bounds, to: imagen)
+                    try? imagen.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: resto))
+                }
+            case "seccion": m.seccionDisco = resto
+            case "busca": m.busquedaDisco = resto
+            case "carpeta":        // lo mismo que hace «Agregar carpeta…» después de elegirla en el selector de macOS
+                if !deMentira { decir("carpeta \(resto): REHUSADO (solo sobre una copia de prueba)") }
+                else { m.cambiarCarpetaDeDisco("agregar", resto) }
+            case "pulsa":
+                if !deMentira { decir("pulsa «\(resto)»: REHUSADO (solo sobre una copia de prueba)") }
+                else if let nodo = nodoAccesible(vista, resto) { decir("pulsa «\(resto)»: \(nodo.accessibilityPerformPress() ? "hecho" : "NO SE DEJÓ")") }
+                else { decir("pulsa «\(resto)»: NO ENCONTRADO") }
+            case "clic":           // un clic de ratón de verdad, en puntos desde la esquina de arriba a la izquierda
+                let xy = resto.split(separator: " ").compactMap { Double($0) }
+                if !deMentira || xy.count != 2 { decir("clic \(resto): REHUSADO (solo sobre una copia de prueba)") }
+                else {
+                    let punto = NSPoint(x: xy[0], y: Double(vista.bounds.height) - xy[1])
+                    for tipo in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                        if let evento = NSEvent.mouseEvent(with: tipo, location: punto, modifierFlags: [],
+                                                           timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: ventana.windowNumber,
+                                                           context: nil, eventNumber: 0, clickCount: 1, pressure: tipo == .leftMouseDown ? 1 : 0) {
+                            ventana.sendEvent(evento)
+                        }
+                    }
+                }
+            case "arbol": decir(arbolAccesible(vista).joined(separator: "\n"))
+            case "estado":
+                decir("estado: sección=\(m.seccionDisco) hallazgos=\(m.hallazgosDeDisco.count) elegidos=\(m.elegidosDisco.count) "
+                      + "por-confirmar=\(m.confirmacionDisco?.ids.count ?? 0) ocupado=\(m.discoOcupado) "
+                      + "ajustes=\(m.ajustesDisco.map { "\(Int($0.numeros["dias_proyecto"] ?? -1))d,\($0.comprobar_en_linea ? "en-línea" : "sin-línea"),\($0.carpetas.count)carpetas,\($0.cambiado ? "cambiado" : "de-fábrica")" } ?? "-") "
+                      + "aviso=\(m.avisoAjustesDisco ?? "-") historial=\(m.historialDisco.count) "
+                      + "resultado=\(m.resultadoDisco?.lineas.map { "[\($0.tipo)] \($0.texto)" }.joined(separator: " | ") ?? "-")")
+            default: decir("paso desconocido: \(paso)")
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + espera) { siguiente() }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { siguiente() }
+    }
+
+    /// La ventana «Disco»: todo lo del disco, en grande. El panel del icono sigue siendo un globo.
+    func abrirDisco() {
+        if globo.isShown { globo.performClose(nil) }
+        if ventanaDisco == nil {
+            let ventana = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1040, height: 720),
+                                   styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+            ventana.title = "Aligera · Disco"
+            ventana.isReleasedWhenClosed = false
+            ventana.contentViewController = NSHostingController(rootView: VentanaDisco(m: modelo))
+            ventana.setContentSize(NSSize(width: 1040, height: 720))
+            ventana.center()
+            ventana.setFrameAutosaveName("AligeraDisco")
+            ventanaDisco = ventana
+        }
+        modelo.cargarDisco()
+        NSApp.activate(ignoringOtherApps: true)
+        ventanaDisco?.makeKeyAndOrderFront(nil)
     }
 
     /// Si abren la app desde Aplicaciones o Spotlight estando ya en marcha, muestra el panel.
@@ -1498,6 +1610,7 @@ final class Icono: NSObject, NSApplicationDelegate {
         edicion.addItem(withTitle: "Copiar", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         edicion.addItem(withTitle: "Pegar", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edicion.addItem(withTitle: "Seleccionar todo", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        edicion.addItem(withTitle: "Cerrar ventana", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         raiz.submenu = edicion
         NSApp.mainMenu = principal
     }
@@ -1550,6 +1663,34 @@ final class Icono: NSObject, NSApplicationDelegate {
             + (modelo.presion ? ", memoria justa" : "") + (modelo.pausa != nil ? " (en pausa)" : "")
             + (modelo.hayVersionNueva ? " · hay una versión nueva: \(modelo.versionNueva ?? "")" : "")
     }
+}
+
+// ------------------------------------------------------- solo para pruebas
+
+final class VentanaDePrueba: NSWindow {
+    override var canBecomeKey: Bool { true }
+}
+
+/// El botón, casilla… de una vista que se llama así, buscándolo como lo haría un lector de pantalla.
+func nodoAccesible(_ raiz: Any, _ nombre: String, _ nivel: Int = 0) -> NSAccessibilityProtocol? {
+    guard nivel < 80, let nodo = raiz as? NSAccessibilityProtocol else { return nil }
+    if nodo.accessibilityLabel() == nombre || nodo.accessibilityTitle() == nombre { return nodo }
+    for hijo in nodo.accessibilityChildren() ?? [] {
+        if let hallado = nodoAccesible(hijo, nombre, nivel + 1) { return hallado }
+    }
+    return nil
+}
+
+func arbolAccesible(_ raiz: Any, _ nivel: Int = 0) -> [String] {
+    guard nivel < 80, let nodo = raiz as? NSAccessibilityProtocol else { return [] }
+    var lineas: [String] = []
+    let nombre = nodo.accessibilityLabel() ?? nodo.accessibilityTitle() ?? ""
+    let valor = (nodo.accessibilityValue() as? String) ?? ""
+    if !nombre.isEmpty || !valor.isEmpty {
+        lineas.append(String(repeating: " ", count: min(nivel, 20)) + "\(nodo.accessibilityRole()?.rawValue ?? "?") «\(nombre)» \(valor.prefix(60))")
+    }
+    for hijo in nodo.accessibilityChildren() ?? [] { lineas += arbolAccesible(hijo, nivel + 1) }
+    return lineas
 }
 
 let app = NSApplication.shared

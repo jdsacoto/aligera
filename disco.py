@@ -13,7 +13,7 @@ Mira qué ocupa el disco, dice qué es cada cosa y lo separa en cuatro clases:
   activo   en uso: solo se informa.
 
 Nada de esto corre en la revisión de cada minuto. Lo llama `vigilante.py disco
-analizar | informe | aplicar`, y el panel de Aligera con el botón «Analizar».
+analizar | informe | aplicar | ajustes | ajuste | carpeta`, y la ventana «Disco» de Aligera.
 
 El análisis solo lee. Lo único que borra es `aplicar`, y antes de tocar cada cosa
 vuelve a comprobar que sigue siendo lo que el análisis dijo (un proyecto que recibió
@@ -63,7 +63,17 @@ CONFIG_DISCO = {
     "min_carpeta_sin_git_mb": 1024,
     # Preguntar al remoto de git si de verdad tiene todo (git ls-remote).
     "comprobar_en_linea": True,
+    # Dónde están las apps. Vacío: en /Applications y en ~/Applications.
+    "carpetas_apps": [],
 }
+
+# Lo que se puede cambiar desde la ventana «Disco» (orden `disco ajuste`), con su mínimo y su máximo.
+AJUSTABLES = {
+    "dias_proyecto": (1, 3650), "dias_compilaciones": (1, 3650), "dias_compilacion_de_proyecto": (1, 3650),
+    "dias_soporte": (1, 3650), "dias_simulador": (1, 3650), "dias_chats": (1, 3650), "dias_descargas": (1, 3650),
+    "dias_app": (1, 3650), "min_mb": (1, 100000),
+}
+IDENTIDAD_PROPIA = "local.vigilante-ram.icono"      # la app Aligera: nunca se propone a sí misma
 
 # Carpetas que un proyecto vuelve a crear solo, y qué son. Solo cuentan si git las ignora.
 REGENERABLES = {
@@ -148,7 +158,11 @@ def remoto_legible(url):
 
 def ajustes(cfg):
     """Los ajustes del análisis: los de fábrica con lo de config.json («disco») encima."""
-    return dict(CONFIG_DISCO, **((cfg or {}).get("disco") or {}))
+    cfg = cfg or {}
+    a = dict(CONFIG_DISCO, **(cfg.get("disco") or {}))
+    # Las apps que el usuario dijo que no se tocan (las de la memoria) tampoco se llevan a la Papelera.
+    a["apps_protegidas"] = sorted({IDENTIDAD_PROPIA} | set(cfg.get("nunca_tocar") or []) | set(cfg.get("solo_avisar") or []))
+    return a
 
 
 # ------------------------------------------------------------- lo que toca la Mac
@@ -245,6 +259,28 @@ class Disco:
     def udids_encendidos(self):
         _, salida = self.correr(["/usr/bin/pgrep", "-fl", "launchd_sim"], timeout=10)
         return {m.group(1).upper() for m in re.finditer(r"/Devices/([0-9A-Fa-f-]{36})/", salida)}
+
+    def dispositivos(self):
+        """Los iPhone, iPad… reales que Xcode conoce, con la versión que tienen ahora. Vacío si no se sabe."""
+        carpeta = tempfile.mkdtemp(prefix="aligera-dispositivos-")
+        try:
+            salida = os.path.join(carpeta, "lista.json")
+            codigo, _ = self.correr(["/usr/bin/xcrun", "devicectl", "list", "devices", "--json-output", salida], timeout=45)
+            datos = cargar_json(salida, {}) if codigo == 0 else {}
+        finally:
+            shutil.rmtree(carpeta, ignore_errors=True)
+        lista = []
+        try:
+            for uno in datos["result"]["devices"]:
+                fisico, propio = uno.get("hardwareProperties") or {}, uno.get("deviceProperties") or {}
+                texto = str(propio.get("osVersionNumber") or "")
+                if fisico.get("reality") != "physical" or not fisico.get("productType") or not re.fullmatch(r"\d+(\.\d+)*", texto):
+                    continue
+                lista.append({"modelo": str(fisico["productType"]), "nombre": str(fisico.get("marketingName") or fisico["productType"]),
+                              "version": sin_ceros(tuple(int(n) for n in texto.split("."))), "version_texto": texto})
+        except (KeyError, TypeError, AttributeError):
+            return []
+        return lista
 
     def ultimo_uso(self, ruta):
         """Cuándo se abrió por última vez una app o un archivo, según Spotlight (0 si no se sabe)."""
@@ -413,7 +449,15 @@ def version_de(nombre):
     m = re.match(r"^(?:(\S+)\s+)?(\d+(?:\.\d+)*)(?:\s|$)", nombre)
     if not m:
         return nombre, ()
-    return m.group(1) or "", tuple(int(n) for n in m.group(2).split("."))
+    return m.group(1) or "", sin_ceros(tuple(int(n) for n in m.group(2).split(".")))
+
+
+def sin_ceros(version):
+    """(27, 2, 0) -> (27, 2): para comparar versiones escritas con más o menos cifras."""
+    version = tuple(version)
+    while version and version[-1] == 0:
+        version = version[:-1]
+    return version
 
 
 def dias_desde(d, cuando):
@@ -482,18 +526,33 @@ def analizar_xcode(d, a):
             if modelo not in mas_nuevas or (version, ultimo) > mas_nuevas[modelo][0]:
                 mas_nuevas[modelo] = ((version, ultimo), e.path)
         mas_nuevas = {ruta for _, ruta in mas_nuevas.values()}
+        sistema = carpeta.name.replace(" DeviceSupport", "")
+        dispositivos = d.dispositivos() if versiones else []
         for ultimo, e in versiones:
             mb = medidas.get(e.path) or d.tam_mb(e.path)
             if mb < a["min_mb"]:
                 continue
             dias = dias_desde(d, ultimo)
+            modelo, version = version_de(e.name)
+            # Los dispositivos de ese modelo que Xcode conoce: si todos pasaron ya a una versión más nueva,
+            # estos símbolos no les sirven, se hayan usado hace poco o no.
+            mios = [x for x in dispositivos if x["modelo"] == modelo]
+            superada = bool(mios) and bool(version) and all(x["version"] > version for x in mios)
             que_es = ("Símbolos que Xcode copió de un dispositivo real con %s para poder depurar en él. "
                       "Xcode los vuelve a copiar solo si conectas otra vez un dispositivo con esa versión."
-                      % carpeta.name.replace(" DeviceSupport", ""))
-            if dias < a["dias_soporte"]:
-                clase, consejo = "activo", "Se usó %s: mejor dejarla." % hace(dias)
-            elif e.path not in mas_nuevas:
+                      % sistema)
+            if e.path not in mas_nuevas and dias >= a["dias_soporte"]:
                 clase, consejo = "sola", "Hay una versión más nueva para ese dispositivo, y esta no se usa %s." % hace(dias)
+            elif superada:
+                clase = "contigo"
+                quien = ("Tu %s ya está" % mios[0]["nombre"] if len(mios) == 1
+                         else "Tus %d dispositivos de ese modelo ya están" % len(mios))
+                consejo = ("%s en %s %s, así que estos símbolos de la versión %s ya no %s sirven para depurar. "
+                           "Solo harían falta para leer informes de fallos de esa versión."
+                           % (quien, sistema, min(mios, key=lambda x: x["version"])["version_texto"],
+                              ".".join(str(n) for n in version), "le" if len(mios) == 1 else "les"))
+            elif dias < a["dias_soporte"]:
+                clase, consejo = "activo", "Se usó %s: mejor dejarla." % hace(dias)
             else:
                 clase = "contigo"
                 consejo = ("Es la versión más reciente de ese dispositivo, pero no lo conectas %s. Si ya no depuras en él, "
@@ -893,14 +952,15 @@ def analizar_chats(d, a):
             "Conversaciones guardadas de Claude Code en ese proyecto. Sirven para reabrir un chat o buscar en él; "
             "el código del proyecto no está aquí.",
             mb, "contigo",
-            "No se abren %s%s. Van a la Papelera; después ya no se pueden reabrir." %
+            ("No se abre %s%s. Va a la Papelera; después ya no se puede reabrir." if len(viejos) == 1 else
+             "No se abren %s%s. Van a la Papelera; después ya no se pueden reabrir.") %
             (hace(mas_reciente), " y el proyecto ya no está en el disco" if falta else ""),
             detalle="%s de %d · el más reciente, %s" % (varios(len(viejos), "chat", "chats"), len(chats), hace(mas_reciente)),
             accion="papelera", ruta=carpeta.path,
             archivos=sorted(n for c in viejos.values() for n in c[2]), nombre=nombre))
     if cuenta[0]:
-        area["detalle"] = "%s de Claude Code ocupan %s; %s más de %d días sin abrirse%s." % (
-            varios(cuenta[0], "chat guardado", "chats guardados"), tam(cuenta[1]),
+        area["detalle"] = "%s de Claude Code %s %s; %s más de %d días sin abrirse%s." % (
+            varios(cuenta[0], "chat guardado", "chats guardados"), "ocupa" if cuenta[0] == 1 else "ocupan", tam(cuenta[1]),
             varios(cuenta[2], "lleva", "llevan") if cuenta[2] else "ninguno lleva", a["dias_chats"],
             " (%s)" % tam(cuenta[3]) if cuenta[2] else "")
     return area, hallazgos
@@ -941,10 +1001,19 @@ def analizar_descargas(d, a):
     return area, hallazgos
 
 
+def carpetas_de_apps(d, a):
+    propias = a.get("carpetas_apps") or []
+    return [Path(t.replace("~", str(d.casa), 1) if t.startswith("~") else t) for t in propias] or d.carpetas_de_apps()
+
+
+def identidad_de_app(d, ruta):
+    return str((d.plist(Path(ruta) / "Contents" / "Info.plist") or {}).get("CFBundleIdentifier") or "")
+
+
 def analizar_apps(d, a):
     area = {"clave": "apps", "nombre": "Apps", "que_es": "Las aplicaciones instaladas, juegos incluidos.", "tam_mb": 0.0}
     hallazgos, todas = [], []
-    for base in d.carpetas_de_apps():
+    for base in carpetas_de_apps(d, a):
         if not base.is_dir():
             continue
         medidas = d.du(base, 1)
@@ -963,17 +1032,23 @@ def analizar_apps(d, a):
                 continue
             if not usada and mb < a["min_app_sin_pistas_mb"]:
                 continue          # sin pistas de uso no se recomienda nada, salvo que sea enorme
+            # Una app suelta se puede llevar a la Papelera desde Aligera; una carpeta de apps, o una app
+            # protegida, solo se señala.
+            la_lleva = es_app and identidad_de_app(d, e.path) not in a["apps_protegidas"]
+            como = ("puedes llevarla a la Papelera desde aquí (sus datos y ajustes se quedan en tu Mac)" if la_lleva
+                    else "ábrela en el Finder y arrastra a la Papelera lo que ya no uses" if not es_app
+                    else "arrástrala a la Papelera desde Aplicaciones")
             if usada:
                 detalle = "sin señales de uso %s" % hace(dias)
                 consejo = ("No encuentro señales de que la hayas abierto desde %s (macOS no anota la fecha exacta). "
-                           "Si ya no la usas, arrástrala a la Papelera desde Aplicaciones." % hace(dias))
+                           "Si ya no la usas, %s." % (hace(dias), como))
             else:
                 detalle = "no sé cuándo se usó"
-                consejo = ("No sé cuándo la abriste por última vez: macOS no lo anota. Ocupa mucho; si ya no la usas, "
-                           "arrástrala a la Papelera desde Aplicaciones.")
+                consejo = "No sé cuándo la abriste por última vez: macOS no lo anota. Ocupa mucho; si ya no la usas, %s." % como
             hallazgos.append(hallazgo("app", e.path, ("App «%s»" if es_app else "Carpeta de apps «%s»") % nombre,
                                       "Una aplicación instalada." if es_app else "Una carpeta con aplicaciones instaladas.",
-                                      mb, "contigo", consejo, detalle=detalle, ruta=e.path))
+                                      mb, "contigo", consejo, detalle=detalle, accion="papelera" if la_lleva else None,
+                                      ruta=e.path))
     if todas:
         area["detalle"] = "Las más grandes: %s." % ", ".join("%s (%s)" % (n, tam(mb)) for mb, n in sorted(todas, reverse=True)[:3])
     area["tam_mb"] = round(area["tam_mb"], 1)
@@ -1031,8 +1106,8 @@ def resumir(informe):
     hallazgos = informe["hallazgos"]
     hallazgos.sort(key=lambda h: (ORDEN_DE_CLASES.get(h["clase"], 9), -h["tam_mb"]))
     informe["sola_mb"] = round(sum(h["tam_mb"] for h in hallazgos if h["clase"] == "sola"), 1)
-    # Lo que de verdad se puede mandar a borrar desde Aligera; lo demás de «contigo» lo borra el usuario a mano.
-    informe["contigo_mb"] = round(sum(h["tam_mb"] for h in hallazgos if h["clase"] == "contigo" and h["accion"]), 1)
+    # Todo el grupo «decides tú», apps incluidas: es la misma suma que el usuario ve encima de esa lista.
+    informe["contigo_mb"] = round(sum(h["tam_mb"] for h in hallazgos if h["clase"] == "contigo"), 1)
     return informe
 
 
@@ -1048,6 +1123,8 @@ def analizar(d, cfg):
         except Exception as error:      # una parte que falla no tumba el resto del análisis
             area, hallazgos = {"clave": fase, "nombre": fase, "que_es": "No pude analizar esta parte (%s)." % type(error).__name__,
                                "tam_mb": 0.0}, []
+        for h in hallazgos:
+            h["area"] = area["clave"]       # para que la ventana «Disco» los pueda agrupar por zona
         informe["areas"].append(area)
         informe["hallazgos"] += hallazgos
     informe["areas"].sort(key=lambda x: -x["tam_mb"])
@@ -1100,8 +1177,24 @@ def aplicar_uno(d, a, h):
     if not ruta.is_absolute() or not os.path.lexists(ruta):
         return no("ya no está.")
     real, propio = str(ruta.resolve()), str(Path(DIR).resolve())
-    if real == str(casa.resolve()) or real == propio or real.startswith(propio + os.sep) or not dentro_de(ruta, casa):
+    if real == str(casa.resolve()) or real == propio or real.startswith(propio + os.sep):
         return no("no se toca.")
+
+    if tipo == "app":       # lo único que puede estar fuera de la carpeta personal: /Applications
+        if (not ruta.name.endswith(".app") or ruta.is_symlink() or not ruta.is_dir()
+                or not any(ruta.parent == base and real == str(base.resolve() / ruta.name) for base in carpetas_de_apps(d, a))):
+            return no("la ruta no es la esperada; no la toco.")
+        if identidad_de_app(d, ruta) in a["apps_protegidas"]:
+            return no("está en tu lista de apps que no se tocan.")
+        usada = d.uso_de_app(ruta)
+        if usada and dias_desde(d, usada) < a["dias_app"]:
+            return no("está abierta o hay señales de que la usaste hace poco; vuelve a analizar.")
+        if not d.a_la_papelera(ruta):
+            return no("macOS no me deja moverla (suele pedir tu contraseña). Arrástrala tú a la Papelera desde el Finder.")
+        return True, "Llevé a la Papelera la %s (%s)." % (con_minuscula(titulo), cuanto)
+
+    if not dentro_de(ruta, casa):
+        return no("está fuera de tu carpeta personal; no lo toco.")
 
     if tipo in ("derived", "soporte"):
         raiz = casa / "Library" / "Developer" / "Xcode"
@@ -1241,6 +1334,108 @@ def aplicar(d, cfg, informe, pedidos, anotar=None):
     return {"lineas": lineas, "liberado_mb": round(liberado, 1), "papelera_mb": round(papelera, 1)}
 
 
+# ------------------------------------------------------- ajustes desde la app
+
+def ajustes_para_la_app(d):
+    """Lo que enseña «Ajustes» en la ventana «Disco»: los valores de ahora y los de fábrica."""
+    a = ajustes(cargar_json(d.carpeta / "config.json", {}))
+    carpetas = [str(c) for c in a["carpetas_proyectos"]]
+    return {"numeros": {clave: a[clave] for clave in AJUSTABLES},
+            "de_fabrica": {clave: CONFIG_DISCO[clave] for clave in AJUSTABLES},
+            "comprobar_en_linea": bool(a["comprobar_en_linea"]),
+            "carpetas": [{"ruta": texto, "existe": raiz.is_dir()} for texto, raiz in zip(carpetas, raices_de_proyectos(d, a))],
+            "cambiado": any(a[clave] != CONFIG_DISCO[clave]
+                            for clave in list(AJUSTABLES) + ["comprobar_en_linea", "carpetas_proyectos"])}
+
+
+def guardar_ajuste(d, clave, valor):
+    """Guarda un ajuste del disco en config.json («disco»). El de fábrica no se guarda: se quita la línea."""
+    ruta = d.carpeta / "config.json"
+    propio = cargar_json(ruta, {})
+    seccion = dict(propio.get("disco") or {})
+    if valor is None or valor == CONFIG_DISCO[clave]:
+        seccion.pop(clave, None)
+    else:
+        seccion[clave] = valor
+    if seccion:
+        propio["disco"] = seccion
+    else:
+        propio.pop("disco", None)
+    ruta.parent.mkdir(parents=True, exist_ok=True)
+    temporal = ruta.with_suffix(".tmp")       # con el mismo formato que trae config.json
+    temporal.write_text(json.dumps(propio, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temporal.replace(ruta)
+
+
+def cambiar_ajuste(d, resto):
+    """`ajuste <clave> <valor>`, `ajuste <clave> fabrica` o `ajuste fabrica` (todos). Devuelve (bien, texto)."""
+    if resto == ["fabrica"]:
+        for clave in list(AJUSTABLES) + ["comprobar_en_linea", "carpetas_proyectos"]:
+            guardar_ajuste(d, clave, None)
+        return True, "disco: todo de vuelta a los ajustes de fábrica"
+    if len(resto) != 2:
+        return False, "Uso: disco ajuste <clave> <valor> | disco ajuste <clave> fabrica | disco ajuste fabrica"
+    clave, texto = resto[0], resto[1].lower()
+    if clave == "comprobar_en_linea":
+        if texto not in ("si", "sí", "no", "fabrica"):
+            return False, "«comprobar_en_linea» se pone en «si» o en «no»."
+        valor = None if texto == "fabrica" else texto != "no"
+    elif clave in AJUSTABLES:
+        minimo, maximo = AJUSTABLES[clave]
+        if texto == "fabrica":
+            valor = None
+        elif re.fullmatch(r"\d{1,6}", texto) and minimo <= int(texto) <= maximo:
+            valor = int(texto)
+        else:
+            return False, "«%s» tiene que ser un número entre %d y %d." % (clave, minimo, maximo)
+    else:
+        return False, "No conozco el ajuste «%s»." % clave
+    guardar_ajuste(d, clave, valor)
+    dicho = "el de fábrica" if valor is None else ("sí" if valor is True else "no" if valor is False else str(valor))
+    return True, "disco: %s = %s" % (clave, dicho)
+
+
+def cambiar_carpeta(d, resto):
+    """`carpeta agregar <ruta>` o `carpeta quitar <ruta>`: dónde se buscan proyectos. Devuelve (bien, texto)."""
+    if len(resto) != 2 or resto[0] not in ("agregar", "quitar"):
+        return False, "Uso: disco carpeta agregar <carpeta> | disco carpeta quitar <carpeta>"
+    orden, texto = resto
+    a = ajustes(cargar_json(d.carpeta / "config.json", {}))
+    lista = [str(c) for c in a["carpetas_proyectos"]]
+    if orden == "quitar":
+        if texto not in lista:
+            return False, "Esa carpeta no está en la lista."
+        guardar_ajuste(d, "carpetas_proyectos", [c for c in lista if c != texto])
+        return True, "disco: ya no se buscan proyectos en %s" % texto
+    ruta = Path(texto.replace("~", str(d.casa), 1) if texto.startswith("~") else texto)
+    if not ruta.is_absolute() or not ruta.is_dir():
+        return False, "Esa carpeta no existe."
+    real, casa = ruta.resolve(), d.casa.resolve()
+    if real == casa or real in casa.parents:
+        return False, "Elige una carpeta más concreta que tu carpeta personal entera."
+    if casa not in real.parents:        # fuera de la carpeta personal Aligera no borra nada: mejor ni buscar ahí
+        return False, "Solo busco proyectos dentro de tu carpeta personal."
+    if real == casa / "Library" or casa / "Library" in real.parents:
+        return False, "En la Biblioteca no hay proyectos tuyos; elige otra carpeta."
+    nueva = corta(d, real)
+    if nueva in lista or any(raiz.resolve() == real for raiz in raices_de_proyectos(d, a) if raiz.is_dir()):
+        return True, ""         # ya estaba: no hay nada que cambiar ni que anotar
+    guardar_ajuste(d, "carpetas_proyectos", lista + [nueva])
+    return True, "disco: ahora también se buscan proyectos en %s" % nueva
+
+
+def imprimir_ajustes(datos):
+    print("Ajustes del análisis del disco (se guardan en config.json, dentro de \"disco\"):")
+    for clave in AJUSTABLES:
+        distinto = datos["numeros"][clave] != datos["de_fabrica"][clave]
+        print("  %-30s %s%s" % (clave, datos["numeros"][clave], "   (de fábrica: %s)" % datos["de_fabrica"][clave] if distinto else ""))
+    print("  %-30s %s" % ("comprobar_en_linea", "sí" if datos["comprobar_en_linea"] else "no"))
+    print("  Carpetas donde se buscan proyectos:")
+    for carpeta in datos["carpetas"]:
+        print("    %s%s" % (carpeta["ruta"], "" if carpeta["existe"] else "   (no existe)"))
+    print("Para cambiar uno: vigilante-ram disco ajuste <clave> <valor>. Vale desde el próximo análisis.")
+
+
 # ----------------------------------------------------------------- en palabras
 
 TITULOS = (
@@ -1277,10 +1472,24 @@ def imprimir(informe, todo=False):
 
 
 def principal(args, cfg, anotar=None, d=None):
-    """`vigilante.py disco analizar|informe|aplicar …`."""
+    """`vigilante.py disco analizar|informe|aplicar|ajustes|ajuste|carpeta …`."""
     d = d or Disco()
     orden, resto = args[0], [x for x in args[1:] if not x.startswith("--")]
     en_json, todo = "--json" in args, "--todo" in args
+    if orden in ("ajustes", "ajuste", "carpeta"):
+        bien, texto = True, ""
+        if orden != "ajustes":
+            bien, texto = (cambiar_ajuste if orden == "ajuste" else cambiar_carpeta)(d, resto)
+            if bien and texto and anotar:
+                anotar("Ajuste cambiado por el usuario: %s" % texto)
+        datos = ajustes_para_la_app(d)
+        if en_json:
+            print(json.dumps(dict(datos, error=None if bien else texto), ensure_ascii=False))
+        elif not bien:
+            print(texto)
+        else:
+            imprimir_ajustes(datos)
+        return 0 if bien else 1
     if orden == "analizar":
         previo = cargar_json(d.ruta_progreso, {})
         if previo.get("pid") and previo.get("pid") != os.getpid() and d.ahora() - previo.get("cuando", 0) < 1800:
@@ -1330,7 +1539,8 @@ def principal(args, cfg, anotar=None, d=None):
             for linea in resultado["lineas"]:
                 print(linea["texto"])
         return 0
-    print("Uso: vigilante.py disco analizar [--todo] | informe [--todo] | aplicar <id>… | aplicar seguro")
+    print("Uso: vigilante.py disco analizar [--todo] | informe [--todo] | aplicar <id>… | aplicar seguro | "
+          "ajustes | ajuste <clave> <valor> | carpeta agregar|quitar <carpeta>")
     return 1
 
 
