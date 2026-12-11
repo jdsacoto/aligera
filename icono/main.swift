@@ -36,6 +36,8 @@ let rutaPausa = carpeta.appendingPathComponent("pausa.json")
 let rutaEstado = carpeta.appendingPathComponent("estado.json")
 let rutaAjustes = carpeta.appendingPathComponent("config.json")
 let rutaClave = carpeta.appendingPathComponent("clave-api")
+let rutaInformeDisco = carpeta.appendingPathComponent("disco.json")            // lo escribe `disco analizar`
+let rutaProgresoDisco = carpeta.appendingPathComponent("disco-progreso.json")  // por dónde va el análisis
 let etiquetaServicio = "local.vigilante-ram"
 
 // ------------------------------------------------------------------ lectura
@@ -180,6 +182,25 @@ func tamano(_ mb: Double) -> String {
                : "\(Int(mb.rounded())) MB"
 }
 
+/// Tamaños en disco como los muestra el Finder (unidades decimales). `mib` viene de `du`.
+func tamanoDisco(_ mib: Double) -> String {
+    let megas = mib * 1.048576
+    return megas >= 1000 ? String(format: "%.1f GB", megas / 1000).replacingOccurrences(of: ".", with: ",")
+                         : "\(Int(megas.rounded())) MB"
+}
+
+struct Espacio {
+    var libre: Double    // MiB
+    var total: Double
+}
+
+/// El espacio libre como lo cuenta el Finder (incluye lo que macOS puede soltar si hace falta).
+func espacioEnDisco() -> Espacio {
+    let valores = try? casa.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeTotalCapacityKey])
+    return Espacio(libre: Double(valores?.volumeAvailableCapacityForImportantUsage ?? 0) / 1_048_576,
+                   total: Double(valores?.volumeTotalCapacity ?? 0) / 1_048_576)
+}
+
 // -------------------------------------------------- datos que da vigilante.py
 
 struct Ocupa: Codable, Identifiable {
@@ -221,6 +242,49 @@ struct Resultado: Codable {
     var lineas: [Linea]
     var liberado_mb: Double
     var disco_mb: Double? = nil       // disco liberado en simuladores apagados (un vigilante viejo no lo manda)
+}
+
+// Lo que deja `vigilante.py disco analizar` en disco.json (solo lo que el panel usa).
+struct AreaDeDisco: Codable, Identifiable {
+    var clave: String
+    var nombre: String
+    var que_es: String
+    var detalle: String?     // una frase con lo que encontró: «50 chats guardados ocupan…»
+    var tam_mb: Double
+    var id: String { clave }
+}
+
+struct Hallazgo: Codable, Identifiable {
+    var id: String
+    var tipo: String
+    var titulo: String
+    var que_es: String
+    var tam_mb: Double
+    var clase: String        // sola · contigo · cuidado · activo
+    var consejo: String
+    var detalle: String
+    var accion: String?      // borrar · papelera · simulador, o nada si lo borra el usuario a mano
+    var ruta: String
+}
+
+struct InformeDeDisco: Codable {
+    var cuando: Double
+    var areas: [AreaDeDisco]
+    var hallazgos: [Hallazgo]
+    var sola_mb: Double
+    var contigo_mb: Double
+}
+
+struct ResultadoDeDisco: Codable {
+    var lineas: [Linea]
+    var liberado_mb: Double
+    var papelera_mb: Double
+}
+
+struct ProgresoDeDisco: Codable {
+    var fase: String
+    var paso: Int
+    var de: Int
 }
 
 // ------------------------------------------------------- versiones nuevas
@@ -267,6 +331,14 @@ final class Modelo: ObservableObject {
     @Published var disco = false
     @Published var hayDisco = false   // el vigilante instalado sabe limpiar el disco de los simuladores
     @Published var hayClave = false
+    // Disco
+    @Published var hayAnalisisDeDisco = false          // el vigilante instalado trae disco.py
+    @Published var espacio = espacioEnDisco()
+    @Published var informeDisco: InformeDeDisco? = nil
+    @Published var avanceDisco: String? = nil          // mientras analiza
+    @Published var aplicandoDisco: String? = nil       // el id (o «seguro») de lo que se está borrando
+    @Published var resultadoDisco: ResultadoDeDisco? = nil
+    private var relojDisco: Timer?
     @Published var trabajando: String? = nil
     @Published var tituloResultado = ""
     @Published var resultado: Resultado? = nil
@@ -391,6 +463,7 @@ final class Modelo: ObservableObject {
     /// Lo completo: al abrir el panel y después de cada acción.
     func cargar() {
         refrescarRapido()
+        cargarDisco()
         hayClave = hayClaveGuardada()
         ultimaRevision = (try? FileManager.default.attributesOfItem(atPath: rutaEstado.path))?[.modificationDate] as? Date
         DispatchQueue.global(qos: .userInitiated).async {
@@ -428,6 +501,63 @@ final class Modelo: ObservableObject {
                     : (r.liberado_mb > 0 ? "Liberé unos \(tamano(r.liberado_mb))"
                        : ((r.disco_mb ?? 0) > 0 ? "Liberé \(tamano(r.disco_mb ?? 0)) de disco" : "Revisión hecha"))
                 self.resultado = r
+                self.cargar()
+            }
+        }
+    }
+
+    // --- disco
+
+    func cargarDisco() {
+        espacio = espacioEnDisco()
+        hayAnalisisDeDisco = FileManager.default.fileExists(atPath: carpeta.appendingPathComponent("disco.py").path)
+        if let datos = try? Data(contentsOf: rutaInformeDisco) {
+            informeDisco = try? JSONDecoder().decode(InformeDeDisco.self, from: datos)
+        } else {
+            informeDisco = nil
+        }
+    }
+
+    /// Analiza el disco (solo lee). Tarda unos minutos: va diciendo por dónde va.
+    func analizarDisco() {
+        guard avanceDisco == nil, aplicandoDisco == nil else { return }
+        avanceDisco = "Empezando a mirar el disco…"
+        resultadoDisco = nil
+        relojDisco?.invalidate()
+        relojDisco = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            guard let self = self, self.avanceDisco != nil,
+                  let datos = try? Data(contentsOf: rutaProgresoDisco),
+                  let p = try? JSONDecoder().decode(ProgresoDeDisco.self, from: datos) else { return }
+            self.avanceDisco = "Mirando: \(p.fase) (\(p.paso) de \(p.de))…"
+        }
+        DispatchQueue.global(qos: .utility).async {
+            let r = correr(python, [programa, "disco", "analizar", "--json"])
+            DispatchQueue.main.async {
+                self.relojDisco?.invalidate()
+                self.relojDisco = nil
+                self.avanceDisco = nil
+                if r.codigo != 0 {
+                    let texto = r.salida.contains("Ya hay un análisis") ? "Ya hay un análisis en marcha. Espera a que termine."
+                                                                       : "No pude analizar el disco. Mira el registro para ver el detalle."
+                    self.resultadoDisco = ResultadoDeDisco(lineas: [Linea(tipo: "error", texto: texto)], liberado_mb: 0, papelera_mb: 0)
+                }
+                self.cargar()
+            }
+        }
+    }
+
+    /// Borra o lleva a la Papelera lo pedido. El vigilante vuelve a comprobar cada cosa antes de tocarla.
+    func aplicarDisco(_ ids: [String], marca: String) {
+        guard avanceDisco == nil, aplicandoDisco == nil else { return }
+        aplicandoDisco = marca
+        DispatchQueue.global(qos: .userInitiated).async {
+            let salida = correr(python, [programa, "disco", "aplicar"] + ids + ["--json"]).salida
+            let r = (try? JSONDecoder().decode(ResultadoDeDisco.self, from: Data(salida.utf8)))
+                ?? ResultadoDeDisco(lineas: [Linea(tipo: "error", texto: "No pude completar la limpieza. Mira el registro para ver el detalle.")],
+                                    liberado_mb: 0, papelera_mb: 0)
+            DispatchQueue.main.async {
+                self.aplicandoDisco = nil
+                self.resultadoDisco = r
                 self.cargar()
             }
         }
@@ -517,6 +647,10 @@ struct Panel: View {
     @State private var claveNueva = ""
     // Versión corta o con detalle; se recuerda entre aperturas.
     @AppStorage("detalle") private var detalle = false
+    // Disco: lista abierta o cerrada (se recuerda), lo que espera un «sí» y los grupos que se ven enteros.
+    @AppStorage("discoAbierto") private var discoAbierto = false
+    @State private var porConfirmar: String? = nil
+    @State private var gruposEnteros: Set<String> = []
 
     var color: Color {
         if !m.instalado || !m.encendido || m.pausa != nil { return .gray }
@@ -616,6 +750,7 @@ struct Panel: View {
             }
             if let r = m.resultado { tarjetaResultado(r) }
             if let datos = m.datos, !datos.ocupan.isEmpty { tarjetaOcupan(datos.ocupan, todas: detalle) }
+            if m.hayAnalisisDeDisco { tarjetaDisco }
             if detalle { tarjetaAutomatico }
             if detalle || m.pidiendoClave {
                 tarjetaClaude
@@ -859,6 +994,217 @@ struct Panel: View {
         }
     }
 
+    // ------------------------------------------------------------------ disco
+    // Pedido del usuario el 2026-12-11: una sección que analice el disco, diga qué es cada cosa
+    // y separe lo que Aligera puede borrar sola de lo que recomienda borrar pero decide el usuario.
+    // El panel solo muestra y pide; quien analiza y borra es `vigilante.py disco …` (disco.py).
+
+    var discoOcupado: Bool { m.avanceDisco != nil || m.aplicandoDisco != nil }
+
+    var tarjetaDisco: some View {
+        let lleno = m.espacio.total > 0 ? 1 - m.espacio.libre / m.espacio.total : 0
+        return Tarjeta(titulo: "Disco") {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(tamanoDisco(m.espacio.libre))
+                    .font(.system(size: 17, weight: .semibold, design: .rounded)).monospacedDigit()
+                Text("libres de \(tamanoDisco(m.espacio.total))").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button(m.informeDisco == nil ? "Analizar" : "Analizar de nuevo") { porConfirmar = nil; m.analizarDisco() }
+                    .controlSize(.small)
+                    .disabled(discoOcupado)
+                    .help("Mira qué ocupa el disco y qué se puede borrar. Solo mira: no borra nada. Tarda unos minutos.")
+            }
+            Barra(parte: lleno, color: lleno > 0.92 ? .red : (lleno > 0.85 ? .orange : Color.accentColor.opacity(0.75)), alto: 5)
+            if let avance = m.avanceDisco {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(avance).font(.caption).foregroundStyle(.secondary)
+                }
+            } else if let informe = m.informeDisco {
+                if let r = m.resultadoDisco { resultadoDeDisco(r) }
+                resumenDeDisco(informe)
+                if discoAbierto { detalleDeDisco(informe) }
+            } else {
+                if let r = m.resultadoDisco { resultadoDeDisco(r) }
+                Text("Analiza el disco para ver qué ocupa espacio, qué es cada cosa y qué se puede borrar. El análisis solo mira; no borra nada.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    func resumenDeDisco(_ informe: InformeDeDisco) -> some View {
+        let nada = informe.sola_mb < 1 && informe.contigo_mb < 1
+        let cuidado = informe.hallazgos.filter { $0.clase == "cuidado" }.count
+        return Button { discoAbierto.toggle() } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(nada ? (cuidado > 0 ? "Nada que convenga borrar ahora; hay \(cuidado) cosas para mirar." : "No encontré nada que convenga borrar.")
+                              : "Puedo limpiar sola \(tamanoDisco(informe.sola_mb)). Te recomiendo revisar \(tamanoDisco(informe.contigo_mb)).")
+                        .font(.system(size: 12.5)).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                    Text("Analizado \(hace(Date(timeIntervalSince1970: informe.cuando)))").font(.caption2).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                Image(systemName: discoAbierto ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 9, weight: .bold)).foregroundStyle(Color.accentColor)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(discoAbierto ? "Ocultar la lista." : "Ver qué es cada cosa y qué se puede borrar.")
+    }
+
+    func detalleDeDisco(_ informe: InformeDeDisco) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            areasDeDisco(informe)
+            grupoDeDisco("sola", "Aligera puede limpiarlo sola", "Se vuelve a crear solo: no pierdes nada.", informe)
+            grupoDeDisco("contigo", "Te recomiendo borrarlo; decides tú", "Cada cosa pide tu sí. Lo que no se vuelve a crear va a la Papelera.", informe)
+            grupoDeDisco("cuidado", "Ocupa, pero no lo borres todavía", "Borrarlo perdería algo; aquí dice qué falta.", informe)
+            grupoDeDisco("activo", "En uso; mejor no tocarlo", "Se usó hace poco. Está aquí para que sepas qué ocupa.", informe)
+        }
+    }
+
+    func grupoDeDisco(_ clase: String, _ titulo: String, _ nota: String, _ informe: InformeDeDisco) -> some View {
+        let lista = informe.hallazgos.filter { $0.clase == clase }
+        let enteros = gruposEnteros.contains(clase)
+        let vistos = enteros ? lista : Array(lista.prefix(3))
+        let total = lista.reduce(0) { $0 + $1.tam_mb }
+        return Group {
+            if !lista.isEmpty {
+                VStack(alignment: .leading, spacing: 7) {
+                    Divider()
+                    HStack(alignment: .firstTextBaseline) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(titulo).font(.system(size: 12, weight: .semibold))
+                            Text(nota).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 4)
+                        Text(tamanoDisco(total)).font(.system(size: 12, weight: .semibold, design: .rounded)).monospacedDigit()
+                    }
+                    if clase == "sola" { botonLimpiarLoSeguro(lista.count) }
+                    ForEach(vistos) { h in filaDeDisco(h) }
+                    if lista.count > 3 {
+                        Button(enteros ? "Ver menos" : "Ver las \(lista.count)") {
+                            if enteros { gruposEnteros.remove(clase) } else { gruposEnteros.insert(clase) }
+                        }
+                        .buttonStyle(.plain).font(.caption).foregroundStyle(Color.accentColor)
+                    }
+                }
+            }
+        }
+    }
+
+    func botonLimpiarLoSeguro(_ cuantas: Int) -> some View {
+        HStack(spacing: 6) {
+            if porConfirmar == "seguro" {
+                Text(cuantas == 1 ? "¿La borro?" : "¿Borro las \(cuantas)?").font(.caption)
+                Button("Sí, limpiar") { porConfirmar = nil; m.aplicarDisco(["seguro"], marca: "seguro") }
+                    .controlSize(.small).buttonStyle(.borderedProminent)
+                Button("No") { porConfirmar = nil }.controlSize(.small)
+            } else if m.aplicandoDisco == "seguro" {
+                ProgressView().controlSize(.small)
+                Text("Limpiando…").font(.caption).foregroundStyle(.secondary)
+            } else {
+                Button { porConfirmar = "seguro" } label: { Label("Limpiar lo seguro", systemImage: "sparkles") }
+                    .controlSize(.small).disabled(discoOcupado)
+                    .help("Borra solo lo de esta lista: compilaciones y símbolos viejos que Xcode vuelve a crear.")
+            }
+            Spacer()
+        }
+    }
+
+    func filaDeDisco(_ h: Hallazgo) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(h.titulo).font(.system(size: 12.5, weight: .medium)).lineLimit(2)
+                    .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                Text(tamanoDisco(h.tam_mb)).font(.system(size: 12, design: .rounded)).monospacedDigit()
+            }
+            if !h.detalle.isEmpty {
+                Text(h.detalle).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text(h.que_es).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if !h.consejo.isEmpty {
+                Text(h.consejo).font(.caption)
+                    .foregroundStyle(h.clase == "cuidado" ? Color.orange : Color.primary.opacity(0.85))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if h.clase != "sola" { botonesDeFila(h) }
+        }
+        .help(h.ruta)
+    }
+
+    func botonesDeFila(_ h: Hallazgo) -> some View {
+        HStack(spacing: 6) {
+            if porConfirmar == h.id {
+                Text(h.accion == "papelera" ? "¿A la Papelera?" : "¿Borrar del todo?").font(.caption)
+                Button("Sí") { porConfirmar = nil; m.aplicarDisco([h.id], marca: h.id) }
+                    .controlSize(.small).buttonStyle(.borderedProminent)
+                Button("No") { porConfirmar = nil }.controlSize(.small)
+            } else if m.aplicandoDisco == h.id {
+                ProgressView().controlSize(.small)
+                Text("Un momento…").font(.caption).foregroundStyle(.secondary)
+            } else {
+                if h.clase == "contigo", let accion = h.accion {
+                    Button(accion == "papelera" ? "A la Papelera…" : "Borrar…") { porConfirmar = h.id }
+                        .controlSize(.small).disabled(discoOcupado)
+                }
+                if !h.ruta.isEmpty {
+                    Button("Mostrar en el Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: h.ruta)])
+                    }
+                    .controlSize(.small)
+                }
+            }
+            Spacer()
+        }
+        .padding(.top, 1)
+    }
+
+    func areasDeDisco(_ informe: InformeDeDisco) -> some View {
+        let mayor = max(informe.areas.map(\.tam_mb).max() ?? 1, 1)
+        return VStack(alignment: .leading, spacing: 7) {
+            Divider()
+            Text("Qué ocupa el disco").font(.system(size: 12, weight: .semibold))
+            ForEach(informe.areas) { area in
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(area.nombre).font(.system(size: 12.5, weight: .medium))
+                        Spacer(minLength: 4)
+                        Text(tamanoDisco(area.tam_mb)).font(.system(size: 12, design: .rounded)).monospacedDigit()
+                    }
+                    Barra(parte: area.tam_mb / mayor, color: Color.accentColor.opacity(0.6), alto: 4)
+                    Text(area.que_es).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    if let detalle = area.detalle, !detalle.isEmpty {
+                        Text(detalle).font(.caption).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+    }
+
+    func resultadoDeDisco(_ r: ResultadoDeDisco) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(r.liberado_mb > 0 ? "Liberé \(tamanoDisco(r.liberado_mb))"
+                     : (r.papelera_mb > 0 ? "A la Papelera: \(tamanoDisco(r.papelera_mb))" : "Disco"))
+                    .font(.system(size: 12.5, weight: .semibold))
+                Spacer()
+                Button { m.resultadoDisco = nil } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain).foregroundStyle(.secondary).help("Ocultar")
+            }
+            ForEach(r.lineas) { linea in
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Image(systemName: simbolo(linea.tipo)).foregroundStyle(colorDe(linea.tipo)).frame(width: 16)
+                    Text(linea.texto).font(.caption).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.06)))
+    }
+
     var avisoSinClave: some View {
         HStack(spacing: 6) {
             Image(systemName: "key").foregroundStyle(.orange)
@@ -982,9 +1328,11 @@ struct Panel: View {
         Tarjeta(titulo: "Lo último") {
             ForEach(hechos.prefix(cuantos)) { h in
                 HStack(alignment: .firstTextBaseline, spacing: 7) {
-                    Image(systemName: h.origen == "claude" ? "bubble.left.fill" : (h.origen == "regla" ? "bolt.fill" : "circle.fill"))
+                    Image(systemName: h.origen == "claude" ? "bubble.left.fill"
+                          : (h.origen == "regla" ? "bolt.fill" : (h.origen == "disco" ? "internaldrive.fill" : "circle.fill")))
                         .font(.system(size: h.origen.isEmpty ? 5 : 10))
-                        .foregroundStyle(h.origen == "claude" ? Color.purple : (h.origen == "regla" ? Color.green : Color.secondary))
+                        .foregroundStyle(h.origen == "claude" ? Color.purple
+                                         : (h.origen == "regla" ? Color.green : (h.origen == "disco" ? Color.blue : Color.secondary)))
                         .frame(width: 14)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(h.texto).font(.system(size: 12)).lineLimit(2).fixedSize(horizontal: false, vertical: true)
@@ -1112,6 +1460,24 @@ final class Icono: NSObject, NSApplicationDelegate {
                 if args.contains("--clave") { self.modelo.pidiendoClave = true }
                 self.alternar(activar: false)   // sin quitarle el teclado a la app que se esté usando
                 if args.contains("--simulacro") { self.modelo.liberar(simular: true) }
+            }
+        }
+        if let i = args.firstIndex(of: "--foto"), i + 1 < args.count {   // solo para pruebas: el panel entero, a un PNG
+            modelo.cargar()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+                let vista = NSHostingView(rootView: Panel(m: self.modelo).frame(width: anchoDelPanel)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .background(Color(nsColor: .windowBackgroundColor)))
+                let ventana = NSWindow(contentRect: NSRect(origin: .zero, size: vista.fittingSize),
+                                       styleMask: [.borderless], backing: .buffered, defer: false)
+                ventana.backgroundColor = .windowBackgroundColor
+                ventana.contentView = vista
+                vista.layoutSubtreeIfNeeded()
+                if let imagen = vista.bitmapImageRepForCachingDisplay(in: vista.bounds) {
+                    vista.cacheDisplay(in: vista.bounds, to: imagen)
+                    try? imagen.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: args[i + 1]))
+                }
+                exit(0)
             }
         }
     }

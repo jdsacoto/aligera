@@ -27,7 +27,7 @@ fi
 
 echo "1/4  Archivos del vigilante"
 mkdir -p "$DESTINO/instalacion" || exit 1
-cp -f "$MOTOR/vigilante.py" "$MOTOR/pruebas.py" "$MOTOR/VERSION" "$DESTINO/" || exit 1
+cp -f "$MOTOR/vigilante.py" "$MOTOR/disco.py" "$MOTOR/pruebas.py" "$MOTOR/VERSION" "$DESTINO/" || exit 1
 cp -f "$MOTOR/instalacion/"* "$DESTINO/instalacion/" || exit 1
 chmod +x "$DESTINO/instalacion/vigilante-ram" "$DESTINO/instalacion/instalar-motor.sh"
 # Los ajustes del usuario no se pisan nunca.

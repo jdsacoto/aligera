@@ -1,0 +1,1313 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Aligera · análisis del disco.
+
+Mira qué ocupa el disco, dice qué es cada cosa y lo separa en cuatro clases:
+
+  sola     lo que Aligera puede borrar por su cuenta: se vuelve a crear solo
+           (compilaciones viejas de Xcode, símbolos de dispositivos viejos);
+  contigo  lo que recomienda borrar, pero decides tú: va a la Papelera o pide tu sí
+           (proyectos viejos que están completos en GitHub, chats viejos, descargas…);
+  cuidado  ocupa, pero borrarlo perdería algo; dice qué falta (commits sin subir, sin copia…);
+  activo   en uso: solo se informa.
+
+Nada de esto corre en la revisión de cada minuto. Lo llama `vigilante.py disco
+analizar | informe | aplicar`, y el panel de Aligera con el botón «Analizar».
+
+El análisis solo lee. Lo único que borra es `aplicar`, y antes de tocar cada cosa
+vuelve a comprobar que sigue siendo lo que el análisis dijo (un proyecto que recibió
+un cambio después del análisis ya no se borra).
+
+Qué sale de la Mac: solo `git ls-remote` hacia el remoto de cada proyecto candidato,
+para comprobar que lo local está subido. Es una lectura; no sube nada.
+"""
+
+import calendar
+import glob
+import json
+import os
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+DIR = Path(__file__).resolve().parent
+
+# Ajustes del análisis. Se cambian en config.json, dentro de "disco": {...}.
+CONFIG_DISCO = {
+    # Dónde buscar proyectos (carpetas con git) y hasta cuántos niveles hacia dentro.
+    "carpetas_proyectos": ["~/Developer", "~/Documents", "~/Desktop", "~/Projects", "~/Proyectos", "~/code", "~/src"],
+    "profundidad_proyectos": 3,
+    # Cuántos días sin tocarse hacen «viejo» a cada cosa.
+    "dias_proyecto": 30,
+    "dias_compilaciones": 14,
+    "dias_compilacion_de_proyecto": 7,      # «build», «node_modules»… dentro de un proyecto
+    "dias_soporte": 30,
+    "dias_simulador": 30,
+    "dias_chats": 30,
+    "dias_descargas": 60,
+    "dias_app": 90,
+    "dias_carpeta_sin_git": 90,
+    # Lo más chico que se lista, en MB.
+    "min_mb": 200,
+    "min_proyecto_viejo_mb": 1,             # un proyecto viejo se lista aunque sea chico: interesa saber si está subido
+    "min_chats_mb": 50,
+    "min_app_mb": 2048,
+    "min_app_sin_pistas_mb": 10240,         # una app de la que no se sabe cuándo se usó solo se lista si es enorme
+    "min_cache_mb": 1024,
+    "min_carpeta_sin_git_mb": 1024,
+    # Preguntar al remoto de git si de verdad tiene todo (git ls-remote).
+    "comprobar_en_linea": True,
+}
+
+# Carpetas que un proyecto vuelve a crear solo, y qué son. Solo cuentan si git las ignora.
+REGENERABLES = {
+    "node_modules": "Librerías que bajó npm. Vuelven con «npm install».",
+    "Pods": "Librerías que bajó CocoaPods. Vuelven con «pod install».",
+    "build": "Resultado de compilar y probar el proyecto. Se vuelve a crear al compilar.",
+    ".build": "Resultado de compilar paquetes de Swift. Se vuelve a crear al compilar.",
+    "DerivedData": "Compilación de Xcode guardada dentro del proyecto. Se vuelve a crear al compilar.",
+    ".gradle": "Caché de Gradle del proyecto. Se vuelve a crear al compilar.",
+    "target": "Resultado de compilar (Rust o Java). Se vuelve a crear al compilar.",
+    ".next": "Compilación de Next.js. Se vuelve a crear al compilar.",
+    ".dart_tool": "Caché de Dart y Flutter. Se vuelve a crear sola.",
+    "__pycache__": "Caché de Python. Se vuelve a crear sola.",
+    ".pytest_cache": "Caché de las pruebas de Python. Se vuelve a crear sola.",
+    "venv": "Entorno de Python del proyecto. Se vuelve a crear con «python -m venv» y «pip install».",
+    ".venv": "Entorno de Python del proyecto. Se vuelve a crear con «python -m venv» y «pip install».",
+}
+# Dentro de estas puede haber notas o capturas que alguien dejó: se mira antes de recomendar.
+PUEDEN_TENER_NOTAS = ("build", ".build", "DerivedData")
+EXTENSIONES_DE_NOTAS = (".md", ".txt", ".png", ".jpg", ".jpeg", ".mp4", ".mov", ".pdf")
+# …pero no dentro de las apps compiladas ni de las librerías bajadas: eso no lo dejó nadie a mano.
+SIN_NOTAS = ("*.app", "*.xcresult", "*.framework", "*.bundle", "*.xcarchive", "*.dSYM", "*.xcassets",
+             "checkouts", "repositories", "artifacts", "SourcePackages", "node_modules")
+# Archivos ignorados por git que no vale la pena mencionar como «locales».
+IGNORADOS_SIN_VALOR = set(REGENERABLES) | {
+    ".DS_Store", "xcuserdata", ".idea", ".vscode", ".swiftpm", "dist", "out", "coverage",
+    ".claude", ".codex", ".cache", ".turbo", ".parcel-cache", "Thumbs.db",
+}
+
+# Cachés de herramientas fuera de ~/Library/Caches: ruta dentro de la carpeta personal, nombre, qué es y cómo se
+# quita. «.cache» junta cosas de muchas herramientas, así que va a la Papelera en vez de borrarse del todo.
+CACHES_CONOCIDAS = (
+    (".gradle/caches", "Caché de Gradle", "Librerías y compilaciones que Gradle guarda para todos los proyectos de Android. Se vuelven a bajar.", "borrar"),
+    (".npm", "Caché de npm", "Copias de los paquetes que npm ya bajó. Se vuelven a bajar.", "borrar"),
+    (".cache", "Caché de herramientas", "Copias temporales de varias herramientas de línea de comandos (modelos y paquetes bajados, por ejemplo). Se vuelven a bajar o a crear.", "papelera"),
+    (".cocoapods/repos", "Índice de CocoaPods", "La lista de librerías de CocoaPods. Se vuelve a bajar.", "borrar"),
+    ("Library/Developer/CoreSimulator/Caches", "Caché de los simuladores", "Datos temporales que comparten los simuladores de iOS. Se vuelven a crear.", "borrar"),
+)
+
+UUID = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
+DIA = 86400.0
+
+
+# ------------------------------------------------------------------ palabras
+
+def tam(mb):
+    """Tamaño en disco como lo muestra el Finder (unidades decimales). `mb` viene de `du`, en MiB:
+    954 -> '1,0 GB', 100 -> '105 MB'."""
+    megas = mb * 1.048576
+    return ("%.1f GB" % (megas / 1000)).replace(".", ",") if megas >= 1000 else "%d MB" % round(megas)
+
+
+def hace(dias):
+    if dias < 1:
+        return "hoy"
+    if dias < 2:
+        return "ayer"
+    if dias < 60:
+        return "hace %d días" % dias
+    if dias < 730:
+        return "hace %d meses" % round(dias / 30)
+    return "hace %d años" % round(dias / 365)
+
+
+def quieto(dias, hecho, sin):
+    """«tocado hoy», «tocado ayer» o «sin tocar hace 16 días»."""
+    return "%s %s" % (hecho if dias < 2 else sin, hace(dias))
+
+
+def varios(n, uno, muchos):
+    return "%d %s" % (n, uno if n == 1 else muchos)
+
+
+def remoto_legible(url):
+    """«github.com/dueño/repo» a partir de la URL del remoto, sin usuario ni clave."""
+    url = (url or "").strip()
+    m = re.match(r"^[\w.+-]+://(?:[^@/]*@)?([^/:@]+)(?::\d+)?/(.+?)(?:\.git)?/?$", url)       # https://… ssh://…
+    if not m:
+        m = re.match(r"^(?:[^@/:]+@)?([^:/@]+\.[^:/@]+):(.+?)(?:\.git)?/?$", url)             # git@github.com:dueño/repo.git
+    return "%s/%s" % (m.group(1), m.group(2)) if m else ""
+
+
+def ajustes(cfg):
+    """Los ajustes del análisis: los de fábrica con lo de config.json («disco») encima."""
+    return dict(CONFIG_DISCO, **((cfg or {}).get("disco") or {}))
+
+
+# ------------------------------------------------------------- lo que toca la Mac
+
+class Disco:
+    """Todo lo que lee o cambia el disco de verdad. Las pruebas lo usan sobre una carpeta temporal."""
+
+    def __init__(self, casa=None, carpeta=None):
+        self.casa = Path(casa) if casa else Path.home()
+        self.carpeta = Path(carpeta) if carpeta else DIR     # donde se guarda el informe
+        self.ruta_informe = self.carpeta / "disco.json"
+        self.ruta_progreso = self.carpeta / "disco-progreso.json"
+
+    # --- lectura
+
+    def ahora(self):
+        return time.time()
+
+    def correr(self, args, timeout=60, entorno=None):
+        try:
+            p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout,
+                               env=dict(os.environ, **(entorno or {})))
+            return p.returncode, p.stdout.decode("utf-8", "replace")
+        except (OSError, subprocess.SubprocessError):
+            return -1, ""
+
+    def git(self, ruta, *args, timeout=30, entorno=None):
+        """git sobre un proyecto, sin tomar candados ni preguntar claves: solo lee."""
+        base = {"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
+        base.update(entorno or {})
+        return self.correr(["/usr/bin/git", "-C", str(ruta)] + list(args), timeout=timeout, entorno=base)
+
+    def du(self, ruta, niveles=0, timeout=900):
+        """{ruta: MB} de una carpeta y de sus subcarpetas hasta `niveles` por debajo. Vacío si no se pudo."""
+        _, salida = self.correr(["/usr/bin/du", "-k", "-x", "-d", str(niveles), str(ruta)], timeout=timeout)
+        medidas = {}
+        for linea in salida.splitlines():
+            kb, _, donde = linea.partition("\t")
+            if kb.strip().isdigit() and donde:
+                medidas[donde] = int(kb) / 1024
+        return medidas
+
+    def tam_mb(self, ruta, timeout=900):
+        return self.du(ruta, 0, timeout).get(str(ruta), 0.0)
+
+    def tam_archivo_mb(self, ruta):
+        try:
+            return os.lstat(ruta).st_blocks * 512 / 1048576
+        except OSError:
+            return 0.0
+
+    def mtime(self, ruta):
+        try:
+            return os.lstat(ruta).st_mtime
+        except OSError:
+            return 0.0
+
+    def hijos(self, ruta):
+        """Las entradas de una carpeta (os.DirEntry), o nada si no se puede leer."""
+        try:
+            return sorted(os.scandir(ruta), key=lambda e: e.name.lower())
+        except OSError:
+            return []
+
+    def plist(self, ruta):
+        try:
+            with open(ruta, "rb") as f:
+                return plistlib.load(f)
+        except Exception:
+            return None
+
+    def espacio(self):
+        try:
+            u = shutil.disk_usage(self.casa)
+            return {"total_mb": u.total / 1048576, "libre_mb": u.free / 1048576}
+        except OSError:
+            return {"total_mb": 0.0, "libre_mb": 0.0}
+
+    def hay_compilacion(self):
+        """¿Hay una compilación o unas pruebas corriendo? Entonces no se toca ninguna compilación."""
+        _, salida = self.correr(["/usr/bin/pgrep", "-fl", "xcodebuild|swift-build|swift-frontend"], timeout=10)
+        return bool(salida.strip())
+
+    def hay_gradle(self):
+        """¿Hay un Gradle abierto (compilando o esperando)? Tiene su caché en uso."""
+        _, salida = self.correr(["/usr/bin/pgrep", "-fl", "GradleDaemon|GradleWrapperMain|GradleWorkerMain"], timeout=10)
+        return bool(salida.strip())
+
+    def udids_encendidos(self):
+        _, salida = self.correr(["/usr/bin/pgrep", "-fl", "launchd_sim"], timeout=10)
+        return {m.group(1).upper() for m in re.finditer(r"/Devices/([0-9A-Fa-f-]{36})/", salida)}
+
+    def ultimo_uso(self, ruta):
+        """Cuándo se abrió por última vez una app o un archivo, según Spotlight (0 si no se sabe)."""
+        _, salida = self.correr(["/usr/bin/mdls", "-raw", "-name", "kMDItemLastUsedDate", str(ruta)], timeout=10)
+        try:
+            return float(calendar.timegm(time.strptime(salida.strip()[:19], "%Y-%m-%d %H:%M:%S")))
+        except ValueError:
+            return 0.0
+
+    def uso_de_app(self, ruta):
+        """La pista más reciente de cuándo se usó una app (0 si no hay ninguna).
+
+        macOS no deja a la vista cuándo se abrió cada app, así que se juntan pistas: si está abierta ahora,
+        lo que dice Spotlight, lo que anota el propio Aligera y la fecha de lo que la app deja en ~/Library.
+        Solo se miran fechas: no se lee ningún dato de otras apps.
+        """
+        ruta = Path(ruta)
+        apps = [ruta] if ruta.name.endswith(".app") else sorted(
+            Path(p) for patron in ("*.app", "*/*.app") for p in glob.glob(os.path.join(glob.escape(str(ruta)), patron)))[:20]
+        frente = cargar_json(self.carpeta / "estado.json", {}).get("ultimo_frente") or {}
+        _, abiertas = self.correr(["/bin/ps", "-axo", "comm="], timeout=10)
+        biblioteca, pistas = self.casa / "Library", [0.0]
+        for app in apps:
+            if (str(app) + "/") in abiertas:
+                return self.ahora()
+            identidad = str((self.plist(app / "Contents" / "Info.plist") or {}).get("CFBundleIdentifier") or "")
+            pistas.append(self.ultimo_uso(app))
+            lugares = [("Application Support", app.name[:-4]), ("Logs", app.name[:-4])]
+            if identidad:
+                try:
+                    pistas.append(float(frente.get(identidad) or 0))
+                except (TypeError, ValueError):
+                    pass
+                lugares += [("Preferences", identidad + ".plist"), ("Saved Application State", identidad + ".savedState"),
+                            ("Caches", identidad), ("HTTPStorages", identidad), ("WebKit", identidad),
+                            ("Containers", identidad), ("Application Support", identidad)]
+            pistas += [self.mtime(biblioteca / carpeta / hoja) for carpeta, hoja in lugares]
+        return max(pistas)
+
+    def carpetas_de_apps(self):
+        return [Path("/Applications"), self.casa / "Applications"]
+
+    def remoto_en_internet(self, url):
+        """Un remoto que es otra carpeta de esta misma Mac no cuenta como copia en internet."""
+        return bool(url) and not url.startswith(("/", "./", "../", "~", "file:"))
+
+    # --- lo único que cambia el disco
+
+    def contiene_el_remoto(self, ruta, url, puntas, entorno=None):
+        """¿Contiene el remoto estos commits locales? True, False, o None si no se pudo saber.
+
+        Hace falta cuando el remoto tiene commits que esta copia todavía no bajó. Para no cambiar nada en el
+        proyecto, los baja (solo los commits, sin archivos) a una carpeta temporal que toma prestados los
+        objetos del proyecto, compara ahí y la borra.
+        """
+        comun = self.git(ruta, "rev-parse", "--git-common-dir")[1].strip()
+        objetos = (Path(comun) if os.path.isabs(comun) else Path(ruta) / comun) / "objects"
+        if not comun or not url or not objetos.is_dir():
+            return None
+        temporal = tempfile.mkdtemp(prefix="aligera-git-")
+        try:
+            if self.correr(["/usr/bin/git", "init", "-q", "--bare", temporal])[0] != 0:
+                return None
+            with open(os.path.join(temporal, "objects", "info", "alternates"), "w", encoding="utf-8") as f:
+                f.write(str(objetos.resolve()) + "\n")
+            for i, punta in enumerate(puntas):      # así git le dice al remoto lo que ya hay aquí y baja solo lo nuevo
+                if self.git(temporal, "update-ref", "refs/aqui/%d" % i, punta)[0] != 0:
+                    return None
+            self.git(temporal, "remote", "add", "origen", url)
+            if self.git(temporal, "fetch", "-q", "--no-tags", "--filter=tree:0", "origen", "+refs/heads/*:refs/alla/*",
+                        timeout=120, entorno=entorno)[0] != 0:
+                return None
+            alla = self.git(temporal, "for-each-ref", "--format=%(objectname)", "refs/alla")[1].split()
+            return bool(alla) and all(
+                any(self.git(temporal, "merge-base", "--is-ancestor", punta, r)[0] == 0 for r in alla) for punta in puntas)
+        except OSError:
+            return None
+        finally:
+            shutil.rmtree(temporal, ignore_errors=True)
+
+    def a_la_papelera(self, ruta, nombre=None):
+        """Mueve algo a la Papelera. Devuelve dónde quedó, o None si no se pudo."""
+        ruta = Path(ruta)
+        papelera = self.casa / ".Trash"
+        nombre = nombre or ruta.name
+        destino = papelera / nombre
+        if os.path.lexists(destino):
+            destino = papelera / ("%s %s" % (nombre, time.strftime("%Y-%m-%d %H.%M.%S")))
+        try:
+            papelera.mkdir(exist_ok=True)
+            os.rename(ruta, destino)        # mismo disco: es instantáneo y se puede deshacer
+            return destino
+        except OSError:
+            return None
+
+    def borrar(self, ruta):
+        """Borra del todo algo que se vuelve a crear solo. True si ya no está."""
+        ruta = Path(ruta)
+        try:
+            if ruta.is_dir() and not ruta.is_symlink():
+                shutil.rmtree(ruta, ignore_errors=True)
+            else:
+                ruta.unlink()
+        except OSError:
+            pass
+        return not os.path.lexists(ruta)
+
+    def borrar_simulador(self, udid):
+        codigo, _ = self.correr(["/usr/bin/xcrun", "simctl", "delete", udid], timeout=120)
+        return codigo == 0
+
+    def podar_arboles(self, repo):
+        """Tras llevar a la Papelera una carpeta de trabajo (worktree), limpia su anotación en el repositorio."""
+        self.git(repo, "worktree", "prune", entorno={"GIT_OPTIONAL_LOCKS": "1"})
+
+    # --- informe y avance
+
+    def progreso(self, fase, paso, de):
+        guardar_json(self.ruta_progreso, {"pid": os.getpid(), "fase": fase, "paso": paso, "de": de, "cuando": self.ahora()})
+
+    def fin_del_progreso(self):
+        try:
+            self.ruta_progreso.unlink()
+        except OSError:
+            pass
+
+
+def cargar_json(ruta, por_defecto):
+    try:
+        return json.loads(Path(ruta).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return por_defecto
+
+
+def guardar_json(ruta, datos):
+    ruta = Path(ruta)
+    ruta.parent.mkdir(parents=True, exist_ok=True)
+    temporal = ruta.with_suffix(".tmp")
+    temporal.write_text(json.dumps(datos, ensure_ascii=False, indent=1), encoding="utf-8")
+    temporal.replace(ruta)
+
+
+# ------------------------------------------------------------------ hallazgos
+
+def hallazgo(tipo, clave, titulo, que_es, tam_mb, clase, consejo, detalle="", accion=None, ruta=None, **extra):
+    """Una cosa que ocupa disco, con lo que es, lo que se recomienda y cómo se borraría."""
+    return {"id": "%s:%s" % (tipo, clave), "tipo": tipo, "titulo": titulo, "que_es": que_es,
+            "tam_mb": round(tam_mb, 1), "clase": clase, "consejo": consejo, "detalle": detalle,
+            "accion": accion if clase in ("sola", "contigo") else None,
+            "ruta": str(ruta) if ruta else "", "extra": extra}
+
+
+def corta(d, ruta):
+    """La ruta con «~» en vez de la carpeta personal."""
+    texto, casa = str(ruta), str(d.casa)
+    return "~" + texto[len(casa):] if texto == casa or texto.startswith(casa + os.sep) else texto
+
+
+def uso_de_carpeta(d, ruta):
+    """La última vez que cambió una carpeta o algo de su primer nivel."""
+    return max([d.mtime(ruta)] + [d.mtime(e.path) for e in d.hijos(ruta)])
+
+
+def dias_desde(d, cuando):
+    return max(0.0, (d.ahora() - cuando) / DIA) if cuando else 99999.0
+
+
+def segundos_de(fecha):
+    """Una fecha de un .plist (UTC, sin zona) en segundos."""
+    try:
+        return float(calendar.timegm(fecha.timetuple()))
+    except Exception:
+        return 0.0
+
+
+# --- Xcode
+
+def analizar_xcode(d, a):
+    base = d.casa / "Library" / "Developer" / "Xcode"
+    medidas = d.du(base, 2)
+    area = {"clave": "xcode", "nombre": "Xcode",
+            "que_es": "Lo que Xcode guarda al compilar: compilaciones de cada proyecto, símbolos de los "
+                      "iPhone que conectaste y las versiones que archivaste para publicar.",
+            "tam_mb": round(medidas.get(str(base), 0.0), 1)}
+    hallazgos = []
+
+    for e in d.hijos(base / "DerivedData"):
+        if not e.is_dir(follow_symlinks=False):
+            continue
+        ruta, mb = Path(e.path), medidas.get(e.path, 0.0)
+        if mb < a["min_mb"]:
+            continue
+        info = d.plist(ruta / "info.plist") or {}
+        proyecto = str(info.get("WorkspacePath") or "")
+        ultimo = max([d.mtime(ruta), segundos_de(info.get("LastAccessedDate"))]
+                     + [d.mtime(h.path) for h in d.hijos(ruta)])
+        dias = dias_desde(d, ultimo)
+        nombre = re.sub(r"-[a-z]{28}$", "", e.name)
+        huerfana = bool(proyecto) and not os.path.exists(proyecto)
+        if e.name.endswith(".noindex"):
+            titulo = "Caché compartida de Xcode «%s»" % e.name[:-8]
+            que_es = ("Piezas ya compiladas que comparten todos tus proyectos de Xcode. No son tu código: "
+                      "Xcode las vuelve a crear al compilar.")
+        else:
+            titulo = "Compilación de Xcode de «%s»" % nombre
+            que_es = ("Los archivos intermedios que Xcode creó al compilar «%s». No son tu código: "
+                      "Xcode los vuelve a crear la próxima vez que compiles (esa vez tarda más)." % nombre)
+        partes = [quieto(dias, "usada", "sin usar")]
+        if proyecto:
+            partes.append("proyecto en %s" % corta(d, Path(proyecto).parent))
+        if huerfana and dias >= 1:
+            clase, consejo = "sola", "El proyecto ya no está en el disco, así que esta compilación no sirve para nada."
+        elif dias >= a["dias_compilaciones"]:
+            clase, consejo = "sola", "No se usa %s. Se puede borrar sin perder nada." % hace(dias)
+        else:
+            clase, consejo = "activo", "Se usó %s: mejor dejarla, o Xcode tendría que compilar todo de nuevo." % hace(dias)
+        hallazgos.append(hallazgo("derived", e.name, titulo, que_es, mb, clase, consejo,
+                                  detalle=" · ".join(partes), accion="borrar", ruta=ruta))
+
+    for carpeta in d.hijos(base):
+        if not carpeta.name.endswith(" DeviceSupport") or not carpeta.is_dir(follow_symlinks=False):
+            continue
+        versiones = [(d.mtime(e.path), e) for e in d.hijos(carpeta.path) if e.is_dir(follow_symlinks=False)]
+        mas_nueva = max(versiones, key=lambda v: v[0])[1].path if versiones else None
+        for ultimo, e in versiones:
+            mb = medidas.get(e.path) or d.tam_mb(e.path)
+            if mb < a["min_mb"]:
+                continue
+            dias = dias_desde(d, ultimo)
+            que_es = ("Símbolos que Xcode copió de un dispositivo real con %s para poder depurar en él. "
+                      "Xcode los vuelve a copiar solo si conectas otra vez un dispositivo con esa versión."
+                      % carpeta.name.replace(" DeviceSupport", ""))
+            if e.path != mas_nueva and dias >= a["dias_soporte"]:
+                clase, consejo = "sola", "Es de una versión anterior y no se usa %s." % hace(dias)
+            else:
+                clase, consejo = "activo", "Es la versión más reciente o se usó hace poco: mejor dejarla."
+            hallazgos.append(hallazgo("soporte", "%s/%s" % (carpeta.name, e.name), "Símbolos de %s" % e.name,
+                                      que_es, mb, clase, consejo, detalle=quieto(dias, "usados", "sin usar"),
+                                      accion="borrar", ruta=e.path))
+
+    archivos = medidas.get(str(base / "Archives"), 0.0)
+    if archivos > 0 and archivos >= a["min_mb"]:
+        hallazgos.append(hallazgo("archivos", "xcode", "Versiones archivadas en Xcode",
+                                  "Las copias de tus apps que archivaste para publicar o repartir. Sirven para leer "
+                                  "los informes de fallos de esas versiones.", archivos, "cuidado",
+                                  "Si ya no necesitas alguna, bórrala desde Xcode → Window → Organizer.",
+                                  ruta=base / "Archives"))
+    return area, hallazgos
+
+
+# --- simuladores
+
+def analizar_simuladores(d, a):
+    base = d.casa / "Library" / "Developer" / "CoreSimulator"
+    medidas = d.du(base / "Devices", 1)
+    resto = d.du(base, 1)
+    total = resto.get(str(base), 0.0) or medidas.get(str(base / "Devices"), 0.0)
+    area = {"clave": "simuladores", "nombre": "Simuladores de iOS",
+            "que_es": "Los iPhone y iPad de mentira donde Xcode prueba las apps. Cada uno guarda su sistema, "
+                      "las apps instaladas y sus datos.",
+            "tam_mb": round(total, 1)}
+    encendidos = d.udids_encendidos()
+    hallazgos = []
+    for e in d.hijos(base / "Devices"):
+        if not UUID.fullmatch(e.name) or not e.is_dir(follow_symlinks=False):
+            continue
+        datos = d.plist(Path(e.path) / "device.plist")
+        mb = medidas.get(e.path, 0.0)
+        if not datos or datos.get("isDeleted") or mb < a["min_mb"]:
+            continue
+        ultimo = max(segundos_de(datos.get("lastUsedAt")), d.mtime(Path(e.path) / "device.plist"))
+        dias = dias_desde(d, ultimo)
+        if datos.get("state") != 1 or e.name.upper() in encendidos or dias < a["dias_simulador"]:
+            continue
+        nombre = str(datos.get("name") or "sin nombre")
+        hallazgos.append(hallazgo(
+            "sim", e.name, "Simulador «%s»" % nombre,
+            "Un simulador de iOS con su sistema, sus apps de prueba y los datos que guardaron.",
+            mb, "contigo",
+            "No se usa %s. Si lo borras se pierde lo que haya dentro; las apps se vuelven a instalar al probar." % hace(dias),
+            detalle="sin usar %s" % hace(dias), accion="simulador", ruta=e.path, udid=e.name))
+    return area, hallazgos
+
+
+# --- proyectos
+
+def buscar_proyectos(d, raiz, profundidad):
+    """Las carpetas con git que hay bajo `raiz`, sin entrar en ellas, hasta `profundidad` niveles."""
+    encontrados = []
+
+    def bajar(carpeta, nivel):
+        for e in d.hijos(carpeta):
+            if e.name.startswith(".") or e.is_symlink() or not e.is_dir(follow_symlinks=False):
+                continue
+            if e.name in ("node_modules", "Library") or e.name.endswith((".app", ".photoslibrary", ".xcodeproj", ".xcworkspace", ".bundle")):
+                continue
+            if os.path.lexists(os.path.join(e.path, ".git")):
+                encontrados.append(Path(e.path))
+            elif nivel < profundidad:
+                bajar(e.path, nivel + 1)
+
+    bajar(raiz, 1)
+    return encontrados
+
+
+def sin_valor(ignorado):
+    """¿Es un archivo ignorado por git que no vale la pena mencionar (compilaciones, ajustes del editor)?"""
+    nombre = ignorado.rstrip("/").split("/")[-1]
+    return nombre in IGNORADOS_SIN_VALOR or nombre.endswith((".xcuserstate", ".log", ".pyc", ".tmp", ".swp"))
+
+
+def estado_de_proyecto(d, ruta):
+    """Lo que hace falta saber de un repositorio para decidir si borrarlo perdería algo. None si no es un repositorio sano."""
+    ruta = Path(ruta)
+    codigo, _ = d.git(ruta, "rev-parse", "--git-dir")
+    if codigo != 0:
+        return None
+    # ¿Una carpeta de trabajo extra (git worktree) de otro repositorio? Su .git es un archivo que apunta al principal.
+    es_arbol, principal = False, ruta
+    if (ruta / ".git").is_file():
+        try:
+            apunta = re.match(r"gitdir:\s*(.+?)/\.git/worktrees/", (ruta / ".git").read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            apunta = None
+        if not apunta:
+            return None       # un submódulo u otra cosa rara: no se opina
+        es_arbol, principal = True, Path(apunta.group(1))
+
+    # -z: nombres tal cual, separados por \0 (un renombrado trae dos: el nuevo y el viejo).
+    _, estado = d.git(ruta, "status", "--porcelain", "-z", "--untracked-files=normal", "--ignored=matching", timeout=180)
+    cambios, ignorados, saltar = [], [], False
+    for entrada in estado.split("\0"):
+        if saltar or len(entrada) < 4:
+            saltar = False
+            continue
+        marca, camino = entrada[:2], entrada[3:]
+        if marca == "!!":
+            ignorados.append(camino)
+        else:
+            cambios.append(camino)
+            saltar = marca[0] in "RC"
+    _, cabeza = d.git(ruta, "rev-parse", "--verify", "-q", "HEAD")
+    puntas = {cabeza.strip()} if cabeza.strip() else set()
+    rama = d.git(ruta, "rev-parse", "--abbrev-ref", "HEAD")[1].strip()
+    guardados = otros_arboles = 0
+    if not es_arbol:
+        puntas |= set(d.git(ruta, "for-each-ref", "--format=%(objectname)", "refs/heads")[1].split())
+        guardados = len(d.git(ruta, "stash", "list")[1].splitlines())
+        for linea in d.git(ruta, "worktree", "list", "--porcelain")[1].splitlines():
+            if linea.startswith("worktree "):
+                otro = linea[9:].strip()
+                if os.path.isdir(otro) and os.path.realpath(otro) != os.path.realpath(str(ruta)):
+                    otros_arboles += 1
+    suelto = False
+    if es_arbol and rama == "HEAD":     # no está en ninguna rama: ¿alguna rama o remoto contiene ese commit?
+        suelto = not d.git(ruta, "for-each-ref", "--contains", "HEAD", "refs/heads", "refs/remotes")[1].strip()
+    sin_subir = 0
+    if puntas:
+        _, cuenta = d.git(ruta, "rev-list", "--count", *(sorted(puntas) + ["--not", "--remotes"]))
+        sin_subir = int(cuenta.strip()) if cuenta.strip().isdigit() else 0
+    remotos = d.git(ruta, "remote")[1].split()
+    remoto = "origin" if "origin" in remotos else (remotos[0] if remotos else "")
+    url = d.git(ruta, "remote", "get-url", remoto)[1].strip() if remoto else ""
+
+    # Cuándo se tocó por última vez: el último commit, el índice, lo que hay a primer nivel y lo que está a medio cambiar.
+    _, fecha = d.git(ruta, "log", "-1", "--format=%ct", "HEAD")
+    tocado = [float(fecha.strip())] if fecha.strip().isdigit() else []
+    indice = d.git(ruta, "rev-parse", "--git-path", "index")[1].strip()
+    if indice:
+        tocado.append(d.mtime(indice if os.path.isabs(indice) else ruta / indice))
+    tocado += [d.mtime(e.path) for e in d.hijos(ruta) if e.name not in (".DS_Store", ".git")]
+    tocado += [d.mtime(ruta / c) for c in cambios[:200]]
+    return {"ruta": str(ruta), "es_arbol": es_arbol, "rama": rama, "principal": str(principal),
+            "cambios": len(cambios), "sin_subir": sin_subir, "guardados": guardados, "otros_arboles": otros_arboles, "suelto": suelto,
+            "remoto": remoto, "url": url, "en_internet": d.remoto_en_internet(url), "puntas": sorted(puntas),
+            "ignorados": ignorados, "locales": [i for i in ignorados if not sin_valor(i)],
+            "tocado": max(tocado) if tocado else 0.0, "en_linea": None}
+
+
+def comprobar_en_linea(d, estado):
+    """¿Tiene el remoto, ahora mismo, todo lo local? True, False, o None si no se pudo preguntar. No cambia el proyecto."""
+    if not estado["remoto"] or not estado["puntas"]:
+        return False
+    ssh = {"GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o ConnectTimeout=8"}
+    codigo, salida = d.git(estado["ruta"], "ls-remote", "--heads", estado["remoto"], timeout=25, entorno=ssh)
+    if codigo != 0:
+        return None
+    remotas = {linea.split()[0] for linea in salida.splitlines() if linea.strip()}
+    if not remotas:
+        return False
+    # Lo que el remoto tiene ahora y esta copia ya conoce: con eso basta casi siempre.
+    conocidas = {r for r in remotas if d.git(estado["ruta"], "cat-file", "-e", r + "^{commit}")[0] == 0}
+    faltan = [p for p in estado["puntas"] if p not in remotas and not any(
+        d.git(estado["ruta"], "merge-base", "--is-ancestor", p, r)[0] == 0 for r in conocidas)]
+    if not faltan:
+        return True
+    if conocidas == remotas:
+        return False          # esta copia conoce todo lo que hay en el remoto, y aun así le falta algo de aquí
+    # El remoto avanzó (o lo reescribieron) desde la última vez que se bajó: hay que mirar sus commits nuevos.
+    return d.contiene_el_remoto(estado["ruta"], estado["url"], faltan, ssh)
+
+
+def faltas_de_proyecto(estado):
+    """Por qué borrar este proyecto perdería algo. Vacío: lo local está todo en el remoto (según el propio git)."""
+    faltas = []
+    if estado["es_arbol"]:
+        # Una carpeta de trabajo solo tiene suyo lo que no está en un commit: sus commits y su rama viven en el principal.
+        if not os.path.isdir(os.path.join(estado["principal"], ".git")):
+            faltas.append("no encuentro su proyecto principal")
+        if estado["cambios"]:
+            faltas.append("%s sin guardar en git" % varios(estado["cambios"], "archivo con cambios", "archivos con cambios"))
+        if estado["suelto"]:
+            faltas.append("está en un commit suelto que no pertenece a ninguna rama")
+        return faltas
+    if not estado["remoto"]:
+        faltas.append("no tiene copia fuera de esta Mac (ningún remoto de git)")
+    elif not estado["en_internet"]:
+        faltas.append("su remoto es otra carpeta de esta misma Mac, no internet")
+    if estado["cambios"]:
+        faltas.append("%s sin guardar en git" % varios(estado["cambios"], "archivo con cambios", "archivos con cambios"))
+    if estado["sin_subir"]:
+        faltas.append("%s sin subir" % varios(estado["sin_subir"], "commit", "commits"))
+    if estado["guardados"]:
+        faltas.append("%s con «stash»" % varios(estado["guardados"], "cambio apartado", "cambios apartados"))
+    if estado["otros_arboles"]:
+        faltas.append("%s de ella" % varios(estado["otros_arboles"], "carpeta de trabajo depende", "carpetas de trabajo dependen"))
+    return faltas
+
+
+def juzgar_proyecto(d, a, estado, en_linea=True):
+    """(clase, consejo) de un proyecto. Pregunta al remoto solo si todo lo demás ya dice que se puede borrar."""
+    dias = dias_desde(d, estado["tocado"])
+    donde = remoto_legible(estado["url"]) or "su remoto"
+    if dias < a["dias_proyecto"]:
+        return "activo", "En uso: se tocó %s." % hace(dias)
+    faltas = faltas_de_proyecto(estado)
+    if faltas:
+        return "cuidado", "No lo borres todavía: %s." % "; ".join(faltas)
+    aviso = ""
+    if estado["locales"]:
+        aviso = (" Ojo: tiene %s que no está en git (por ejemplo «%s»); va a la Papelera con todo lo demás."
+                 % (varios(len(estado["locales"]), "archivo local", "archivos locales"), estado["locales"][0].rstrip("/")))
+    if estado["es_arbol"]:
+        return "contigo", ("No tiene cambios sin guardar, y su rama «%s» con todos sus commits sigue en el proyecto "
+                           "principal «%s». Borrar esta copia no pierde código.%s"
+                           % (estado["rama"], Path(estado["principal"]).name, aviso))
+    if not en_linea:
+        return "contigo", "Según git, está todo subido a %s." % donde
+    estado["en_linea"] = comprobar_en_linea(d, estado)
+    if estado["en_linea"] is None:
+        return "cuidado", ("Según git está todo subido a %s, pero no pude comprobarlo en internet ahora. "
+                           "Vuelve a analizar con conexión." % donde)
+    if estado["en_linea"] is False:
+        return "cuidado", "No lo borres: %s ya no tiene todo lo que hay aquí (o el repositorio no existe)." % donde
+    return "contigo", ("Está completo en %s (comprobado ahora). Si lo borras no pierdes nada: se puede volver a bajar.%s"
+                       % (donde, aviso))
+
+
+def notas_dentro(d, ruta):
+    """(cuántas, en qué subcarpeta hay más) notas o capturas en los primeros niveles de una carpeta de compilación."""
+    args = ["/usr/bin/find", str(ruta), "-maxdepth", "3", "("]
+    for i, patron in enumerate(SIN_NOTAS):
+        args += (["-o"] if i else []) + ["-name", patron]
+    args += [")", "-prune", "-o", "-type", "f", "("]
+    for i, ext in enumerate(EXTENSIONES_DE_NOTAS):
+        args += (["-o"] if i else []) + ["-iname", "*" + ext]
+    _, salida = d.correr(args + [")", "-print"], timeout=30)
+    base, cuenta = str(ruta).rstrip("/") + "/", {}
+    lineas = [l for l in salida.splitlines() if l.startswith(base)]
+    for linea in lineas:
+        partes = linea[len(base):].split("/")
+        if len(partes) > 1:
+            cuenta[partes[0]] = cuenta.get(partes[0], 0) + 1
+    return len(lineas), (max(sorted(cuenta), key=cuenta.get) if cuenta else "")
+
+
+def analizar_proyectos(d, a):
+    area = {"clave": "proyectos", "nombre": "Proyectos y documentos",
+            "que_es": "Tus carpetas de trabajo: el código de cada proyecto, lo que se compiló dentro y tus documentos.",
+            "tam_mb": 0.0}
+    hallazgos, vistos, cuantos, viejos = [], set(), 0, 0
+    for raiz in raices_de_proyectos(d, a):
+        if not raiz.is_dir() or str(raiz.resolve()) in vistos:
+            continue
+        vistos.add(str(raiz.resolve()))
+        medidas = d.du(raiz, 2)
+        area["tam_mb"] += medidas.get(str(raiz), 0.0)
+        proyectos = buscar_proyectos(d, raiz, a["profundidad_proyectos"])
+
+        for ruta in proyectos:
+            if ruta.resolve() == Path(DIR).resolve():
+                continue          # la carpeta del propio Aligera no se propone nunca
+            propias = medidas if (ruta.parent == raiz and str(ruta) in medidas) else d.du(ruta, 1)
+            mb = propias.get(str(ruta), 0.0)
+            cuantos += 1
+            if mb < a["min_proyecto_viejo_mb"]:
+                continue
+            estado = estado_de_proyecto(d, ruta)
+            if not estado:
+                continue
+            dias = dias_desde(d, estado["tocado"])
+            viejos += dias >= a["dias_proyecto"]
+            if mb < a["min_mb"] and dias < a["dias_proyecto"]:
+                continue          # chico y en uso: no mueve la aguja. Uno viejo sí se lista, para saber si está subido.
+            clase, consejo = juzgar_proyecto(d, a, estado, a["comprobar_en_linea"])
+            nombre = ruta.name
+
+            # Las carpetas que el proyecto vuelve a crear solo.
+            regenerable_mb = 0.0
+            for ignorado in estado["ignorados"]:
+                base = ignorado.rstrip("/").split("/")[-1]
+                carpeta = ruta / ignorado.rstrip("/")
+                if base not in REGENERABLES or not carpeta.is_dir() or carpeta.is_symlink():
+                    continue
+                sub = propias.get(str(carpeta))
+                if sub is None:
+                    sub = d.tam_mb(carpeta)
+                regenerable_mb += sub
+                if sub < a["min_mb"] or clase == "contigo":     # si se recomienda borrar el proyecto entero, ya va incluida
+                    continue
+                notas, donde = notas_dentro(d, carpeta) if base in PUEDEN_TENER_NOTAS else (0, "")
+                extra = ""
+                if notas:
+                    extra = (" Dentro hay %s%s: si quieres conservar alguna, sácala antes."
+                             % (varios(notas, "nota o captura", "notas o capturas"), " (por ejemplo en «%s»)" % donde if donde else ""))
+                quieta = min(dias, dias_desde(d, uso_de_carpeta(d, carpeta)))
+                if quieta < a["dias_compilacion_de_proyecto"]:
+                    sub_clase, sub_consejo = "activo", "Se usó %s: mejor no tocarla ahora." % hace(quieta)
+                else:
+                    sub_clase = "contigo"
+                    sub_consejo = "No se usa %s. Va a la Papelera y se vuelve a crear cuando haga falta.%s" % (hace(quieta), extra)
+                hallazgos.append(hallazgo(
+                    "compilacion", str(carpeta), "«%s» de %s" % (ignorado.rstrip("/"), nombre), REGENERABLES[base], sub,
+                    sub_clase, sub_consejo, detalle=quieto(quieta, "usada", "sin usar"), accion="papelera",
+                    ruta=carpeta, proyecto=str(ruta), ignorado=ignorado.rstrip("/"), notas=notas))
+
+            if estado["es_arbol"]:
+                titulo = "Carpeta de trabajo «%s»" % nombre
+                que_es = ("Una copia de trabajo extra del proyecto «%s» (git worktree), en la rama «%s». Comparte el "
+                          "historial con el proyecto principal." % (Path(estado["principal"]).name, estado["rama"]))
+            else:
+                titulo = "Proyecto «%s»" % nombre
+                que_es = "Una carpeta de código con su historial de git."
+            partes = [quieto(dias, "tocado", "sin tocar")]
+            if remoto_legible(estado["url"]):
+                partes.append(remoto_legible(estado["url"]))
+            if regenerable_mb >= 100:
+                partes.append("%s son compilaciones" % tam(regenerable_mb))
+            hallazgos.append(hallazgo("proyecto", str(ruta), titulo, que_es, mb, clase, consejo,
+                                      detalle=" · ".join(partes), accion="papelera", ruta=ruta,
+                                      es_arbol=estado["es_arbol"], principal=estado["principal"]))
+
+        # Carpetas grandes sin git que nadie toca: no se recomienda borrarlas, solo se avisa.
+        con_proyecto = {str(p) for p in proyectos} | {str(pp) for p in proyectos for pp in p.parents}
+        for e in d.hijos(raiz):
+            if e.name.startswith(".") or not e.is_dir(follow_symlinks=False) or e.path in con_proyecto:
+                continue
+            mb = medidas.get(e.path, 0.0)
+            if mb < a["min_carpeta_sin_git_mb"]:
+                continue
+            dias = dias_desde(d, max([d.mtime(e.path)] + [d.mtime(h.path) for h in d.hijos(e.path)]))
+            if dias < a["dias_carpeta_sin_git"]:
+                continue
+            hallazgos.append(hallazgo("carpeta", e.path, "Carpeta «%s»" % e.name,
+                                      "Una carpeta tuya sin historial de git.", mb, "cuidado",
+                                      "No tiene copia en git: si la borras, se pierde. Revísala tú antes de decidir.",
+                                      detalle="sin tocar %s" % hace(dias), ruta=e.path))
+    area["tam_mb"] = round(area["tam_mb"], 1)
+    if cuantos:
+        area["detalle"] = "%s; %s más de %d días sin tocarse." % (
+            varios(cuantos, "carpeta con git", "carpetas con git"),
+            varios(viejos, "lleva", "llevan") if viejos else "ninguna lleva", a["dias_proyecto"])
+    return area, hallazgos
+
+
+# --- chats de Claude Code
+
+def proyecto_del_chat(archivo):
+    """La carpeta donde trabajaba un chat, leída de sus primeras líneas."""
+    try:
+        with open(archivo, "r", encoding="utf-8", errors="replace") as f:
+            for _ in range(30):
+                linea = f.readline()
+                if not linea:
+                    break
+                m = re.search(r'"cwd"\s*:\s*"((?:[^"\\]|\\.)*)"', linea)
+                if m:
+                    return json.loads('"%s"' % m.group(1))
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
+def analizar_chats(d, a):
+    base = d.casa / ".claude" / "projects"
+    rutas = [d.casa / ".claude", d.casa / "Library" / "Application Support" / "Claude"]
+    area = {"clave": "claude", "nombre": "Claude",
+            "que_es": "Los chats guardados de Claude Code, su memoria y los datos de la app de Claude. "
+                      "Los datos de la app no se borran a mano: se rompería.",
+            "tam_mb": round(sum(d.tam_mb(r) for r in rutas if r.is_dir()), 1)}
+    hallazgos, cuenta = [], [0, 0.0, 0, 0.0]       # chats, MB, chats viejos, MB
+    for carpeta in d.hijos(base):
+        if not carpeta.is_dir(follow_symlinks=False):
+            continue
+        tam_carpetas = d.du(carpeta.path, 1)
+        chats = {}       # uuid -> [última vez, MB, nombres]
+        for e in d.hijos(carpeta.path):
+            identidad = e.name[:-6] if e.name.endswith(".jsonl") else e.name
+            if not UUID.fullmatch(identidad) or e.is_symlink():
+                continue      # «memory» y lo demás no se toca nunca
+            mb = tam_carpetas.get(e.path, 0.0) if e.is_dir(follow_symlinks=False) else d.tam_archivo_mb(e.path)
+            chat = chats.setdefault(identidad, [0.0, 0.0, []])
+            chat[0] = max(chat[0], d.mtime(e.path))
+            chat[1] += mb
+            chat[2].append(e.name)
+        viejos = {u: c for u, c in chats.items() if dias_desde(d, c[0]) >= a["dias_chats"]}
+        mb = sum(c[1] for c in viejos.values())
+        cuenta = [cuenta[0] + len(chats), cuenta[1] + sum(c[1] for c in chats.values()), cuenta[2] + len(viejos), cuenta[3] + mb]
+        if not viejos or mb < a["min_chats_mb"]:
+            continue
+        mas_nuevo = max(chats.values(), key=lambda c: c[0])
+        muestra = next((n for n in mas_nuevo[2] if n.endswith(".jsonl")), "")
+        proyecto = proyecto_del_chat(os.path.join(carpeta.path, muestra)) if muestra else ""
+        nombre = Path(proyecto).name if proyecto else carpeta.name
+        falta = bool(proyecto) and not os.path.isdir(proyecto)
+        mas_reciente = min(dias_desde(d, c[0]) for c in viejos.values())
+        hallazgos.append(hallazgo(
+            "chats", carpeta.name, "%s de «%s»" % (varios(len(viejos), "chat viejo", "chats viejos"), nombre),
+            "Conversaciones guardadas de Claude Code en ese proyecto. Sirven para reabrir un chat o buscar en él; "
+            "el código del proyecto no está aquí.",
+            mb, "contigo",
+            "No se abren %s%s. Van a la Papelera; después ya no se pueden reabrir." %
+            (hace(mas_reciente), " y el proyecto ya no está en el disco" if falta else ""),
+            detalle="%s de %d · el más reciente, %s" % (varios(len(viejos), "chat", "chats"), len(chats), hace(mas_reciente)),
+            accion="papelera", ruta=carpeta.path,
+            archivos=sorted(n for c in viejos.values() for n in c[2]), nombre=nombre))
+    if cuenta[0]:
+        area["detalle"] = "%s de Claude Code ocupan %s; %s más de %d días sin abrirse%s." % (
+            varios(cuenta[0], "chat guardado", "chats guardados"), tam(cuenta[1]),
+            varios(cuenta[2], "lleva", "llevan") if cuenta[2] else "ninguno lleva", a["dias_chats"],
+            " (%s)" % tam(cuenta[3]) if cuenta[2] else "")
+    return area, hallazgos
+
+
+# --- descargas, apps y cachés
+
+def analizar_descargas(d, a):
+    base = d.casa / "Downloads"
+    medidas = d.du(base, 1)
+    area = {"clave": "descargas", "nombre": "Descargas", "que_es": "Lo que bajaste de internet: instaladores, comprimidos, documentos.",
+            "tam_mb": round(medidas.get(str(base), 0.0), 1)}
+    hallazgos = []
+    for e in d.hijos(base):
+        if e.name.startswith(".") or e.is_symlink():
+            continue
+        es_carpeta = e.is_dir(follow_symlinks=False)
+        mb = medidas.get(e.path, 0.0) if es_carpeta else d.tam_archivo_mb(e.path)
+        if mb < a["min_mb"]:
+            continue
+        try:
+            nacio = getattr(os.lstat(e.path), "st_birthtime", 0.0)
+        except OSError:
+            nacio = 0.0
+        dias = dias_desde(d, max(d.mtime(e.path), nacio, d.ultimo_uso(e.path)))
+        if dias < a["dias_descargas"]:
+            continue
+        ext = os.path.splitext(e.name)[1].lower()
+        if ext in (".dmg", ".pkg"):
+            que_es = "Un instalador. Una vez instalada la app, ya no hace falta."
+        elif ext in (".zip", ".tar", ".gz", ".tgz", ".rar", ".7z", ".xip"):
+            que_es = "Un archivo comprimido. Si ya lo descomprimiste, es una copia de más."
+        else:
+            que_es = "Una carpeta que bajaste." if es_carpeta else "Un archivo que bajaste."
+        hallazgos.append(hallazgo("descarga", e.name, "Descarga «%s»" % e.name, que_es, mb, "contigo",
+                                  "Lleva ahí %s sin abrirse. Va a la Papelera." % hace(dias).replace("hace ", ""),
+                                  detalle="sin abrir %s" % hace(dias), accion="papelera", ruta=e.path))
+    return area, hallazgos
+
+
+def analizar_apps(d, a):
+    area = {"clave": "apps", "nombre": "Apps", "que_es": "Las aplicaciones instaladas, juegos incluidos.", "tam_mb": 0.0}
+    hallazgos, todas = [], []
+    for base in d.carpetas_de_apps():
+        if not base.is_dir():
+            continue
+        medidas = d.du(base, 1)
+        area["tam_mb"] += medidas.get(str(base), 0.0)
+        for e in d.hijos(base):
+            if e.is_symlink() or not e.is_dir(follow_symlinks=False):
+                continue
+            mb, es_app = medidas.get(e.path, 0.0), e.name.endswith(".app")
+            nombre = e.name[:-4] if es_app else e.name
+            todas.append((mb, nombre))
+            if mb < a["min_app_mb"]:
+                continue
+            usada = d.uso_de_app(e.path)
+            dias = dias_desde(d, usada)
+            if usada and dias < a["dias_app"]:
+                continue
+            if not usada and mb < a["min_app_sin_pistas_mb"]:
+                continue          # sin pistas de uso no se recomienda nada, salvo que sea enorme
+            if usada:
+                detalle = "sin señales de uso %s" % hace(dias)
+                consejo = ("No encuentro señales de que la hayas abierto desde %s (macOS no anota la fecha exacta). "
+                           "Si ya no la usas, arrástrala a la Papelera desde Aplicaciones." % hace(dias))
+            else:
+                detalle = "no sé cuándo se usó"
+                consejo = ("No sé cuándo la abriste por última vez: macOS no lo anota. Ocupa mucho; si ya no la usas, "
+                           "arrástrala a la Papelera desde Aplicaciones.")
+            hallazgos.append(hallazgo("app", e.path, ("App «%s»" if es_app else "Carpeta de apps «%s»") % nombre,
+                                      "Una aplicación instalada." if es_app else "Una carpeta con aplicaciones instaladas.",
+                                      mb, "contigo", consejo, detalle=detalle, ruta=e.path))
+    if todas:
+        area["detalle"] = "Las más grandes: %s." % ", ".join("%s (%s)" % (n, tam(mb)) for mb, n in sorted(todas, reverse=True)[:3])
+    area["tam_mb"] = round(area["tam_mb"], 1)
+    return area, hallazgos
+
+
+def analizar_caches(d, a):
+    base = d.casa / "Library" / "Caches"
+    medidas = d.du(base, 1)
+    area = {"clave": "caches", "nombre": "Cachés",
+            "que_es": "Copias temporales que las apps y las herramientas guardan para ir más rápido. Se vuelven a crear solas.",
+            "tam_mb": medidas.get(str(base), 0.0)}
+    hallazgos = []
+    for e in d.hijos(base):
+        mb = medidas.get(e.path, 0.0)
+        if mb < a["min_cache_mb"] or e.is_symlink() or not e.is_dir(follow_symlinks=False):
+            continue
+        if e.name.startswith("com.apple.") and e.name != "com.apple.dt.Xcode":
+            continue          # las del sistema las maneja macOS
+        hallazgos.append(hallazgo("cache", e.path, "Caché de «%s»" % e.name,
+                                  "Datos temporales de esa app. Se vuelven a crear solos cuando la app los necesita.",
+                                  mb, "contigo", "Se puede borrar sin perder nada tuyo. Cierra antes la app que la usa.",
+                                  accion="borrar", ruta=e.path))
+    for relativa, nombre, que_es, accion in CACHES_CONOCIDAS:
+        ruta = d.casa / relativa
+        if not ruta.is_dir() or ruta.is_symlink():
+            continue
+        mb = d.tam_mb(ruta)
+        if "CoreSimulator" not in relativa:      # esa ya está contada en «Simuladores de iOS»
+            area["tam_mb"] += mb
+        if mb >= a["min_cache_mb"]:
+            consejo = ("Se puede borrar sin perder nada tuyo: se vuelve a bajar o a crear cuando haga falta." if accion == "borrar"
+                       else "Va a la Papelera. Si alguna herramienta echa algo en falta, lo recuperas de ahí antes de vaciarla.")
+            hallazgos.append(hallazgo("cache", str(ruta), nombre, que_es, mb, "contigo", consejo, accion=accion, ruta=ruta))
+    area["tam_mb"] = round(area["tam_mb"], 1)
+    return area, hallazgos
+
+
+# ------------------------------------------------------------------- análisis
+
+FASES = (
+    ("Xcode", analizar_xcode),
+    ("Simuladores", analizar_simuladores),
+    ("Proyectos", analizar_proyectos),
+    ("Chats de Claude", analizar_chats),
+    ("Descargas", analizar_descargas),
+    ("Apps", analizar_apps),
+    ("Cachés", analizar_caches),
+)
+ORDEN_DE_CLASES = {"sola": 0, "contigo": 1, "cuidado": 2, "activo": 3}
+
+
+def resumir(informe):
+    """Pone al día los totales de un informe a partir de sus hallazgos."""
+    hallazgos = informe["hallazgos"]
+    hallazgos.sort(key=lambda h: (ORDEN_DE_CLASES.get(h["clase"], 9), -h["tam_mb"]))
+    informe["sola_mb"] = round(sum(h["tam_mb"] for h in hallazgos if h["clase"] == "sola"), 1)
+    # Lo que de verdad se puede mandar a borrar desde Aligera; lo demás de «contigo» lo borra el usuario a mano.
+    informe["contigo_mb"] = round(sum(h["tam_mb"] for h in hallazgos if h["clase"] == "contigo" and h["accion"]), 1)
+    return informe
+
+
+def analizar(d, cfg):
+    """El análisis completo. Solo lee. Devuelve el informe (y va diciendo por dónde va)."""
+    a = ajustes(cfg)
+    informe = {"cuando": d.ahora(), "segundos": 0, "disco": d.espacio(), "areas": [], "hallazgos": [], "ajustes": {
+        "dias_proyecto": a["dias_proyecto"], "dias_chats": a["dias_chats"], "en_linea": bool(a["comprobar_en_linea"])}}
+    for paso, (fase, funcion) in enumerate(FASES, 1):
+        d.progreso(fase, paso, len(FASES))
+        try:
+            area, hallazgos = funcion(d, a)
+        except Exception as error:      # una parte que falla no tumba el resto del análisis
+            area, hallazgos = {"clave": fase, "nombre": fase, "que_es": "No pude analizar esta parte (%s)." % type(error).__name__,
+                               "tam_mb": 0.0}, []
+        informe["areas"].append(area)
+        informe["hallazgos"] += hallazgos
+    informe["areas"].sort(key=lambda x: -x["tam_mb"])
+    resto = informe["disco"]["total_mb"] - informe["disco"]["libre_mb"] - sum(x["tam_mb"] for x in informe["areas"])
+    if resto > 1024:
+        informe["areas"].append({"clave": "resto", "nombre": "Lo demás", "tam_mb": round(resto, 1),
+                                 "que_es": "El sistema, tus fotos, música y películas, el correo y los datos de otras apps. "
+                                           "Aligera no lo analiza."})
+    informe["segundos"] = round(d.ahora() - informe["cuando"])
+    return resumir(informe)
+
+
+# -------------------------------------------------------------------- aplicar
+
+def dentro_de(ruta, raiz):
+    """¿Está `ruta` de verdad dentro de `raiz` (sin ser la raíz) y sin enlaces por el camino?"""
+    ruta, raiz = Path(ruta), Path(raiz)
+    try:
+        relativa = ruta.relative_to(raiz)
+        real, base = ruta.resolve(), raiz.resolve()
+    except (ValueError, OSError):
+        return False
+    return bool(relativa.parts) and ".." not in relativa.parts and not ruta.is_symlink() and real == base / relativa
+
+
+def raices_de_proyectos(d, a):
+    return [Path(t.replace("~", str(d.casa), 1) if t.startswith("~") else t) for t in a["carpetas_proyectos"]]
+
+
+def con_minuscula(texto):
+    return texto[:1].lower() + texto[1:]
+
+
+def aplicar_uno(d, a, h):
+    """Borra (o lleva a la Papelera) lo que dice un hallazgo, tras volver a comprobarlo.
+
+    Devuelve (hecho, texto). Ante cualquier duda no toca nada y dice por qué.
+    """
+    titulo, cuanto = h["titulo"], tam(h["tam_mb"])
+
+    def no(por_que):
+        return False, "%s: %s" % (titulo, por_que)
+
+    def resultado(bien, frase):
+        return (True, "%s (%s)." % (frase, cuanto)) if bien else no("no pude; quedó como estaba.")
+
+    if h.get("clase") not in ("sola", "contigo") or not h.get("accion"):
+        return no("esto no lo borra Aligera; decide tú.")
+    tipo, ruta, casa = h["tipo"], Path(h["ruta"]), d.casa
+    if not ruta.is_absolute() or not os.path.lexists(ruta):
+        return no("ya no está.")
+    real, propio = str(ruta.resolve()), str(Path(DIR).resolve())
+    if real == str(casa.resolve()) or real == propio or real.startswith(propio + os.sep) or not dentro_de(ruta, casa):
+        return no("no se toca.")
+
+    if tipo in ("derived", "soporte"):
+        raiz = casa / "Library" / "Developer" / "Xcode"
+        partes = ruta.relative_to(raiz).parts if dentro_de(ruta, raiz) else ()
+        if len(partes) != 2 or not (partes[0] == "DerivedData" if tipo == "derived" else partes[0].endswith(" DeviceSupport")):
+            return no("la ruta no es la esperada; no la toco.")
+        if d.hay_compilacion():
+            return no("hay una compilación en marcha; inténtalo cuando termine.")
+        if tipo == "derived" and dias_desde(d, uso_de_carpeta(d, ruta)) < 1:
+            return no("se usó hoy; vuelve a analizar.")
+        return resultado(d.borrar(ruta), "Borré la %s" % con_minuscula(titulo) if tipo == "derived" else "Borré los %s" % con_minuscula(titulo))
+
+    if tipo == "cache":
+        general = casa / "Library" / "Caches"
+        conocida = next((relativa for relativa, _, _, _ in CACHES_CONOCIDAS if ruta == casa / relativa), None)
+        if not conocida and not (ruta.parent == general and dentro_de(ruta, general)):
+            return no("la ruta no es la esperada; no la toco.")
+        if d.hay_compilacion():
+            return no("hay una compilación en marcha; inténtalo cuando termine.")
+        if conocida and conocida.startswith(".gradle") and d.hay_gradle():
+            return no("Gradle está abierto y la está usando; cierra Android Studio o espera a que termine.")
+        como = next((accion for relativa, _, _, accion in CACHES_CONOCIDAS if relativa == conocida), "borrar")
+        if como == "papelera":      # cómo se quita lo dice esta lista, no el informe
+            return resultado(bool(d.a_la_papelera(ruta, "Cache de herramientas")), "Llevé a la Papelera la %s" % con_minuscula(titulo))
+        return resultado(d.borrar(ruta), "Borré la %s" % con_minuscula(titulo))
+
+    if tipo == "sim":
+        udid = h["extra"].get("udid", "")
+        if not UUID.fullmatch(udid) or ruta != casa / "Library" / "Developer" / "CoreSimulator" / "Devices" / udid:
+            return no("la ruta no es la esperada; no lo toco.")
+        datos = d.plist(ruta / "device.plist") or {}
+        if datos.get("state") != 1 or udid.upper() in d.udids_encendidos():
+            return no("está encendido; no lo toco.")
+        if dias_desde(d, max(segundos_de(datos.get("lastUsedAt")), d.mtime(ruta / "device.plist"))) < a["dias_simulador"]:
+            return no("se usó después del análisis; no lo toco.")
+        return resultado(d.borrar_simulador(udid), "Borré el %s" % con_minuscula(titulo))
+
+    if tipo == "proyecto":
+        if not any(dentro_de(ruta, raiz) for raiz in raices_de_proyectos(d, a)):
+            return no("no está en tus carpetas de proyectos; no lo toco.")
+        estado = estado_de_proyecto(d, ruta)
+        if not estado:
+            return no("ya no es un repositorio de git; no lo toco.")
+        clase, consejo = juzgar_proyecto(d, a, estado, en_linea=True)     # al borrar, siempre se pregunta al remoto
+        if clase != "contigo":
+            return no("cambió desde el análisis. %s" % consejo)
+        destino = d.a_la_papelera(ruta)
+        if destino and estado["es_arbol"]:
+            d.podar_arboles(estado["principal"])
+        return resultado(bool(destino), "Llevé a la Papelera %s %s" % ("la" if estado["es_arbol"] else "el", con_minuscula(titulo)))
+
+    if tipo == "compilacion":
+        proyecto, ignorado = Path(h["extra"].get("proyecto", "")), h["extra"].get("ignorado", "")
+        if not ignorado or ruta != proyecto / ignorado or not dentro_de(ruta, proyecto) or ruta.name not in REGENERABLES:
+            return no("la ruta no es la esperada; no la toco.")
+        if not any(dentro_de(proyecto, raiz) for raiz in raices_de_proyectos(d, a)):
+            return no("no está en tus carpetas de proyectos; no la toco.")
+        if d.git(proyecto, "check-ignore", "-q", ignorado)[0] != 0:
+            return no("git ya no la ignora (puede tener algo tuyo); no la toco.")
+        if d.hay_compilacion():
+            return no("hay una compilación en marcha; inténtalo cuando termine.")
+        if dias_desde(d, uso_de_carpeta(d, ruta)) < a["dias_compilacion_de_proyecto"]:
+            return no("se usó después del análisis; no la toco.")
+        return resultado(bool(d.a_la_papelera(ruta, "%s de %s" % (ruta.name, proyecto.name))), "Llevé a la Papelera %s" % titulo)
+
+    if tipo == "chats":
+        base = casa / ".claude" / "projects"
+        if ruta.parent != base or not dentro_de(ruta, base):
+            return no("la ruta no es la esperada; no los toco.")
+        mover = []
+        for nombre in h["extra"].get("archivos", []):
+            identidad = nombre[:-6] if nombre.endswith(".jsonl") else nombre
+            uno = ruta / nombre
+            if not UUID.fullmatch(identidad) or uno.is_symlink() or not os.path.lexists(uno):
+                continue
+            if dias_desde(d, d.mtime(uno)) < a["dias_chats"]:
+                return no("alguno se abrió después del análisis; vuelve a analizar.")
+            mover.append(uno)
+        if not mover:
+            return no("ya no están.")
+        caja = casa / ".Trash" / ("Chats de Claude - %s - %s" % (re.sub(r"[/:]", "-", h["extra"].get("nombre", ruta.name)),
+                                                                time.strftime("%Y-%m-%d %H.%M.%S")))
+        try:
+            caja.mkdir(parents=True)
+            for uno in mover:
+                os.rename(uno, caja / uno.name)
+        except OSError:
+            return no("no pude llevarlos todos a la Papelera.")
+        return resultado(True, "Llevé a la Papelera %s" % titulo)
+
+    if tipo == "descarga":
+        if ruta.parent != casa / "Downloads" or not dentro_de(ruta, casa / "Downloads"):
+            return no("la ruta no es la esperada; no la toco.")
+        return resultado(bool(d.a_la_papelera(ruta)), "Llevé a la Papelera la %s" % con_minuscula(titulo))
+
+    return no("no sé borrar esto.")
+
+
+def aplicar(d, cfg, informe, pedidos, anotar=None):
+    """Aplica los hallazgos pedidos (sus id, o «seguro» para todo lo de la clase «sola»)."""
+    a = ajustes(cfg)
+    por_id = {h["id"]: h for h in informe.get("hallazgos", [])}
+    if list(pedidos) == ["seguro"]:
+        elegidos = [h for h in informe.get("hallazgos", []) if h["clase"] == "sola"]
+    elif all(p in por_id for p in pedidos):
+        elegidos = [por_id[p] for p in pedidos]
+    else:
+        return {"lineas": [{"tipo": "error", "texto": "Eso ya no está en el último análisis. Vuelve a analizar."}],
+                "liberado_mb": 0, "papelera_mb": 0}
+    lineas, liberado, papelera, hechos, a_papelera = [], 0.0, 0.0, set(), 0
+    for h in elegidos:
+        try:
+            hecho, texto = aplicar_uno(d, a, h)
+        except Exception as error:      # un fallo con una cosa no impide seguir con las demás
+            hecho, texto = False, "%s: falló (%s); no la toqué más." % (h["titulo"], type(error).__name__)
+        lineas.append({"tipo": "ok" if hecho else "aviso", "texto": texto})
+        if not hecho:
+            continue
+        hechos.add(h["id"])
+        if h["accion"] == "papelera":
+            papelera += h["tam_mb"]
+            a_papelera += 1
+        else:
+            liberado += h["tam_mb"]
+        if anotar:
+            anotar("[disco] %s" % texto)
+    if not elegidos:
+        lineas.append({"tipo": "info", "texto": "No hay nada que limpiar."})
+    if a_papelera:
+        lineas.append({"tipo": "info", "texto": "Lo que fue a la Papelera libera su espacio cuando la vacíes (%s)." % tam(papelera)})
+    informe["hallazgos"] = [h for h in informe.get("hallazgos", []) if h["id"] not in hechos]
+    informe["disco"] = d.espacio()
+    resumir(informe)
+    return {"lineas": lineas, "liberado_mb": round(liberado, 1), "papelera_mb": round(papelera, 1)}
+
+
+# ----------------------------------------------------------------- en palabras
+
+TITULOS = (
+    ("sola", "Aligera puede limpiarlo sola"),
+    ("contigo", "Recomiendo borrarlo, pero decides tú"),
+    ("cuidado", "Ocupa, pero no lo borres todavía"),
+    ("activo", "En uso"),
+)
+
+
+def imprimir(informe, todo=False):
+    disco = informe.get("disco") or {}
+    print("Disco: %s libres de %s.   Análisis del %s (tardó %d s)." % (
+        tam(disco.get("libre_mb", 0)), tam(disco.get("total_mb", 0)),
+        time.strftime("%Y-%m-%d %H:%M", time.localtime(informe.get("cuando", 0))), informe.get("segundos", 0)))
+    print("\nQué ocupa:")
+    for area in informe.get("areas", []):
+        print("  %9s  %s — %s" % (tam(area["tam_mb"]), area["nombre"], " ".join(x for x in (area["que_es"], area.get("detalle")) if x)))
+    for clase, titulo in TITULOS:
+        lista = [h for h in informe.get("hallazgos", []) if h["clase"] == clase]
+        if not lista or (clase == "activo" and not todo):
+            continue
+        print("\n%s (%s):" % (titulo, tam(sum(h["tam_mb"] for h in lista))))
+        for h in lista:
+            print("  %9s  %s  [%s]" % (tam(h["tam_mb"]), h["titulo"], h["detalle"]) if h["detalle"]
+                  else "  %9s  %s" % (tam(h["tam_mb"]), h["titulo"]))
+            print("             %s" % h["que_es"])
+            if h["consejo"]:
+                print("             → %s" % h["consejo"])
+            if todo:
+                print("             id: %s" % h["id"])
+    if not todo:
+        print("\nCon --todo salen también lo que está en uso y el id de cada cosa (para `disco aplicar <id>`).")
+
+
+def principal(args, cfg, anotar=None, d=None):
+    """`vigilante.py disco analizar|informe|aplicar …`."""
+    d = d or Disco()
+    orden, resto = args[0], [x for x in args[1:] if not x.startswith("--")]
+    en_json, todo = "--json" in args, "--todo" in args
+    if orden == "analizar":
+        previo = cargar_json(d.ruta_progreso, {})
+        if previo.get("pid") and previo.get("pid") != os.getpid() and d.ahora() - previo.get("cuando", 0) < 1800:
+            try:
+                os.kill(int(previo["pid"]), 0)
+                print(json.dumps({"error": "Ya hay un análisis en marcha."}) if en_json else "Ya hay un análisis en marcha.")
+                return 1
+            except (OSError, ValueError):
+                pass
+        try:
+            os.nice(10)       # que no moleste a lo que esté corriendo
+        except OSError:
+            pass
+        try:
+            informe = analizar(d, cfg)
+            guardar_json(d.ruta_informe, informe)
+        finally:
+            d.fin_del_progreso()
+        if anotar:
+            anotar("[disco] Análisis del disco: puedo limpiar sola %s y te recomiendo revisar %s."
+                   % (tam(informe["sola_mb"]), tam(informe["contigo_mb"])))
+        if en_json:
+            print(json.dumps(informe, ensure_ascii=False))
+        else:
+            imprimir(informe, todo)
+        return 0
+    informe = cargar_json(d.ruta_informe, None)
+    if orden == "informe":
+        if en_json:
+            print(json.dumps(informe or {}, ensure_ascii=False))
+        elif informe:
+            imprimir(informe, todo)
+        else:
+            print("Todavía no hay ningún análisis. Corre: vigilante-ram disco analizar")
+        return 0
+    if orden == "aplicar":
+        if not informe or not resto:
+            texto = "Primero hay que analizar el disco." if not informe else "Falta decir qué: un id del análisis, o «seguro»."
+            print(json.dumps({"lineas": [{"tipo": "error", "texto": texto}], "liberado_mb": 0, "papelera_mb": 0}, ensure_ascii=False)
+                  if en_json else texto)
+            return 1
+        resultado = aplicar(d, cfg, informe, resto, anotar)
+        guardar_json(d.ruta_informe, informe)
+        if en_json:
+            print(json.dumps(resultado, ensure_ascii=False))
+        else:
+            for linea in resultado["lineas"]:
+                print(linea["texto"])
+        return 0
+    print("Uso: vigilante.py disco analizar [--todo] | informe [--todo] | aplicar <id>… | aplicar seguro")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(principal(sys.argv[1:] or ["informe"], cargar_json(DIR / "config.json", {})))

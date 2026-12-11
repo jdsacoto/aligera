@@ -2,6 +2,9 @@
 clave-api
 estado.json
 pausa.json
+# El análisis del disco lleva nombres de carpetas y proyectos de cada Mac.
+disco.json
+disco-progreso.json
 *.tmp
 venv/
 __pycache__/

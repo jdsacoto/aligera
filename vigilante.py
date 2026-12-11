@@ -1417,7 +1417,7 @@ def hechos_del_registro(texto, cuantos=4):
     """Las últimas líneas del registro, con su hora y de quién fue la decisión."""
     hechos = []
     for linea in texto.splitlines():
-        m = re.match(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)  (?:\[(regla|claude)\] )?(.+)", linea)
+        m = re.match(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)  (?:\[(regla|claude|disco)\] )?(.+)", linea)
         if not m:
             continue
         try:
@@ -1573,6 +1573,10 @@ def principal(argv):
             guardar_json(RUTA_ESTADO, fresco)
         print(json.dumps(resumen_amigable(informe), ensure_ascii=False))
         return 0
+    if orden == "disco" and len(argv) > 2 and argv[2] in ("analizar", "informe", "aplicar"):
+        # El análisis del disco vive en disco.py y solo se carga aquí: la revisión de cada minuto no lo toca.
+        import disco
+        return disco.principal(argv[2:], cfg, sis.anotar)
     if orden == "disco":  # limpiar ya el disco de los simuladores apagados; con --simular solo dice qué haría
         simular = "--simular" in argv
         informe = revision_de_disco(sis, cfg, estado, simular=simular)
@@ -1607,7 +1611,8 @@ def principal(argv):
             cfg = cargar_config()
         print("si" if (cfg[seccion] if seccion else cfg)[clave] else "no")
         return 0
-    print("Uso: vigilante.py tick | estado | revisar [--consultar] | disco [--simular] | pausar [min] | reanudar | interruptor …")
+    print("Uso: vigilante.py tick | estado | revisar [--consultar] | disco [--simular] | disco analizar|informe|aplicar … | "
+          "pausar [min] | reanudar | interruptor …")
     return 2
 
 
