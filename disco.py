@@ -232,6 +232,11 @@ class Disco:
         _, salida = self.correr(["/usr/bin/pgrep", "-fl", "xcodebuild|swift-build|swift-frontend"], timeout=10)
         return bool(salida.strip())
 
+    def hay_depuracion(self):
+        """¿Hay un depurador abierto? Es lo único que lee los símbolos de un dispositivo real."""
+        _, salida = self.correr(["/usr/bin/pgrep", "-fl", "lldb-rpc-server|debugserver|bin/lldb"], timeout=10)
+        return bool(salida.strip())
+
     def hay_gradle(self):
         """¿Hay un Gradle abierto (compilando o esperando)? Tiene su caché en uso."""
         _, salida = self.correr(["/usr/bin/pgrep", "-fl", "GradleDaemon|GradleWrapperMain|GradleWorkerMain"], timeout=10)
@@ -1103,8 +1108,11 @@ def aplicar_uno(d, a, h):
         partes = ruta.relative_to(raiz).parts if dentro_de(ruta, raiz) else ()
         if len(partes) != 2 or not (partes[0] == "DerivedData" if tipo == "derived" else partes[0].endswith(" DeviceSupport")):
             return no("la ruta no es la esperada; no la toco.")
-        if d.hay_compilacion():
+        # Una compilación usa las compilaciones guardadas; los símbolos de un dispositivo solo los lee un depurador.
+        if tipo == "derived" and d.hay_compilacion():
             return no("hay una compilación en marcha; inténtalo cuando termine.")
+        if tipo == "soporte" and d.hay_depuracion():
+            return no("hay una sesión de depuración abierta; inténtalo cuando la cierres.")
         if tipo == "derived" and dias_desde(d, uso_de_carpeta(d, ruta)) < 1:
             return no("se usó hoy; vuelve a analizar.")
         return resultado(d.borrar(ruta), "Borré la %s" % con_minuscula(titulo) if tipo == "derived" else "Borré los %s" % con_minuscula(titulo))

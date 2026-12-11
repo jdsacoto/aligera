@@ -1268,6 +1268,7 @@ class DiscoDePrueba(dk.Disco):
         super().__init__(casa=casa, carpeta=Path(casa) / "aligera")
         self.tamanos = {}            # ruta -> MB, para fingir que algo pesa
         self.compilando = False
+        self.depurando = False
         self.gradle_abierto = False
         self.encendidos = set()
         self.usos = {}               # ruta -> cuándo se abrió por última vez
@@ -1286,6 +1287,9 @@ class DiscoDePrueba(dk.Disco):
 
     def hay_gradle(self):
         return self.gradle_abierto
+
+    def hay_depuracion(self):
+        return self.depurando
 
     def udids_encendidos(self):
         return set(self.encendidos)
@@ -1769,6 +1773,13 @@ class DiscoXcodeYSimuladores(CasoDeDisco):
         self.assertIn("Hay una versión más nueva para ese dispositivo", por["Símbolos de iPad14,5 27.0.1 (24A310)"]["consejo"])
         self.assertIn("Es la versión más reciente de ese dispositivo, pero no lo conectas hace 45 días", por["Símbolos de iPad14,5 27.2 (24C10)"]["consejo"])
         self.assertEqual(por["Símbolos de iPad14,5 27.2 (24C10)"]["accion"], "borrar")
+        # Los símbolos solo los lee un depurador: con uno abierto no se tocan; con unas pruebas corriendo, sí.
+        self.d.depurando = True
+        r = dk.aplicar(self.d, self.cfg(), {"hallazgos": list(hallazgos)}, ["seguro"])
+        self.assertEqual({l["tipo"] for l in r["lineas"]}, {"aviso"})
+        self.assertIn("hay una sesión de depuración abierta", r["lineas"][0]["texto"])
+        self.assertEqual(len(list(base.iterdir())), 8)
+        self.d.depurando, self.d.compilando = False, True
         r = dk.aplicar(self.d, self.cfg(), {"hallazgos": hallazgos}, ["seguro"])
         self.assertEqual(sorted(l["texto"] for l in r["lineas"])[0], "Borré los símbolos de Reloj7,1 12.9 (23S10) (0 MB).")
         self.assertEqual(sorted(p.name for p in base.iterdir()),         # «seguro» deja la más nueva de cada dispositivo
