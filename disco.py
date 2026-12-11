@@ -403,6 +403,14 @@ def uso_de_carpeta(d, ruta):
     return max([d.mtime(ruta)] + [d.mtime(e.path) for e in d.hijos(ruta)])
 
 
+def version_de(nombre):
+    """(modelo, versión) de una carpeta de símbolos: «iPad14,5 27.0.1 (24A446)» -> ("iPad14,5", (27, 0, 1))."""
+    m = re.match(r"^(?:(\S+)\s+)?(\d+(?:\.\d+)*)(?:\s|$)", nombre)
+    if not m:
+        return nombre, ()
+    return m.group(1) or "", tuple(int(n) for n in m.group(2).split("."))
+
+
 def dias_desde(d, cuando):
     return max(0.0, (d.ahora() - cuando) / DIA) if cuando else 99999.0
 
@@ -463,7 +471,12 @@ def analizar_xcode(d, a):
         if not carpeta.name.endswith(" DeviceSupport") or not carpeta.is_dir(follow_symlinks=False):
             continue
         versiones = [(d.mtime(e.path), e) for e in d.hijos(carpeta.path) if e.is_dir(follow_symlinks=False)]
-        mas_nueva = max(versiones, key=lambda v: v[0])[1].path if versiones else None
+        mas_nuevas = {}       # de cada modelo de dispositivo, su versión más nueva: esa no es «anterior»
+        for ultimo, e in versiones:
+            modelo, version = version_de(e.name)
+            if modelo not in mas_nuevas or (version, ultimo) > mas_nuevas[modelo][0]:
+                mas_nuevas[modelo] = ((version, ultimo), e.path)
+        mas_nuevas = {ruta for _, ruta in mas_nuevas.values()}
         for ultimo, e in versiones:
             mb = medidas.get(e.path) or d.tam_mb(e.path)
             if mb < a["min_mb"]:
@@ -472,10 +485,14 @@ def analizar_xcode(d, a):
             que_es = ("Símbolos que Xcode copió de un dispositivo real con %s para poder depurar en él. "
                       "Xcode los vuelve a copiar solo si conectas otra vez un dispositivo con esa versión."
                       % carpeta.name.replace(" DeviceSupport", ""))
-            if e.path != mas_nueva and dias >= a["dias_soporte"]:
-                clase, consejo = "sola", "Es de una versión anterior y no se usa %s." % hace(dias)
+            if dias < a["dias_soporte"]:
+                clase, consejo = "activo", "Se usó %s: mejor dejarla." % hace(dias)
+            elif e.path not in mas_nuevas:
+                clase, consejo = "sola", "Hay una versión más nueva para ese dispositivo, y esta no se usa %s." % hace(dias)
             else:
-                clase, consejo = "activo", "Es la versión más reciente o se usó hace poco: mejor dejarla."
+                clase = "contigo"
+                consejo = ("Es la versión más reciente de ese dispositivo, pero no lo conectas %s. Si ya no depuras en él, "
+                           "se puede borrar; si lo conectas otra vez, Xcode tarda unos minutos en volver a copiarla." % hace(dias))
             hallazgos.append(hallazgo("soporte", "%s/%s" % (carpeta.name, e.name), "Símbolos de %s" % e.name,
                                       que_es, mb, clase, consejo, detalle=quieto(dias, "usados", "sin usar"),
                                       accion="borrar", ruta=e.path))

@@ -26,7 +26,7 @@ The «Disco» (Disk) card in the panel shows free space and has an «Analizar» 
 
 | Group | What goes in | What Aligera does |
 |---|---|---|
-| **Aligera can clean it by itself** | Things that are recreated automatically: Xcode builds unused for 14 days or belonging to projects no longer on disk, and device symbols from earlier versions | Deletes them with the «Limpiar lo seguro» (Clean the safe ones) button |
+| **Aligera can clean it by itself** | Things that are recreated automatically: Xcode builds unused for 14 days or belonging to projects no longer on disk, and device symbols from earlier versions (the newest one of each device is kept) | Deletes them with the «Limpiar lo seguro» (Clean the safe ones) button |
 | **I recommend deleting it; you decide** | Old projects that are complete in their online repository, old worktrees with no changes, `build`, `node_modules` and similar folders of idle projects, chats older than 30 days, large unopened downloads, unused simulators and large caches | Asks for a yes for each one. Anything that is not recreated goes to the Trash |
 | **It takes space, but do not delete it yet** | Old projects that are missing something: unpushed commits, uncommitted changes, stashed changes, no online repository, or a repository that no longer has everything | Only says what is missing |
 | **In use** | Anything touched recently | Only shows it |

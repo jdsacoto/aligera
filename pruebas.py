@@ -1752,16 +1752,33 @@ class DiscoXcodeYSimuladores(CasoDeDisco):
 
     def test_simbolos_de_dispositivo_se_queda_la_version_mas_nueva(self):
         base = self.casa / "Library" / "Developer" / "Xcode" / "iOS DeviceSupport"
-        for nombre, dias in (("iPhone18,1 27.0 (24A300)", 80), ("iPhone18,1 27.1 (24B80)", 45), ("iPhone18,1 27.2 (24C10)", 40)):
+        for nombre, dias in (("iPhone18,1 27.0 (24A300)", 80), ("iPhone18,1 27.1 (24B80)", 45), ("iPhone18,1 27.2 (24C10)", 10),
+                             ("iPad14,5 27.0 (24A300)", 50), ("iPad14,5 27.0.1 (24A310)", 48), ("iPad14,5 27.2 (24C10)", 45),
+                             ("Reloj7,1 12.10 (23S50)", 400), ("Reloj7,1 12.9 (23S10)", 35)):
             (base / nombre / "Symbols").mkdir(parents=True)
             envejecer(base / nombre, dias)
         hallazgos = self.hallazgos(dk.analizar_xcode)
-        clases = {h["titulo"].split("iPhone18,1 ")[1][:4]: h["clase"] for h in hallazgos}
-        self.assertEqual(clases, {"27.0": "sola", "27.1": "sola", "27.2": "activo"})
-        self.assertEqual(sorted(h["titulo"] for h in hallazgos)[0], "Símbolos de iPhone18,1 27.0 (24A300)")
+        clases = {h["titulo"][len("Símbolos de "):].split(" (")[0]: h["clase"] for h in hallazgos}
+        self.assertEqual(clases, {
+            "iPhone18,1 27.0": "sola", "iPhone18,1 27.1": "sola", "iPhone18,1 27.2": "activo",
+            # La más nueva de cada dispositivo no es «una versión anterior», aunque otro dispositivo se haya usado después:
+            "iPad14,5 27.0": "sola", "iPad14,5 27.0.1": "sola", "iPad14,5 27.2": "contigo",
+            # …y es la más nueva por número de versión (12.10 > 12.9), no por fecha.
+            "Reloj7,1 12.9": "sola", "Reloj7,1 12.10": "contigo"})
+        por = {h["titulo"]: h for h in hallazgos}
+        self.assertIn("Hay una versión más nueva para ese dispositivo", por["Símbolos de iPad14,5 27.0.1 (24A310)"]["consejo"])
+        self.assertIn("Es la versión más reciente de ese dispositivo, pero no lo conectas hace 45 días", por["Símbolos de iPad14,5 27.2 (24C10)"]["consejo"])
+        self.assertEqual(por["Símbolos de iPad14,5 27.2 (24C10)"]["accion"], "borrar")
         r = dk.aplicar(self.d, self.cfg(), {"hallazgos": hallazgos}, ["seguro"])
-        self.assertEqual(sorted(l["texto"] for l in r["lineas"])[0], "Borré los símbolos de iPhone18,1 27.0 (24A300) (0 MB).")
-        self.assertEqual(sorted(p.name for p in (self.casa / "Library/Developer/Xcode/iOS DeviceSupport").iterdir()), ["iPhone18,1 27.2 (24C10)"])
+        self.assertEqual(sorted(l["texto"] for l in r["lineas"])[0], "Borré los símbolos de Reloj7,1 12.9 (23S10) (0 MB).")
+        self.assertEqual(sorted(p.name for p in base.iterdir()),         # «seguro» deja la más nueva de cada dispositivo
+                         ["Reloj7,1 12.10 (23S50)", "iPad14,5 27.2 (24C10)", "iPhone18,1 27.2 (24C10)"])
+
+    def test_la_version_de_una_carpeta_de_simbolos(self):
+        self.assertEqual(dk.version_de("iPad14,5 27.0.1 (24A446)"), ("iPad14,5", (27, 0, 1)))
+        self.assertEqual(dk.version_de("16.4 (20F66)"), ("", (16, 4)))            # las de Xcode antiguos no dicen el modelo
+        self.assertEqual(dk.version_de("iPhone18,1 27.2 (24C10)"), ("iPhone18,1", (27, 2)))
+        self.assertEqual(dk.version_de("cosa rara"), ("cosa rara", ()))
 
     def test_aplicar_seguro_borra_solo_lo_que_aligera_puede_limpiar_sola(self):
         vieja = self.derivada("Finanzas-abcdefghijklmnopqrstuvwxyzab", 20)

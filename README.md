@@ -24,7 +24,7 @@ La tarjeta «Disco» del panel muestra el espacio libre y tiene el botón «Anal
 
 | Grupo | Qué entra | Qué hace Aligera |
 |---|---|---|
-| **Aligera puede limpiarlo sola** | Lo que se vuelve a crear solo: compilaciones de Xcode sin uso hace 14 días o de proyectos que ya no están en el disco, y símbolos de dispositivos de versiones anteriores | Lo borra con el botón «Limpiar lo seguro» |
+| **Aligera puede limpiarlo sola** | Lo que se vuelve a crear solo: compilaciones de Xcode sin uso hace 14 días o de proyectos que ya no están en el disco, y símbolos de dispositivos de versiones anteriores (de cada dispositivo se queda la más nueva) | Lo borra con el botón «Limpiar lo seguro» |
 | **Te recomiendo borrarlo; decides tú** | Proyectos viejos que están completos en su repositorio en internet, carpetas de trabajo (worktrees) viejas y sin cambios, carpetas `build`, `node_modules` y parecidas de proyectos quietos, chats de hace más de 30 días, descargas grandes sin abrir, simuladores sin uso y cachés grandes | Pide un sí por cada cosa. Lo que no se vuelve a crear va a la Papelera |
 | **Ocupa, pero no lo borres todavía** | Proyectos viejos a los que les falta algo: commits sin subir, cambios sin guardar, cambios apartados con «stash», sin repositorio en internet, o un repositorio que ya no tiene todo | Solo dice qué falta |
 | **En uso** | Lo que se tocó hace poco | Solo lo muestra |
