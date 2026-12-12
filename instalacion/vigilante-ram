@@ -39,13 +39,14 @@ Uso: vigilante-ram [orden]
   revisar --consultar  simulacro que además le pregunta a Claude (gasta unos céntimos de API)
   disco --simular      simulacro: qué simuladores apagados limpiaría y cuánto disco liberaría
   disco                limpiar ya el disco de los simuladores apagados (fondos de pantalla y registros)
-  disco analizar       analizar qué ocupa el disco: qué es cada cosa, qué puede limpiar Aligera sola y qué
-                       recomienda borrar pero decides tú (tarda unos minutos; con --todo, también lo que está en uso)
-  disco informe        volver a ver el último análisis
+  disco analizar [--todo]  analizar qué ocupa el disco y qué se puede limpiar (tarda unos minutos).
+                           Con --todo también muestra lo que está en uso y el identificador de cada cosa
+  disco informe [--todo]   volver a ver el último análisis
   disco aplicar seguro borrar lo que Aligera puede limpiar sola según el último análisis
-  disco aplicar <id>   borrar o llevar a la Papelera una cosa del análisis (los id salen con --todo)
+  disco aplicar <id>…  borrar o llevar a la Papelera una o varias cosas del análisis
   disco ajustes        ver los ajustes del análisis del disco (cuántos días hacen «viejo» a cada cosa…)
-  disco ajuste <clave> <valor>   cambiar uno (o «fabrica» para volver al de fábrica)
+  disco ajuste <clave> <valor>   cambiar un ajuste (usa «fabrica» como valor para restablecerlo)
+  disco ajuste fabrica           restablecer todos los ajustes del disco
   disco carpeta agregar|quitar <carpeta>   dónde se buscan proyectos
   pausar [minutos]     no hacer nada durante ese tiempo (120 si no se dice)
   reanudar             quitar la pausa

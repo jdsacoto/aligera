@@ -30,10 +30,12 @@ import json
 import os
 import plistlib
 import re
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -115,13 +117,18 @@ PRUEBAS_EN_CURSO = re.compile(r"(^|/)(xcodebuild|xctest|XCTRunner)(\s|$)|-Runner
 PROYECTO_EN_PRUEBAS = re.compile(r"\s-(?:project|workspace)\s+(.+?)\.(?:xcodeproj|xcworkspace)/?(?=\s|$)")
 ESQUEMA_EN_PRUEBAS = re.compile(r"\s-scheme\s+(\S+)")
 CLIENTE_GRADLE = re.compile(r"GradleWrapperMain|org\.gradle\.launcher\.GradleMain|(^|/|\s)gradlew(\s|$)")
-DEMONIO_GRADLE = re.compile(r"org\.gradle\.launcher\.daemon|GradleDaemon")
-DEMONIO_KOTLIN = re.compile(r"KotlinCompileDaemon|kotlin\.daemon")
+CLASES_DE_DAEMON = {
+    "org.gradle.launcher.daemon.bootstrap.GradleDaemon": "Ayudante de Gradle",
+    "org.jetbrains.kotlin.daemon.KotlinCompileDaemon": "Ayudante de Kotlin",
+}
+INTERPRETE = re.compile(r"node|python(?:3(?:\.\d+)?)?|ruby|perl|bun|deno")
+EXTENSIONES_DE_GUION = (".js", ".mjs", ".cjs", ".ts", ".py", ".rb", ".pl")
 RUTA_APP = re.compile(r"^(/.+?\.app)/Contents/")
 ES_SIMULADOR = re.compile(r"^(\S*/)?launchd_sim\s")   # el proceso raíz de cada simulador encendido
 # Dónde corren unas pruebas: la ruta del simulador (…/Devices/<UDID>/…) o el destino de xcodebuild (id=<UDID>).
 UDID_EN_RUTA = re.compile(r"/Devices/([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})/")
 UDID_EN_DESTINO = re.compile(r"\bid=([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})")
+DESTINO_DE_PRUEBAS = re.compile(r"(?:^|\s)-destination(?:=|\s)")
 UDID_SOLO = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
 # Donde Xcode guarda cada simulador: <UDID>/device.plist y <UDID>/data/ (su disco).
 CARPETA_SIMULADORES = Path.home() / "Library" / "Developer" / "CoreSimulator" / "Devices"
@@ -157,7 +164,8 @@ def mezclar(base, extra):
 
 def cargar_json(ruta, por_defecto):
     try:
-        return json.loads(Path(ruta).read_text(encoding="utf-8"))
+        datos = json.loads(Path(ruta).read_text(encoding="utf-8"))
+        return datos if type(datos) is type(por_defecto) else por_defecto
     except (OSError, ValueError):
         return por_defecto
 
@@ -165,13 +173,95 @@ def cargar_json(ruta, por_defecto):
 def guardar_json(ruta, datos):
     ruta = Path(ruta)
     ruta.parent.mkdir(parents=True, exist_ok=True)
-    temporal = ruta.with_suffix(".tmp")
-    temporal.write_text(json.dumps(datos, ensure_ascii=False, indent=2), encoding="utf-8")
-    temporal.replace(ruta)
+    descriptor, temporal = tempfile.mkstemp(dir=ruta.parent, prefix=ruta.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as archivo:
+            json.dump(datos, archivo, ensure_ascii=False, indent=2)
+        os.replace(temporal, ruta)
+    finally:
+        Path(temporal).unlink(missing_ok=True)
 
 
-def cargar_config(ruta=RUTA_CONFIG):
-    return mezclar(CONFIG_BASE, cargar_json(ruta, {}))
+def leer_ajustes_propios(ruta):
+    """Solo la ausencia del archivo equivale a no haber elegido ajustes."""
+    def constante_invalida(texto):
+        raise ValueError("«%s» no es un número válido" % texto)
+
+    try:
+        datos = json.loads(Path(ruta).read_text(encoding="utf-8"), parse_constant=constante_invalida)
+    except FileNotFoundError:
+        return {}
+    except json.JSONDecodeError as e:
+        motivo = {
+            "Expecting property name enclosed in double quotes": "se esperaba un nombre entre comillas",
+            "Expecting value": "falta un valor",
+            "Expecting ',' delimiter": "falta una coma entre los valores",
+            "Expecting ':' delimiter": "faltan los dos puntos después de un nombre",
+            "Unterminated string starting at": "falta cerrar las comillas",
+            "Extra data": "sobra texto después de los ajustes",
+        }.get(e.msg, "revisa el texto en esa posición")
+        pos = e.pos
+        signo = e.doc[pos:pos + 1]
+        previo = e.doc[:pos].rstrip(" \t\r\n")
+        cierre = {"Expecting property name enclosed in double quotes": "}", "Expecting value": "]"}.get(e.msg)
+        if cierre == signo and previo.endswith(","):
+            # Hasta Python 3.12 el lector señala el cierre que sigue a la coma.
+            pos = len(previo) - 1
+            motivo = "sobra la coma"
+        elif signo == "," and (e.msg.startswith("Illegal trailing comma") or (cierre and previo.endswith(","))):
+            # El lector señala la coma en Python 3.13, y también la segunda de dos comas.
+            motivo = "sobra la coma"
+        linea = e.doc.count("\n", 0, pos) + 1
+        columna = pos - e.doc.rfind("\n", 0, pos)
+        raise ValueError("línea %d, columna %d: %s" % (linea, columna, motivo)) from e
+    except UnicodeError as e:
+        raise ValueError("el texto debe estar guardado en UTF-8") from e
+    except OSError as e:
+        raise ValueError("no se pudo leer el archivo") from e
+    if not isinstance(datos, dict):
+        raise ValueError("los ajustes deben estar dentro de llaves")
+    return datos
+
+
+def cargar_config(ruta=None):
+    try:
+        propio = leer_ajustes_propios(RUTA_CONFIG if ruta is None else ruta)
+    except ValueError as e:
+        return mezclar(CONFIG_BASE, {
+            "_error_config": str(e),
+            "claude": {"activo": False, "puede_cerrar_apps": False},
+            "reglas": dict.fromkeys(CONFIG_BASE["reglas"], False),
+            "simulador_sin_presion": False,
+        })
+    propio.pop("_error_config", None)  # la marca describe la lectura actual
+    return mezclar(CONFIG_BASE, propio)
+
+
+def mensaje_de_config(error):
+    return "Tu config.json tiene un error (%s). No hago nada hasta que lo arregles." % error
+
+
+def avisar_config_danada(orden, args, error):
+    mensaje = mensaje_de_config(error)
+    linea = {"tipo": "error", "texto": mensaje}
+    if orden == "liberar":
+        datos = {"lineas": [linea], "liberado_mb": 0, "disco_mb": 0}
+    elif orden == "disco" and "--json" in args:
+        if args[0] == "aplicar":
+            datos = {"lineas": [linea], "liberado_mb": 0, "papelera_mb": 0}
+        elif args[0] in ("ajuste", "ajustes", "carpeta"):
+            import disco
+            fabrica = {clave: disco.CONFIG_DISCO[clave] for clave in disco.AJUSTABLES}
+            # La ventana necesita estos campos. Solo conocemos los valores de fábrica.
+            datos = {"numeros": {}, "de_fabrica": fabrica, "comprobar_en_linea": False,
+                     "carpetas": [], "cambiado": False, "error": mensaje}
+        else:
+            datos = {"error": mensaje}
+    else:
+        print(mensaje)
+        return 1
+    print(json.dumps(datos, ensure_ascii=False))
+    return 1
 
 
 def mem_a_mb(texto):
@@ -289,9 +379,9 @@ def interpretar_vm_stat(texto, total_bytes):
     m = re.search(r"page size of (\d+) bytes", texto)
     pagina = int(m.group(1)) if m else 16384
 
-    def paginas(nombre):
+    def paginas(nombre, por_defecto=0):
         m = re.search(r"^\"?%s\"?:\s+(\d+)" % re.escape(nombre), texto, re.M)
-        return int(m.group(1)) if m else 0
+        return int(m.group(1)) if m else por_defecto
 
     a_mb = pagina / 1048576
     purgable = paginas("Pages purgeable")
@@ -300,8 +390,10 @@ def interpretar_vm_stat(texto, total_bytes):
     comprimida = paginas("Pages occupied by compressor") * a_mb
     total = total_bytes / 1048576
     cache = (paginas("File-backed pages") + purgable) * a_mb
-    usada = max(0, total - cache - paginas("Pages free") * a_mb)
+    libres = paginas("Pages free", None)
+    usada = max(0, total - cache - (libres or 0) * a_mb)
     return {
+        "medida_ok": libres is not None and total > 0,
         "total_mb": round(total), "usada_mb": round(usada), "app_mb": round(app), "fija_mb": round(fija),
         "comprimida_mb": round(comprimida), "cache_mb": round(cache),
         "libre_pct": max(0, min(100, round(100 * (total - usada) / total))) if total else 100,
@@ -313,17 +405,20 @@ def interpretar_swap(texto):
     return mem_a_mb(m.group(1) + m.group(2)) if m else 0.0
 
 
-def interpretar_simuladores(texto):
+def dispositivos_de_simctl(texto):
     try:
         datos = json.loads(texto)
     except ValueError:
-        return []
-    encendidos = []
-    for lista in (datos.get("devices") or {}).values():
-        for d in lista:
-            if d.get("state") == "Booted":
-                encendidos.append({"udid": d.get("udid"), "nombre": d.get("name")})
-    return encendidos
+        return
+    if isinstance(datos, dict) and isinstance(datos.get("devices"), dict):
+        for lista in datos["devices"].values():
+            if isinstance(lista, list):
+                yield from (d for d in lista if isinstance(d, dict))
+
+
+def interpretar_simuladores(texto):
+    return [{"udid": d.get("udid"), "nombre": d.get("name")}
+            for d in dispositivos_de_simctl(texto) if d.get("state") == "Booted"]
 
 
 def ruta_de_app(comando):
@@ -331,31 +426,83 @@ def ruta_de_app(comando):
     return m.group(1) if m else None
 
 
-def nombre_corto(comando):
-    """Nombre del ejecutable (y del guion, si es `node x.js`), sin rutas ni argumentos.
+def argumentos_de(comando, ejecutable):
+    if ejecutable and comando.startswith(ejecutable):
+        resto = comando[len(ejecutable):]
+        if resto[:1].isspace():
+            return resto.lstrip()
+    palabras = comando.split(None, 1)
+    if len(palabras) == 2 and os.path.basename(palabras[0]) == os.path.basename(ejecutable):
+        return palabras[1]
+    return ""
 
-    Es lo único de un proceso que sale de la Mac hacia la API.
-    """
-    if "qemu-system" in comando and "-avd" in comando:
+
+def nombre_corto(comando, ejecutable=None):
+    """Nombre que se puede enviar a la API. ps entrega el ejecutable separado de sus argumentos."""
+    nombre = os.path.basename(ejecutable or "")
+    if not nombre:
+        return "?"
+    if nombre.startswith("qemu-system-") and "-avd" in comando.split():
         return "Emulador de Android"
-    partes = comando.split(" -", 1)[0].strip().split(" /")
-    nombre = os.path.basename(partes[0])
-    if len(partes) > 1:
-        nombre += " " + os.path.basename(partes[-1])
-    return nombre[:48] or "?"
+    if not INTERPRETE.fullmatch(nombre):
+        return nombre
+    try:
+        partes = shlex.split(argumentos_de(comando, ejecutable))
+    except ValueError:
+        return nombre
+    for i, parte in enumerate(partes):
+        if parte.startswith("-") or not parte.endswith(EXTENSIONES_DE_GUION):
+            continue
+        guion = os.path.basename(parte)
+        if any(c.isspace() for c in guion):
+            return nombre
+        # ps puede juntar dos palabras de un nombre de archivo con espacios. Si
+        # no sabemos dónde empieza su nombre, evitamos enviar solo el trozo final.
+        if (i and "/" not in parte and not partes[i - 1].startswith("-")
+                and not (nombre in ("bun", "deno") and partes[i - 1] == "run")):
+            return nombre
+        return nombre + " " + guion
+    return nombre
+
+
+def nombre_del_daemon(comando, ejecutable):
+    if os.path.basename(ejecutable) != "java":
+        return None
+    # La primera palabra tras las opciones de Java es la clase que se ejecuta.
+    # Las palabras siguientes pueden ser archivos o argumentos de otra aplicación.
+    palabras = iter(argumentos_de(comando, ejecutable).split())
+    for palabra in palabras:
+        if palabra in ("-jar", "-m", "--module", "--source"):
+            return None
+        if palabra in ("-cp", "-classpath", "--class-path", "-p", "--module-path", "--upgrade-module-path",
+                       "--add-modules", "--limit-modules", "--add-exports", "--add-opens", "--add-reads",
+                       "--patch-module", "--enable-native-access"):
+            next(palabras, None)
+        elif not palabra.startswith("-"):
+            return CLASES_DE_DAEMON.get(palabra)
+    return None
 
 
 def descendientes(procesos, raiz):
     hijos = {}
     for p in procesos.values():
         hijos.setdefault(p["ppid"], []).append(p["pid"])
-    encontrados, pendientes = [], [raiz]
+    encontrados, pendientes, vistos = [], [raiz], {raiz}
     while pendientes:
         pid = pendientes.pop()
         for h in hijos.get(pid, []):
+            if h in vistos:
+                continue
+            vistos.add(h)
             encontrados.append(h)
             pendientes.append(h)
     return encontrados
+
+
+def cpu_del_arbol(procesos, pids):
+    if all(procesos[pid].get("medido", True) for pid in pids):
+        return sum(procesos[pid]["cpu"] for pid in pids)
+    return None
 
 
 # -------------------------------------------------------------------- reglas
@@ -363,6 +510,8 @@ def descendientes(procesos, raiz):
 def hay_presion(mem, cfg):
     if mem["nivel_presion"] >= 2:
         return True
+    if not mem.get("medida_ok", True):
+        return False
     if mem["libre_pct"] < cfg["umbral_libre_pct"]:
         return True
     return mem["swap_mb"] > cfg["umbral_swap_mb"] and mem["libre_pct"] < cfg["umbral_libre_con_swap_pct"]
@@ -372,28 +521,40 @@ def regla_gradle(procesos, cfg, estado=None, ahora=0):
     """Ayudantes de Gradle y Kotlin inactivos: se apagan solos en horas; aquí, ya."""
     if not cfg["reglas"].get("gradle"):
         return []
-    if estado and (ahora - estado.get("ultima_compilacion_gradle", 0)) / 60 < cfg["gradle_min_minutos"]:
-        return []  # hubo una compilación hace poco
     if any(CLIENTE_GRADLE.search(p["comando"]) for p in procesos.values()):
+        if estado is not None:
+            estado["ultima_compilacion_gradle"] = ahora
         return []  # hay una compilación en curso
     acciones = []
     for p in procesos.values():
-        if "java" not in p["comando"]:
+        nombre = nombre_del_daemon(p["comando"], p.get("ejecutable", ""))
+        if not nombre:
             continue
-        if DEMONIO_GRADLE.search(p["comando"]):
-            nombre = "Ayudante de Gradle"
-        elif DEMONIO_KOTLIN.search(p["comando"]):
-            nombre = "Ayudante de Kotlin"
-        else:
-            continue
-        if p["minutos"] < cfg["gradle_min_minutos"] or p["cpu"] > cfg["gradle_max_cpu"]:
+        hijos = descendientes(procesos, p["pid"])
+        cpu = cpu_del_arbol(procesos, [p["pid"]] + hijos)
+        # El Worker Daemon puede seguir abierto en reposo. Solo el ejecutor de pruebas
+        # indica actividad por su presencia, incluso entre dos muestras de CPU.
+        hay_pruebas = any("Gradle Test Executor" in procesos[pid]["comando"] for pid in hijos)
+        if hay_pruebas or (cpu is not None and cpu > cfg["gradle_max_cpu"]):
+            if estado is not None:
+                estado["ultima_compilacion_gradle"] = ahora
+            return []
+        if cpu is None or p["minutos"] < cfg["gradle_min_minutos"]:
             continue
         acciones.append({
             "tipo": "terminar_pid", "pid": p["pid"], "nombre": nombre,
             "mem_mb": round(p["mem_mb"]), "origen": "regla",
             "motivo": "sin compilación en curso desde hace %d min" % p["minutos"],
         })
+    if estado and "ultima_compilacion_gradle" in estado:
+        if (ahora - estado["ultima_compilacion_gradle"]) / 60 < cfg["gradle_min_minutos"]:
+            return []  # hubo una compilación hace poco
     return acciones
+
+
+def udids_de_pruebas(comando):
+    return {m.group(1).upper() for patron in (UDID_EN_RUTA, UDID_EN_DESTINO)
+            for m in patron.finditer(comando)}
 
 
 def simuladores_con_pruebas(comandos):
@@ -403,10 +564,12 @@ def simuladores_con_pruebas(comandos):
     for comando in comandos:
         if not PRUEBAS_EN_CURSO.search(comando):
             continue
-        m = UDID_EN_RUTA.search(comando) or UDID_EN_DESTINO.search(comando)
-        if m:
-            usados.add(m.group(1).upper())
-        else:
+        conocidos = udids_de_pruebas(comando)
+        usados.update(conocidos)
+        # Cada -destination necesita su propio id; un UDID repetido en una ruta no basta.
+        destinos = DESTINO_DE_PRUEBAS.split(comando)[1:]
+        if not conocidos or any(not UDID_EN_DESTINO.search(re.split(r"\s+-", d, maxsplit=1)[0])
+                                for d in destinos):
             sin_destino = True
     return usados, sin_destino
 
@@ -418,7 +581,7 @@ def arbol_de_simulador(procesos, udid):
     if raiz is None:
         return None, 0.0, 0.0
     pids = [raiz["pid"]] + descendientes(procesos, raiz["pid"])
-    return raiz, sum(procesos[x]["cpu"] for x in pids), sum(procesos[x]["mem_mb"] for x in pids)
+    return raiz, cpu_del_arbol(procesos, pids), sum(procesos[x]["mem_mb"] for x in pids)
 
 
 def proyecto_de_simulador(procesos, udid):
@@ -429,8 +592,7 @@ def proyecto_de_simulador(procesos, udid):
         c = p["comando"]
         if not PRUEBAS_EN_CURSO.search(c):
             continue
-        m = UDID_EN_RUTA.search(c) or UDID_EN_DESTINO.search(c)
-        if not m or m.group(1).upper() != udid:
+        if udid not in udids_de_pruebas(c):
             continue
         m = PROYECTO_EN_PRUEBAS.search(c) or ESQUEMA_EN_PRUEBAS.search(c)
         if m:
@@ -462,7 +624,7 @@ def registrar_uso_simuladores(procesos, simuladores, estado, cfg, ahora, frente_
         _, cpu, _ = arbol_de_simulador(procesos, udid)
         if udid in con_pruebas:
             pruebas[udid] = ahora
-        if udid not in uso or frente_simulador or udid in con_pruebas or cpu > cfg["simulador_max_cpu"]:
+        if udid not in uso or frente_simulador or udid in con_pruebas or (cpu is not None and cpu > cfg["simulador_max_cpu"]):
             uso[udid] = ahora
         datos = info.setdefault(udid, {})
         if sim.get("nombre"):
@@ -505,7 +667,7 @@ def regla_simulador(procesos, simuladores, estado, cfg, ahora, presion=True):
         if (ahora - ultima_prueba.get(udid, 0)) / 60 < cfg["simulador_minutos_sin_pruebas"]:
             continue  # tuvo pruebas hace poco
         raiz, cpu, mem = arbol_de_simulador(procesos, udid)
-        if raiz is None or raiz["minutos"] < limite or cpu > cfg["simulador_max_cpu"]:
+        if raiz is None or cpu is None or raiz["minutos"] < limite or cpu > cfg["simulador_max_cpu"]:
             continue
         ultimo = uso.get(udid)
         sin_uso = (ahora - ultimo) / 60 if ultimo is not None else raiz["minutos"]
@@ -606,11 +768,13 @@ def armar_candidatos(procesos, apps, estado, cfg, ahora, ya_atendidos=()):
             continue
         referencia = ultimo_frente.get(app["bundle"]) or visto_desde.get(app["bundle"]) or ahora
         principal = procesos.get(app["pid"])
+        edad = int(principal["minutos"]) if principal else None
+        sin_usar = int(max(0, ahora - referencia) / 60)
         candidatos.append({
             "tipo": "app", "nombre": app["nombre"], "bundle": app["bundle"], "pid": app["pid"],
             "memoria_mb": round(mem), "cpu_pct": round(sum(p["cpu"] for p in suyos), 1),
-            "minutos_sin_usar": int(max(0, ahora - referencia) / 60),
-            "minutos_abierta": int(principal["minutos"]) if principal else None,
+            "minutos_sin_usar": min(sin_usar, edad) if edad is not None else None,
+            "minutos_abierta": edad,
         })
 
     for p in procesos.values():
@@ -621,7 +785,7 @@ def armar_candidatos(procesos, apps, estado, cfg, ahora, ya_atendidos=()):
         if p["comando"].startswith(RUTAS_DEL_SISTEMA) or DE_CLAUDE.search(p["comando"]):
             continue
         candidatos.append({
-            "tipo": "proceso", "nombre": nombre_corto(p["comando"]), "bundle": None, "pid": p["pid"],
+            "tipo": "proceso", "nombre": nombre_corto(p["comando"], p.get("ejecutable", "")), "bundle": None, "pid": p["pid"],
             "memoria_mb": round(p["mem_mb"]), "cpu_pct": round(p["cpu"], 1),
             "minutos_sin_usar": None, "minutos_abierta": int(p["minutos"]),
         })
@@ -637,8 +801,8 @@ def contexto_para_claude(procesos, apps, mem, inactividad_min=None):
     chats = [p for p in procesos.values() if CHAT_DE_CLAUDE.search(p["comando"]) and p["mem_mb"] >= 100]
     frente = next((a["nombre"] for a in apps if a["al_frente"]), None)
     return {
-        "memoria_disponible_pct": mem["libre_pct"],
-        "memoria_usada_mb": mem.get("usada_mb"),
+        "memoria_disponible_pct": mem["libre_pct"] if mem.get("medida_ok", True) else None,
+        "memoria_usada_mb": mem.get("usada_mb") if mem.get("medida_ok", True) else None,
         "memoria_total_mb": mem.get("total_mb"),
         # Suma de lo que piden todos los programas. Supera la RAM porque macOS comprime y usa disco.
         "memoria_pedida_por_todos_mb": round(sum(p["mem_mb"] for p in procesos.values())),
@@ -829,9 +993,11 @@ def respaldo_sin_claude(candidatos, cfg):
 class Sistema:
     """Todo lo que toca la Mac de verdad. Las pruebas usan uno de mentira."""
 
-    def correr(self, args, timeout=25):
+    def correr(self, args, timeout=25, exigir_exito=False):
         try:
             r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+            if exigir_exito and r.returncode != 0:
+                return ""
             return r.stdout
         except (OSError, subprocess.SubprocessError):
             return ""
@@ -848,7 +1014,7 @@ class Sistema:
                 return int(self.correr(["/usr/sbin/sysctl", "-n", nombre]).strip())
             except ValueError:
                 return por_defecto
-        mem = interpretar_vm_stat(self.correr(["/usr/bin/vm_stat"]), numero("hw.memsize", 0))
+        mem = interpretar_vm_stat(self.correr(["/usr/bin/vm_stat"], exigir_exito=True), numero("hw.memsize", 0))
         mem["nivel_presion"] = numero("kern.memorystatus_vm_pressure_level", 1)
         mem["swap_mb"] = interpretar_swap(self.correr(["/usr/sbin/sysctl", "-n", "vm.swapusage"]))
         return mem
@@ -862,12 +1028,17 @@ class Sistema:
     def procesos(self, con_cpu=True):
         """Con `con_cpu` toma dos muestras (la CPU sale bien); sin él, una sola y rápida."""
         procesos = interpretar_ps(self.correr(["/bin/ps", "-axo", "pid=,ppid=,etime=,command="]))
+        for linea in self.correr(["/bin/ps", "-axo", "pid=,comm="]).splitlines():
+            partes = linea.split(None, 1)
+            if len(partes) == 2 and partes[0].isdigit() and int(partes[0]) in procesos:
+                procesos[int(partes[0])]["ejecutable"] = partes[1]
         muestras = ["-l", "2", "-s", "2"] if con_cpu else ["-l", "1"]
         medidas = interpretar_top(self.correr(
             ["/usr/bin/top"] + muestras + ["-stats", "pid,mem,cpu"], timeout=40))
-        for pid, (mem, cpu) in medidas.items():
-            if pid in procesos:
-                procesos[pid]["mem_mb"], procesos[pid]["cpu"] = mem, cpu
+        for pid, p in procesos.items():
+            p["medido"] = pid in medidas
+            if p["medido"]:
+                p["mem_mb"], p["cpu"] = medidas[pid]
         return procesos
 
     def procesos_ligeros(self):
@@ -905,7 +1076,8 @@ class Sistema:
     def terminar_pid(self, pid):
         # Vuelve a mirar qué es ese proceso justo antes de detenerlo.
         comando = self.correr(["/bin/ps", "-p", str(pid), "-o", "command="])
-        if not (DEMONIO_GRADLE.search(comando) or DEMONIO_KOTLIN.search(comando)):
+        ejecutable = self.correr(["/bin/ps", "-p", str(pid), "-o", "comm="]).strip()
+        if not nombre_del_daemon(comando, ejecutable):
             return False
         try:
             os.kill(pid, signal.SIGTERM)
@@ -927,7 +1099,9 @@ class Sistema:
 
     def apagar_simulador(self, udid):
         self.correr(["/usr/bin/xcrun", "simctl", "shutdown", udid], timeout=40)
-        return not any(s["udid"] == udid for s in self.simuladores())
+        salida = self.correr(["/usr/bin/xcrun", "simctl", "list", "devices", "-j"], timeout=30)
+        return any(d.get("state") == "Shutdown" and str(d.get("udid")).upper() == udid.upper()
+                   for d in dispositivos_de_simctl(salida))
 
     # --- disco de los simuladores apagados
 
@@ -950,6 +1124,14 @@ class Sistema:
                 return plistlib.load(f), ruta.stat().st_mtime
         except Exception:   # archivo ausente, a medio escribir o ilegible: no se toca
             return None, 0.0
+
+    def datos_de_apagado(self, carpeta, encendidos):
+        if carpeta.is_symlink() or carpeta.name.upper() in encendidos:
+            return None, 0.0
+        datos, cambio = self.plist_de_simulador(carpeta)
+        if not isinstance(datos, dict) or datos.get("state") != SIMULADOR_APAGADO or datos.get("isDeleted"):
+            return None, 0.0
+        return datos, cambio
 
     def basura_de(self, carpeta):
         """Las carpetas de BASURA_DE_SIMULADOR que existen de verdad dentro de un simulador.
@@ -981,10 +1163,8 @@ class Sistema:
         except OSError:
             return salida
         for carpeta in carpetas:
-            datos, cambio = self.plist_de_simulador(carpeta)
-            if not datos or datos.get("state") != SIMULADOR_APAGADO or datos.get("isDeleted"):
-                continue
-            if carpeta.name.upper() in encendidos:
+            datos, cambio = self.datos_de_apagado(carpeta, encendidos)
+            if not datos:
                 continue
             minutos = (ahora - cambio) / 60
             if minutos < min_minutos:
@@ -999,13 +1179,16 @@ class Sistema:
         if not UDID_SOLO.fullmatch(str(udid)):
             return 0.0
         carpeta = CARPETA_SIMULADORES / str(udid)
-        # Vuelve a mirar, justo antes de borrar, que siga apagado.
-        datos, _ = self.plist_de_simulador(carpeta)
-        if not datos or datos.get("state") != SIMULADOR_APAGADO or str(udid).upper() in self.udids_encendidos():
+        datos, _ = self.datos_de_apagado(carpeta, self.udids_encendidos())
+        if not datos:
             return 0.0
         liberado = 0.0
         for ruta in self.basura_de(carpeta):
             antes = self.tam_carpeta_mb(ruta)
+            # Medir puede tardar. Antes de cada borrado comprueba el estado actual.
+            datos, _ = self.datos_de_apagado(carpeta, self.udids_encendidos())
+            if not datos or cargar_json(RUTA_PAUSA, {}).get("hasta", 0) > self.ahora():
+                break
             shutil.rmtree(ruta, ignore_errors=True)
             liberado += max(0.0, antes - (self.tam_carpeta_mb(ruta) if ruta.exists() else 0.0))
         return liberado
@@ -1173,6 +1356,16 @@ def ciclo(sis, cfg, estado, simular=False, forzar=False, permitir_consulta=True,
                 avisados[clave] = ahora
             informe["avisos"].append(accion)
         else:
+            if not simular:
+                actual = next((a for a in sis.apps() if a["pid"] == accion["pid"]
+                               and a["bundle"] == accion["bundle"]), None)
+                if not actual or actual["al_frente"]:
+                    motivo = "la estabas usando" if actual else "se cerró o se volvió a abrir mientras tanto"
+                    nota = "No cerré %s: %s." % (accion["nombre"], motivo)
+                    informe["notas"].append(nota)
+                    sis.anotar("[claude] " + nota)
+                    estado["ultimo_frente"][accion["bundle"]] = sis.ahora()
+                    continue
             accion["hecho"] = ejecutar(sis, accion, simular)
             informe["acciones"].append(accion)
     return informe
@@ -1183,9 +1376,13 @@ def revision_de_disco(sis, cfg, estado, simular=False):
     `disco`, que alguien pidió a mano. Las protecciones valen igual. Devuelve un informe
     como el de `ciclo`."""
     ahora = sis.ahora()
-    mem = sis.memoria()
     informe = {"simulacion": simular, "revisado": False, "acciones": [], "avisos": [], "consulta": None,
-               "notas": [], "memoria": mem, "presion": hay_presion(mem, cfg)}
+               "notas": [], "memoria": None, "presion": None}
+    if estado.get("pausado_hasta", 0) > ahora:
+        informe["notas"].append("el vigilante está en pausa")
+        return informe
+    informe["memoria"] = sis.memoria()
+    informe["presion"] = hay_presion(informe["memoria"], cfg)
     actividad = sis.actividad_de_desarrollo()
     con_pruebas, sin_destino = simuladores_con_pruebas(actividad.get("comandos_pruebas") or [])
     if actividad["pruebas_ios"] and (sin_destino or not con_pruebas):
@@ -1226,6 +1423,8 @@ def imprimir_disco(informe, cfg):
 
 
 def describir(accion):
+    if accion["tipo"] == "apagar_simulador" and not accion.get("hecho", True):
+        return "No pude confirmar que se apagara el simulador %s." % accion["nombre"].removeprefix("Simulador ")
     if accion["tipo"] == "limpiar_simulador":
         verbo = "Limpié el disco de" if accion.get("hecho", True) else "No pude limpiar el disco de"
         return "%s %s (%s): %s" % (verbo, accion["nombre"], tam(accion["disco_mb"]), accion["motivo"])
@@ -1252,8 +1451,8 @@ def informar(sis, cfg, informe, estado):
     nada = informe["revisado"] and not informe["acciones"] and not informe["avisos"] and not consulta
     if nada and sis.ahora() - estado.get("ultimo_registro_sin_nada", 0) >= 1800:
         estado["ultimo_registro_sin_nada"] = sis.ahora()
-        sis.anotar("Poca memoria (%d %% disponible) y nada seguro que cerrar: lo que ocupa está en uso o protegido."
-                   % mem["libre_pct"])
+        detalle = " (%d %% disponible)" % mem["libre_pct"] if mem.get("medida_ok", True) else ""
+        sis.anotar("Poca memoria%s y nada seguro que cerrar: lo que ocupa está en uso o protegido." % detalle)
     if not cfg["notificaciones"]:
         return
     # El disco se cuenta aparte de la memoria, y si no se pudo limpiar basta con el registro.
@@ -1273,8 +1472,11 @@ def informar(sis, cfg, informe, estado):
         sis.notificar("Aligera: %s ocupa %d MB" % (aviso["nombre"], aviso["mem_mb"]),
                       aviso["motivo"] or "Lleva rato sin usarse; ciérralo si no lo necesitas.")
     for f in fallidas:
-        sis.notificar("Aligera: %s sigue abierto" % f["nombre"],
-                      "Le pedí cerrarse y no lo hizo; puede estar preguntando si guardas los cambios.")
+        if f["tipo"] == "apagar_simulador":
+            sis.notificar("Aligera", describir(f))
+        else:
+            sis.notificar("Aligera: %s sigue abierto" % f["nombre"],
+                          "Le pedí cerrarse y no lo hizo; puede estar preguntando si guardas los cambios.")
 
 
 # --------------------------------------------------------- datos del panel
@@ -1343,14 +1545,14 @@ def lo_que_ocupa(procesos, apps, estado, cfg, ahora, cuantos=6):
             grupo, nota = "Chats de Claude Code", "abiertos"
         elif "qemu-system" in c and "-avd" in c:
             grupo, nota = "Emulador de Android", "encendido"
-        elif "java" in c and (DEMONIO_GRADLE.search(c) or DEMONIO_KOTLIN.search(c)):
+        elif nombre_del_daemon(c, p.get("ejecutable", "")):
             grupo, nota = "Ayudantes de Gradle", "en segundo plano"
         elif PRUEBAS_EN_CURSO.search(c):
             grupo, nota = "Pruebas de Xcode", "en curso"
         elif c.startswith(RUTAS_DEL_SISTEMA) or DE_CLAUDE.search(c) or p["mem_mb"] < 300:
             continue
         else:
-            grupo, nota = nombre_corto(c), "en segundo plano"
+            grupo, nota = nombre_corto(c, p.get("ejecutable", "")), "en segundo plano"
         g = grupos.setdefault(grupo, {"nombre": grupo, "mb": 0.0, "nota": nota, "n": 0})
         g["mb"] += p["mem_mb"]
         g["n"] += 1 if (grupo != "Chats de Claude Code" or p["mem_mb"] >= 100) else 0
@@ -1447,17 +1649,20 @@ def resumen_amigable(informe):
         elif a.get("hecho"):
             verbo = {"terminar_pid": "Detuve", "apagar_simulador": "Apagué", "cerrar_app": "Cerré"}[a["tipo"]]
             lineas.append({"tipo": "ok", "texto": "%s %s (%s)" % (verbo, a["nombre"], tam(a["mem_mb"]))})
+        elif a["tipo"] == "apagar_simulador":
+            lineas.append({"tipo": "aviso", "texto": describir(a)})
         else:
             lineas.append({"tipo": "aviso", "texto": "Le pedí cerrarse a %s y sigue abierto; puede estar preguntando si guardas los cambios." % a["nombre"]})
     for a in informe["avisos"]:
         lineas.append({"tipo": "aviso", "texto": "%s ocupa %s. %s" % (a["nombre"], tam(a["mem_mb"]), a["motivo"])})
+    lineas.extend({"tipo": "info", "texto": nota} for nota in informe.get("notas", []))
+    if not lineas:
+        lineas.append({"tipo": "info", "texto": "No encontré nada seguro que cerrar: lo que ocupa memoria está en uso o protegido."})
     consulta = informe.get("consulta")
     if consulta and consulta.get("error"):
         lineas.append({"tipo": "error", "texto": "No pude consultar a Claude: %s." % consulta["error"]})
     elif consulta and consulta.get("resumen"):
         lineas.append({"tipo": "claude", "texto": "Claude: %s" % consulta["resumen"]})
-    if not informe["acciones"] and not informe["avisos"]:
-        lineas.insert(0, {"tipo": "info", "texto": "No encontré nada seguro que cerrar: lo que ocupa memoria está en uso o protegido."})
     liberado = 0 if simulado else sum(a["mem_mb"] for a in informe["acciones"] if a.get("hecho"))
     disco = 0 if simulado else sum(a.get("disco_mb", 0) for a in informe["acciones"] if a.get("hecho"))
     return {"lineas": lineas, "liberado_mb": liberado, "disco_mb": disco}
@@ -1467,8 +1672,9 @@ def resumen_amigable(informe):
 
 def imprimir_informe(informe, cfg):
     mem = informe["memoria"]
-    print("Memoria disponible: %d %%   swap: %d MB   nivel de macOS: %d   -> %s"
-          % (mem["libre_pct"], mem["swap_mb"], mem["nivel_presion"],
+    disponible = "%d %%" % mem["libre_pct"] if mem.get("medida_ok", True) else "sin medir"
+    print("Memoria disponible: %s   swap: %d MB   nivel de macOS: %d   -> %s"
+          % (disponible, mem["swap_mb"], mem["nivel_presion"],
              "HAY PRESIÓN" if informe["presion"] else "sin presión"))
     for nota in informe["notas"]:
         print("Nota: %s" % nota)
@@ -1499,9 +1705,29 @@ def imprimir_informe(informe, cfg):
         print("  Aviso: %s (%d MB): %s" % (aviso["nombre"], aviso["mem_mb"], aviso["motivo"]))
 
 
+def modo_de_disco(args):
+    """Distingue las subórdenes del análisis y las dos formas de limpiar simuladores."""
+    if not args:
+        return "limpiar"
+    if args == ["--simular"]:
+        return "simular"
+    if args[0] in ("analizar", "informe", "aplicar", "ajustes", "ajuste", "carpeta"):
+        return "suborden"
+    return None
+
+
 def principal(argv):
     orden = argv[1] if len(argv) > 1 else "estado"
+    if orden == "disco":
+        modo_disco = modo_de_disco(argv[2:])
+        if modo_disco is None:
+            print("Uso: disco [--simular] | disco analizar|informe|aplicar|ajustes|ajuste|carpeta …")
+            return 2
     cfg = cargar_config()
+    error = cfg.get("_error_config")
+    if error and (orden in ("liberar", "estado", "revisar", "interruptor")
+                  or (orden == "disco" and argv[2:3] != ["informe"])):
+        return avisar_config_danada(orden, argv[2:], error)
     estado = cargar_json(RUTA_ESTADO, {})
     estado["pausado_hasta"] = cargar_json(RUTA_PAUSA, {}).get("hasta", 0)
     sis = Sistema()
@@ -1511,6 +1737,20 @@ def principal(argv):
 
     if orden == "tick":  # lo que ejecuta macOS cada minuto
         try:
+            if error:
+                if estado.get("ultimo_error_config") != error:
+                    sis.anotar(mensaje_de_config(error))
+                    estado["ultimo_error_config"] = error
+                registrar_frente(sis.apps(), estado, sis.ahora())
+                guardar_estado()
+                return 0
+            if estado.pop("ultimo_error_config", None):
+                # Mientras los ajustes estaban dañados pudimos perdernos pruebas o compilaciones.
+                ahora = sis.ahora()
+                estado["ultima_prueba_ios"] = ahora
+                estado["ultima_compilacion_gradle"] = ahora
+                # El ciclo registra cada simulador encendido como recién visto.
+                estado.pop("sim_ultimo_uso", None)
             informe = ciclo(sis, cfg, estado)
             informar(sis, cfg, informe, estado)
         except Exception as e:  # que un fallo quede anotado en una línea, no en silencio
@@ -1548,6 +1788,7 @@ def principal(argv):
         except OSError:
             registro = ""
         print(json.dumps({
+            "error_config": cfg.get("_error_config"),
             "libre_pct": mem["libre_pct"], "swap_mb": round(mem["swap_mb"]), "nivel": mem["nivel_presion"],
             "total_gb": round(sis.total_gb(), 1), "presion": hay_presion(mem, cfg), "memoria": mem,
             "credencial": hay_credencial(), "consulta": cfg["claude"]["activo"],
@@ -1573,12 +1814,12 @@ def principal(argv):
             guardar_json(RUTA_ESTADO, fresco)
         print(json.dumps(resumen_amigable(informe), ensure_ascii=False))
         return 0
-    if orden == "disco" and len(argv) > 2 and argv[2] in ("analizar", "informe", "aplicar", "ajustes", "ajuste", "carpeta"):
+    if orden == "disco" and modo_disco == "suborden":
         # El análisis del disco vive en disco.py y solo se carga aquí: la revisión de cada minuto no lo toca.
         import disco
         return disco.principal(argv[2:], cfg, sis.anotar)
     if orden == "disco":  # limpiar ya el disco de los simuladores apagados; con --simular solo dice qué haría
-        simular = "--simular" in argv
+        simular = modo_disco == "simular"
         informe = revision_de_disco(sis, cfg, estado, simular=simular)
         if not simular:
             informar(sis, cfg, informe, estado)
@@ -1594,6 +1835,10 @@ def principal(argv):
         return 0
     if orden == "interruptor":
         # vigilante.py interruptor claude|cierre|avisos|simuladores|disco [si|no]: lo usan el icono y el comando.
+        try:
+            propio = leer_ajustes_propios(RUTA_CONFIG)
+        except ValueError as e:
+            return avisar_config_danada(orden, argv[2:], e)
         donde = {"claude": ("claude", "activo"), "cierre": ("claude", "puede_cerrar_apps"),
                  "avisos": (None, "notificaciones"),
                  "simuladores": (None, "simulador_sin_presion"),
@@ -1603,7 +1848,6 @@ def principal(argv):
             return 2
         seccion, clave = donde
         if len(argv) > 3:
-            propio = cargar_json(RUTA_CONFIG, {})
             destino = propio.setdefault(seccion, {}) if seccion else propio
             destino[clave] = argv[3].lower() in ("si", "sí", "on", "1", "true")
             guardar_json(RUTA_CONFIG, propio)
