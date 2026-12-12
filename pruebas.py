@@ -1238,7 +1238,8 @@ DIA = 86400.0
 
 def git_de_prueba(carpeta, *args, dias=None):
     """git para armar los casos: sin los ajustes de quien corre las pruebas y con fecha a elección."""
-    entorno = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+    entorno = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    entorno.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
                    GIT_AUTHOR_NAME="Prueba", GIT_AUTHOR_EMAIL="prueba@example.com",
                    GIT_COMMITTER_NAME="Prueba", GIT_COMMITTER_EMAIL="prueba@example.com")
     if dias is not None:
@@ -2110,10 +2111,10 @@ class DiscoChatsDescargasAppsYCaches(CasoDeDisco):
         (self.casa / ".gradle" / "gradle.properties").write_text("ajuste=1\n")
         por = {h["titulo"]: h for h in self.hallazgos(dk.analizar_caches)}
         self.assertEqual((por["Caché de herramientas"]["accion"], por["Caché de Gradle"]["accion"]), ("papelera", "borrar"))
-        varias = dict(por["Caché de herramientas"], accion="borrar")          # aunque el informe diga otra cosa, va a la Papelera
+        varias = por["Caché de herramientas"]
         r = dk.aplicar(self.d, self.cfg(), {"hallazgos": [varias]}, [varias["id"]])
         self.assertEqual(r["lineas"][0]["texto"], "Llevé a la Papelera la caché de herramientas (0 MB).")
-        self.assertTrue((self.casa / ".Trash" / "Cache de herramientas" / "modelos" / "dato").exists())
+        self.assertEqual((self.casa / ".Trash" / "Cache de herramientas" / "modelos" / "dato").read_text(), "x")
         self.assertFalse((self.casa / ".cache").exists())
         gradle = por["Caché de Gradle"]
         self.d.gradle_abierto = True
@@ -2436,6 +2437,594 @@ class DiscoInformeYOrdenes(CasoDeDisco):
         self.assertEqual(dk.remoto_legible("/Users/x/copias/app.git"), "")
         self.assertTrue(dk.sin_valor("node_modules/") and dk.sin_valor("ios/build/") and dk.sin_valor("App.xcodeproj/xcuserdata/"))
         self.assertFalse(dk.sin_valor(".env") or dk.sin_valor("datos/local.sqlite"))
+
+
+class DiscoSeguridadGit(CasoDeDisco):
+    def test_cualquier_fallo_al_leer_git_deja_el_proyecto_en_cuidado(self):
+        from unittest.mock import patch
+
+        ruta = self.proyecto()
+        git = self.d.git
+        consultas = [("rev-parse", "--git-dir"), ("status",), ("rev-parse", "--verify"),
+                     ("rev-parse", "--abbrev-ref"), ("for-each-ref",), ("stash",), ("worktree",),
+                     ("rev-list",), ("remote",), ("remote", "get-url"), ("log",), ("rev-parse", "--git-path")]
+        for consulta in consultas:
+            def con_fallo(carpeta, *args, **opciones):
+                if args[:len(consulta)] == consulta:
+                    return 128, ""
+                return git(carpeta, *args, **opciones)
+
+            with self.subTest(consulta=consulta), patch.object(self.d, "git", side_effect=con_fallo):
+                h = self.uno(self.hallazgos(dk.analizar_proyectos, comprobar_en_linea=False), "proyecto")
+                self.assertEqual((h["clase"], h["accion"]), ("cuidado", None))
+                self.assertIn("no pude leer su estado con git", h["consejo"])
+                self.assertTrue(ruta.exists())
+
+    def test_revisa_el_estado_local_despues_de_preguntar_al_remoto(self):
+        from unittest.mock import patch
+
+        for cambio in ("archivo", "rama", "stash", "fecha"):
+            with self.subTest(cambio=cambio), patch.object(time, "time", return_value=time.time()):
+                ruta = self.proyecto(cambio)
+                h = dk.hallazgo("proyecto", str(ruta), cambio, "", 1, "contigo", "", accion="papelera", ruta=ruta)
+                comprobar = dk.comprobar_en_linea
+
+                def mientras_se_comprueba(d, estado):
+                    confirmado = comprobar(d, estado)
+                    self.assertIs(confirmado, True)
+                    if cambio == "fecha":
+                        envejecer(ruta / "codigo.swift", 50)      # sigue siendo viejo, pero ya cambió
+                    else:
+                        if cambio == "rama":
+                            git_de_prueba(ruta, "branch", "respaldo")
+                        else:
+                            (ruta / "codigo.swift").write_text("un cambio sin guardar\n")
+                            if cambio == "stash":
+                                git_de_prueba(ruta, "stash", "-q")
+                        envejecer(ruta, 60)                      # la misma fecha que antes de preguntar
+                    return confirmado
+
+                with patch.object(dk, "comprobar_en_linea", side_effect=mientras_se_comprueba):
+                    r = dk.aplicar(self.d, self.cfg(), {"hallazgos": [h]}, [h["id"]])
+                self.assertEqual(r["lineas"][0]["tipo"], "aviso")
+                self.assertTrue(ruta.exists())
+
+    def test_submodulos_e_indicaciones_de_lfs_pasan_a_cuidado(self):
+        ruta = self.proyecto()
+        (ruta / ".git" / "info" / "exclude").write_text(".gitmodules\n.gitattributes\n")
+        for senal in (".gitmodules", ".git/modules", ".gitattributes"):
+            with self.subTest(senal=senal):
+                marca = ruta / senal
+                if senal == ".git/modules":
+                    marca.mkdir()
+                else:
+                    marca.write_text("*.grande filter=lfs diff=lfs merge=lfs -text\n" if senal == ".gitattributes" else "")
+                envejecer(ruta, 60)
+                h = self.uno(self.hallazgos(dk.analizar_proyectos), "proyecto")
+                if marca.is_dir():
+                    marca.rmdir()
+                else:
+                    marca.unlink()
+                self.assertEqual((h["clase"], h["accion"]), ("cuidado", None))
+                self.assertIn("tiene submódulos o archivos LFS, y no compruebo que estén subidos", h["consejo"])
+
+    def test_los_objetos_lfs_del_principal_protegen_sus_carpetas_de_trabajo(self):
+        principal = self.proyecto()
+        copia = principal.parent / "Copia"
+        git_de_prueba(principal, "worktree", "add", "-q", "-b", "copia", str(copia))
+        (principal / ".git" / "lfs" / "objects").mkdir(parents=True)
+        envejecer(principal, 60)
+        envejecer(copia, 60)
+        por_ruta = {h["ruta"]: h for h in self.hallazgos(dk.analizar_proyectos) if h["tipo"] == "proyecto"}
+        for ruta in (principal, copia):
+            with self.subTest(ruta=ruta.name):
+                h = por_ruta[str(ruta)]
+                self.assertEqual((h["clase"], h["accion"]), ("cuidado", None))
+                self.assertIn("tiene submódulos o archivos LFS, y no compruebo que estén subidos", h["consejo"])
+
+    def test_los_proyectos_recientes_con_submodulos_lfs_o_remoto_local_siguen_en_uso(self):
+        from unittest.mock import patch
+        local = self.proyecto("Local", dias=1)
+        submodulos = self.proyecto("Submodulos", dias=1, remoto=False)
+        (submodulos / ".gitmodules").touch()
+        lfs = self.proyecto("LFS", dias=1, remoto=False)
+        (lfs / ".gitattributes").write_text("*.grande filter=lfs\n")
+        self.d.remotos_son_internet = False
+        por_ruta = {h["ruta"]: h for h in self.hallazgos(dk.analizar_proyectos) if h["tipo"] == "proyecto"}
+        for ruta in (local, submodulos, lfs):
+            with self.subTest(ruta=ruta.name):
+                h = por_ruta[str(ruta)]
+                self.assertEqual((h["clase"], h["accion"]), ("activo", None))
+                self.assertIn("En uso", h["consejo"])
+        with patch.object(self.d, "git", return_value=(128, "")):
+            estado = dk.estado_de_proyecto(self.d, local)
+        clase, consejo = dk.juzgar_proyecto(self.d, self.ajustes(), estado)
+        self.assertEqual(clase, "cuidado")
+        self.assertIn("no pude leer su estado con git", consejo)
+
+    def test_solo_cuentan_los_remotos_con_esquema_o_de_forma_scp(self):
+        ruta = self.proyecto()
+        self.d.remotos_son_internet = False
+        for url in ("respaldo.git", ".git/respaldo.git", "carpeta/copia:vieja", "/copias/respaldo.git",
+                    "file:///copias/finanzas", "FILE:///copias/finanzas", "transporte::dirección"):
+            with self.subTest(url=url):
+                git_de_prueba(ruta, "remote", "set-url", "origin", url)
+                h = self.uno(self.hallazgos(dk.analizar_proyectos, comprobar_en_linea=False), "proyecto")
+                self.assertEqual((h["clase"], h["accion"]), ("cuidado", None))
+                self.assertIn("otra carpeta de esta misma Mac", h["consejo"])
+        for url in ("https://example.com/copia", "git+ssh://equipo/copia", "git@equipo:repos/copia", "equipo:copia"):
+            with self.subTest(url=url):
+                self.assertTrue(self.d.remoto_en_internet(url))
+
+    def test_no_poda_otra_carpeta_de_trabajo_ausente(self):
+        principal = self.proyecto()
+        mover = self.casa / "Developer" / "Mover"
+        ausente = self.raiz / "Disco externo" / "Otro"
+        for ruta in (mover, ausente):
+            git_de_prueba(principal, "worktree", "add", "-q", "-b", ruta.name, str(ruta))
+        ausente.rename(self.raiz / "desconectado")
+        envejecer(principal, 60)          # ahí vive también el índice de la carpeta «Mover»
+        envejecer(mover, 60)
+        h = next(h for h in self.hallazgos(dk.analizar_proyectos) if h["ruta"] == str(mover))
+        r = dk.aplicar(self.d, self.cfg(), {"hallazgos": [h]}, [h["id"]])
+        self.assertEqual(r["lineas"][0]["tipo"], "ok", r)
+        self.assertFalse(mover.exists())
+        self.assertIn(str(ausente), git_de_prueba(principal, "worktree", "list", "--porcelain"))
+
+    def test_una_carpeta_de_trabajo_bloqueada_depende_del_principal_aunque_falte(self):
+        principal = self.proyecto()
+        ausente = self.raiz / "Otra"
+        git_de_prueba(principal, "worktree", "add", "-q", "-b", "otra", str(ausente))
+        git_de_prueba(principal, "worktree", "lock", "--reason", "disco externo", str(ausente))
+        ausente.rename(self.raiz / "desconectado")
+        h = self.uno(self.hallazgos(dk.analizar_proyectos), "proyecto")
+        self.assertEqual((h["clase"], h["accion"]), ("cuidado", None))
+        self.assertIn("1 carpeta de trabajo depende de ella", h["consejo"])
+
+    def test_git_solo_hereda_el_entorno_que_corresponde(self):
+        from unittest.mock import patch
+
+        redirigen = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+                     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES")
+        ajeno = {clave: "otra copia" for clave in redirigen}
+        ajeno.update(GIT_SSH_COMMAND="ssh de prueba", GIT_ASKPASS="lector de prueba", GIT_TRACE="otra señal")
+        with patch.dict(os.environ, ajeno), patch.object(subprocess, "run") as ejecutar:
+            ejecutar.return_value = subprocess.CompletedProcess([], 0, b"", b"")
+            self.d.git(self.raiz, "status")
+            entorno = ejecutar.call_args.kwargs["env"]
+            self.assertTrue(set(redirigen).isdisjoint(entorno))
+            for clave in ("GIT_SSH_COMMAND", "GIT_ASKPASS", "GIT_TRACE"):
+                self.assertEqual(entorno[clave], ajeno[clave])
+            git_de_prueba(self.raiz, "status")
+            self.assertTrue(set(ajeno).isdisjoint(ejecutar.call_args.kwargs["env"]))
+
+    def test_la_consulta_y_la_descarga_del_remoto_usan_ssh_sin_preguntas(self):
+        from unittest.mock import patch
+
+        ruta = self.proyecto()
+        estado = dk.estado_de_proyecto(self.d, ruta)
+        otra = self.raiz / "otra-copia"
+        git_de_prueba(self.raiz, "clone", "-q", estado["url"], str(otra))
+        git_de_prueba(otra, "commit", "-q", "--allow-empty", "-m", "nuevo en el remoto de prueba")
+        git_de_prueba(otra, "push", "-q", "origin", "main")
+
+        # El remoto está en una carpeta temporal. La copia local desconoce su nuevo commit y necesita fetch.
+        with patch.dict(os.environ, {"GIT_SSH_COMMAND": "ssh -o BatchMode=no"}), \
+                patch.object(subprocess, "run", wraps=subprocess.run) as ejecutar:
+            self.assertTrue(dk.comprobar_en_linea(self.d, estado))
+        for orden in ("ls-remote", "fetch"):
+            with self.subTest(orden=orden):
+                comandos = [llamada.kwargs["env"]["GIT_SSH_COMMAND"] for llamada in ejecutar.call_args_list
+                            if orden in llamada.args[0]]
+                self.assertEqual(comandos, ["ssh -o BatchMode=yes -o ConnectTimeout=8"])
+
+
+class DiscoOrdenesDeBorrado(CasoDeDisco):
+    def correr(self, *args):
+        import contextlib
+        import io
+        salida = io.StringIO()
+        with contextlib.redirect_stdout(salida):
+            codigo = dk.principal(args, self.cfg(), d=self.d)
+        return codigo, salida.getvalue()
+
+    def preparar_informe(self):
+        ruta = self.casa / "Library" / "Developer" / "Xcode" / "DerivedData" / "Vieja"
+        ruta.mkdir(parents=True)
+        envejecer(ruta, 80)
+        h = self.uno(self.hallazgos(dk.analizar_xcode), "derived")
+        dk.guardar_json(self.d.ruta_informe, {"cuando": 100.125, "hallazgos": [h]})
+        return ruta
+
+    def test_simular_se_rechaza_antes_de_leer_el_informe_o_borrar(self):
+        from unittest.mock import patch
+        ruta = self.preparar_informe()
+        with patch.object(self.d, "borrar", wraps=self.d.borrar) as borrados, \
+                patch.object(dk, "cargar_json", wraps=dk.cargar_json) as lecturas:
+            codigo, texto = self.correr("aplicar", "seguro", "--simular")
+        self.assertEqual((codigo, lecturas.call_count, borrados.call_count, ruta.exists()), (2, 0, 0, True))
+        self.assertIn("Uso:", texto)
+
+    def test_solo_acepta_los_argumentos_de_cada_orden(self):
+        from unittest.mock import patch
+        casos = (("desconocida",), ("informe", "--simular"), ("informe", "seguro"),
+                 ("analizar", "--todo"), ("analizar", "archivo"), ("analizar", "--analisis", "1"),
+                 ("aplicar", "seguro", "--todo"), ("aplicar", "seguro", "--analisis"),
+                 ("aplicar", "seguro", "--analisis", "--json"), ("aplicar", "seguro", "cache:a"),
+                 ("aplicar", "cualquier-cosa"), ("ajuste", "dias_app", "40", "--simular"))
+        with patch.object(dk, "cargar_json", side_effect=AssertionError("se intentó leer del disco")):
+            for args in casos:
+                with self.subTest(args=args):
+                    codigo, texto = self.correr(*args)
+                    self.assertEqual(codigo, 2)
+                    self.assertIn("Uso:", texto)
+
+    def test_el_si_caducado_o_invalido_conserva_los_archivos_y_el_informe(self):
+        ruta = self.preparar_informe()
+        inicial = self.d.ruta_informe.read_bytes()
+        error = {"lineas": [{"tipo": "error", "texto": "El análisis cambió desde que lo viste. Vuelve a mirarlo antes de borrar."}],
+                 "liberado_mb": 0, "papelera_mb": 0}
+        for valor in ("100.1239", "fecha", "NaN", "inf"):
+            with self.subTest(valor=valor):
+                codigo, texto = self.correr("aplicar", "--analisis", valor, "seguro", "--json")
+                self.assertEqual((codigo, json.loads(texto)), (1, error))
+                self.assertTrue(ruta.is_dir())
+                self.assertEqual(self.d.ruta_informe.read_bytes(), inicial)
+        self.d.ruta_informe.unlink()
+        codigo, texto = self.correr("aplicar", "seguro", "--json", "--analisis", "100.125")
+        self.assertEqual((codigo, json.loads(texto)), (1, error))
+        self.assertFalse(self.d.ruta_informe.exists())
+
+    def test_el_si_admite_una_diferencia_menor_de_un_milisegundo(self):
+        ruta = self.preparar_informe()
+        codigo, texto = self.correr("aplicar", "--json", "derived:Vieja", "--analisis", "100.1259")
+        self.assertEqual((codigo, json.loads(texto)["lineas"][0]["tipo"]), (0, "ok"))
+        self.assertFalse(ruta.exists())
+
+    def test_la_documentacion_del_remoto_incluye_la_consulta_del_historial(self):
+        fuente = Path(dk.__file__).read_text(encoding="utf-8")
+        ajustes = fuente.split("CONFIG_DISCO = {", 1)[1].split('"comprobar_en_linea"', 1)[0]
+        for texto in (dk.__doc__, ajustes):
+            with self.subTest(texto=texto):
+                for dato in ("git ls-remote", "git fetch", "commits", "temporal", "se borra", "siempre"):
+                    self.assertIn(dato, texto)
+
+
+class DiscoRaicesYAjustes(CasoDeDisco):
+    def test_las_raices_anidadas_cuentan_cada_proyecto_y_su_espacio_una_vez(self):
+        base = self.casa / "Developer"
+        equipo = base / "Equipo"
+        uno = self.proyecto("Equipo/Uno", remoto=False)
+        dos = self.proyecto("Equipo/Grupo/Dos", remoto=False)
+        self.d.tamanos.update({str(base): 500, str(equipo): 300})
+        for raices in ([base, equipo], [equipo, base]):
+            with self.subTest(raices=raices):
+                ajustes = self.ajustes(carpetas_proyectos=list(map(str, raices)), profundidad_proyectos=2)
+                area, hallazgos = dk.analizar_proyectos(self.d, ajustes)
+                self.assertCountEqual([h["ruta"] for h in hallazgos if h["tipo"] == "proyecto"], [str(uno), str(dos)])
+                self.assertEqual(area["tam_mb"], 500)
+                self.assertIn("2 carpetas con git", area["detalle"])
+
+    def test_el_informe_no_repite_ids_ni_su_tamano(self):
+        from unittest.mock import patch
+
+        def duplicados(d, a):
+            h = dk.hallazgo("cache", "una", "Caché", "", 100, "sola", "", accion="borrar")
+            return {"clave": "caches", "tam_mb": 100}, [h, h.copy()]
+
+        with patch.object(dk, "FASES", [("Cachés", duplicados)]):
+            informe = dk.analizar(self.d, self.cfg())
+        self.assertEqual([h["id"] for h in informe["hallazgos"]], ["cache:una"])
+        self.assertEqual(informe["sola_mb"], 100)
+
+    def test_no_agrega_carpetas_de_claude_ni_sus_atajos(self):
+        interna = self.casa / ".claude"
+        chats = interna / "projects"
+        chats.mkdir(parents=True)
+        atajo = self.casa / "Atajo"
+        atajo.symlink_to(chats)
+        for ruta in (interna, chats, atajo):
+            with self.subTest(ruta=ruta):
+                self.assertEqual(dk.cambiar_carpeta(self.d, ["agregar", str(ruta)]),
+                                 (False, "Ahí están tus chats y Aligera; no busco proyectos ahí."))
+                self.assertFalse((self.d.carpeta / "config.json").exists())
+
+    def test_un_proyecto_que_contiene_al_motor_se_queda_en_su_sitio(self):
+        from unittest.mock import patch
+        ruta = self.proyecto()
+        motor = ruta / "motor"
+        motor.mkdir()
+        envejecer(ruta, 60)
+        with patch.object(dk, "DIR", motor):
+            with self.subTest(orden="analizar"):
+                self.assertEqual(self.hallazgos(dk.analizar_proyectos), [])
+            with self.subTest(orden="aplicar"):
+                h = dk.hallazgo("proyecto", str(ruta), "Proyecto", "", 1, "contigo", "", accion="papelera", ruta=ruta)
+                resultado = dk.aplicar(self.d, self.cfg(), {"hallazgos": [h]}, [h["id"]])
+                self.assertEqual(resultado["lineas"][0]["texto"], "Proyecto: no se toca.")
+                self.assertTrue(motor.is_dir())
+
+    def test_config_danado_se_conserva_con_cualquier_orden_que_escribe(self):
+        import contextlib, io
+        ruta = self.d.carpeta / "config.json"
+        ruta.parent.mkdir()
+        for contenido in (b'{"incompleto"', b'["esto no es un objeto"]', b'null', b'\xff',
+                          b'{"otro":NaN}', b'{"otro":Infinity}'):
+            for orden in (["ajuste", "dias_proyecto", "45"], ["ajuste", "fabrica"],
+                          ["carpeta", "quitar", "~/Developer"]):
+                with self.subTest(contenido=contenido, orden=orden):
+                    ruta.write_bytes(contenido)
+                    anotado, salida = [], io.StringIO()
+                    with contextlib.redirect_stdout(salida):
+                        codigo = dk.principal(orden + ["--json"], self.cfg(), anotado.append, self.d)
+                    self.assertEqual((codigo, anotado, ruta.read_bytes()), (1, [], contenido))
+                    self.assertEqual(json.loads(salida.getvalue())["error"],
+                                     "Tu config.json tiene un error y no lo toco. Arréglalo o vuelve a los ajustes de fábrica.")
+
+    def test_informe_config_y_progreso_usan_temporales_distintos_en_su_carpeta(self):
+        from unittest.mock import patch
+        carpeta = self.d.carpeta
+        carpeta.mkdir()
+        reemplazar, temporales = os.replace, []
+
+        def observar(origen, destino):
+            origen, destino = Path(origen), Path(destino)
+            self.assertEqual(origen.parent, destino.parent)
+            self.assertTrue(origen.name.startswith("." + destino.name + "."), origen.name)
+            self.assertEqual(origen.suffix, ".tmp")       # Git ignora los *.tmp si la escritura se interrumpe
+            temporales.append(origen)
+            reemplazar(origen, destino)
+
+        rutas = [self.d.ruta_informe, carpeta / "config.json", self.d.ruta_progreso]
+        for ruta in rutas:
+            ruta.with_suffix(".tmp").write_text("de otra escritura")
+        with patch.object(os, "replace", observar):
+            for n in (30, 31):
+                dk.guardar_json(self.d.ruta_informe, {"cuando": n})
+                dk.guardar_ajuste(self.d, "dias_proyecto", n)
+                self.d.progreso("Proyectos", n, 50)
+        self.assertEqual(len(set(temporales)), 6)
+        self.assertEqual([ruta.with_suffix(".tmp").read_text() for ruta in rutas], ["de otra escritura"] * 3)
+        self.assertTrue(all(not ruta.exists() for ruta in temporales))
+        self.assertEqual(json.loads(self.d.ruta_informe.read_text())["cuando"], 31)
+        self.assertEqual(json.loads((carpeta / "config.json").read_text())["disco"]["dias_proyecto"], 31)
+        self.assertEqual(json.loads(self.d.ruta_progreso.read_text())["paso"], 31)
+
+
+class DiscoAccionesSeguras(CasoDeDisco):
+    def aplicar(self, h):
+        return dk.aplicar(self.d, self.cfg(), {"hallazgos": [h]}, [h["id"]])
+
+    def test_la_accion_debe_coincidir_con_el_tipo_y_con_la_cache(self):
+        for tipo, relativa, falsa in (
+                ("derived", "Library/Developer/Xcode/DerivedData/X", "papelera"),
+                ("derived", "Library/Developer/Xcode/DerivedData/SinAccion", None),
+                ("soporte", "Library/Developer/Xcode/iOS DeviceSupport/iPad 1", "papelera"),
+                ("sim", "Library/Developer/CoreSimulator/Devices/" + UDID, "borrar"),
+                ("proyecto", "Developer/Algo", "borrar"), ("compilacion", "Developer/Algo/build", "borrar"),
+                ("chats", ".claude/projects/Algo", "borrar"), ("descarga", "Downloads/Algo", "borrar"),
+                ("app", "Applications/Algo.app", "borrar"), ("cache", ".cache", "borrar"),
+                ("cache", ".npm", "papelera"), ("cache", "Library/Caches/Algo", "papelera")):
+            with self.subTest(tipo=tipo, relativa=relativa):
+                ruta = self.casa / relativa
+                ruta.mkdir(parents=True, exist_ok=True)
+                h = dk.hallazgo(tipo, "x", "Ejemplo", "", 10, "contigo", "", accion=falsa, ruta=ruta)
+                r = self.aplicar(h)
+                self.assertEqual(r["lineas"], [{"tipo": "aviso", "texto":
+                    "Ejemplo: El análisis no cuadra con lo que hay; vuelve a analizar."}])
+                self.assertTrue(ruta.is_dir())
+                self.assertEqual((r["liberado_mb"], r["papelera_mb"]), (0, 0))
+
+        cache = self.casa / ".cache"
+        (cache / "modelo").write_text("conservar")
+        self.d.tamanos[str(cache)] = 20.0
+        h = next(h for h in self.hallazgos(dk.analizar_caches) if h["ruta"] == str(cache))
+        r = self.aplicar(h)
+        self.assertEqual((r["lineas"][0]["tipo"], r["liberado_mb"], r["papelera_mb"]), ("ok", 0, 20.0))
+        self.assertEqual((self.casa / ".Trash" / "Cache de herramientas" / "modelo").read_text(), "conservar")
+
+    def test_una_app_que_solo_se_aviso_no_se_mueve_al_cambiar_la_accion(self):
+        ruta = self.casa / "Applications" / "Aligera.app"
+        (ruta / "Contents").mkdir(parents=True)
+        (ruta / "Contents" / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": dk.IDENTIDAD_PROPIA}))
+        h = self.uno(self.hallazgos(dk.analizar_apps, min_app_sin_pistas_mb=0), "app")
+        self.assertIsNone(h["accion"])
+        h["accion"] = "papelera"
+        r = self.aplicar(h)
+        self.assertIn("El análisis no cuadra con lo que hay; vuelve a analizar.", r["lineas"][0]["texto"])
+        self.assertTrue(ruta.is_dir())
+
+    def test_papelera_con_nombre_fecha_y_numeros_ocupados(self):
+        from unittest.mock import patch
+        self.d.ahora = lambda: AHORA
+        ruta = self.casa / "copia"
+        ruta.write_text("original")
+        papelera = self.casa / ".Trash"
+        papelera.mkdir()
+        fechado = "copia " + time.strftime("%Y-%m-%d %H.%M.%S", time.localtime(AHORA))
+        # También fija la fecha de quien consulte el reloj directamente.
+        reloj = patch.object(dk.time, "strftime", return_value=fechado[len("copia "):])
+        reloj.start()
+        self.addCleanup(reloj.stop)
+        for nombre in ("copia", fechado):
+            (papelera / nombre).write_text(nombre)
+        destino = self.d.a_la_papelera(ruta)
+        self.assertEqual((papelera / fechado).read_text(), fechado)
+        self.assertEqual(destino, papelera / (fechado + " 2"))
+        self.assertEqual([(papelera / nombre).read_text() for nombre in ("copia", fechado, fechado + " 2")],
+                         ["copia", fechado, "original"])
+        ruta.write_text("otra")
+        for n in range(3, 100):
+            (papelera / ("%s %d" % (fechado, n))).write_text(str(n))
+        self.assertIsNone(self.d.a_la_papelera(ruta))
+        self.assertEqual((ruta.read_text(), (papelera / (fechado + " 99")).read_text()), ("otra", "99"))
+
+    def test_borrado_incompleto_cuenta_solo_los_bloques_que_desaparecen(self):
+        from unittest.mock import patch
+        ruta = self.casa / ".npm"
+        ruta.mkdir()
+        protegido = ruta / "protegido"
+        protegido.write_text("se queda")
+        otro = ruta / "otro"
+        otro.write_bytes(os.urandom(1024 * 1024))
+        esperado = round(self.d.tam_archivo_mb(otro), 1)
+        self.assertGreater(esperado, 0)
+        h = self.uno(self.hallazgos(dk.analizar_caches), "cache")
+        h["tam_mb"] = 9999.0                   # el tamaño del informe ha quedado anticuado
+        original = os.unlink
+
+        def sin_permiso(archivo, *args, **opciones):
+            if Path(archivo).name == protegido.name:
+                raise PermissionError()
+            return original(archivo, *args, **opciones)
+
+        with patch.object(os, "unlink", sin_permiso):
+            r = self.aplicar(h)
+            self.assertEqual(r["lineas"], [{"tipo": "aviso", "texto":
+                "Caché de npm: Borré una parte; el resto no se pudo borrar (permisos)."}])
+            self.assertEqual((r["liberado_mb"], r["papelera_mb"]), (esperado, 0))
+            self.assertFalse(otro.exists())
+            self.assertEqual(protegido.read_text(), "se queda")
+            # Borrar una entrada vacía también cambia la carpeta aunque no libere bloques.
+            (ruta / "vacio").touch()
+            self.assertIn("Borré una parte", self.aplicar(h)["lineas"][0]["texto"])
+            intacto = self.aplicar(h)
+            self.assertIn("no pude completar el borrado", intacto["lineas"][0]["texto"])
+            self.assertEqual(intacto["liberado_mb"], 0)
+        self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "ok")
+        self.assertFalse(ruta.exists())
+
+    def test_cocoapods_solo_ofrece_y_borra_los_indices_publicos(self):
+        base = self.casa / ".cocoapods" / "repos"
+        for nombre in ("trunk", "master", "equipo"):
+            (base / nombre).mkdir(parents=True)
+            (base / nombre / "spec").write_text(nombre)
+        hs = self.hallazgos(dk.analizar_caches)
+        self.assertEqual({h["ruta"] for h in hs}, {str(base / "trunk"), str(base / "master")})
+        for h in hs:
+            self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "ok")
+        for ruta in (base, base / "equipo"):
+            antiguo = dict(hs[0], ruta=str(ruta))
+            self.assertEqual(self.aplicar(antiguo)["lineas"][0]["tipo"], "aviso")
+        self.assertEqual((base / "equipo" / "spec").read_text(), "equipo")
+
+    def test_descarga_abierta_o_cambiada_desde_el_analisis(self):
+        ruta = self.casa / "Downloads" / "notas.pdf"
+        ruta.parent.mkdir()
+        for cambio in ("uso", "fecha", "inodo", "tamaño", "informe antiguo"):
+            with self.subTest(cambio=cambio):
+                ruta.write_text("notas")
+                envejecer(ruta, 120)
+                self.d.usos.clear()
+                h = self.uno(self.hallazgos(dk.analizar_descargas), "descarga")
+                if cambio == "uso":
+                    self.d.usos[str(ruta)] = self.d.ahora()
+                elif cambio == "fecha":
+                    os.utime(ruta)
+                elif cambio == "inodo":
+                    otro = self.casa / "otro"
+                    otro.write_text("otras")
+                    envejecer(otro, 120)
+                    os.replace(otro, ruta)
+                elif cambio == "tamaño":
+                    ruta.write_text("añadí una página")
+                    envejecer(ruta, 120)
+                else:
+                    h["extra"] = {}
+                r = self.aplicar(h)
+                self.assertEqual(r["lineas"][0]["tipo"], "aviso")
+                self.assertIn("se abrió o cambió después del análisis; vuelve a analizar", r["lineas"][0]["texto"])
+                self.assertTrue(ruta.exists())
+
+    def test_cache_sustituida_por_archivo_o_enlace(self):
+        ruta = self.casa / ".npm"
+        ruta.mkdir()
+        h = self.uno(self.hallazgos(dk.analizar_caches), "cache")
+        ruta.rmdir()
+        ruta.write_text("guardar")
+        self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "aviso")
+        self.assertEqual(ruta.read_text(), "guardar")
+        destino = self.casa / "apuntes"
+        ruta.rename(destino)
+        ruta.symlink_to(destino)
+        self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "aviso")
+        self.assertTrue(ruta.is_symlink())
+        self.assertEqual(destino.read_text(), "guardar")
+
+    def test_descarga_en_carpeta_cuyo_contenido_crecio(self):
+        ruta = self.casa / "Downloads" / "paquete"
+        (ruta / "subcarpeta").mkdir(parents=True)
+        archivo = ruta / "subcarpeta" / "notas"
+        archivo.write_text("abc")
+        envejecer(ruta, 120)
+        h = self.uno(self.hallazgos(dk.analizar_descargas), "descarga")
+        archivo.write_text("abcd")     # mismo inodo y tamaño de la carpeta e iguales bloques en disco
+        self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "aviso")
+        self.assertEqual(archivo.read_text(), "abcd")
+
+    def test_compilacion_huerfana_recupera_su_proyecto_o_vuelve_a_usarse(self):
+        from datetime import datetime, timezone
+        ruta = self.casa / "Library/Developer/Xcode/DerivedData/Proyecto"
+        ruta.mkdir(parents=True)
+        proyecto = self.casa / "Developer/Proyecto"
+        info = {"WorkspacePath": str(proyecto)}
+        (ruta / "info.plist").write_bytes(plistlib.dumps(info))
+        envejecer(ruta, 3)
+        h = self.uno(self.hallazgos(dk.analizar_xcode), "derived")
+        self.assertEqual(h["clase"], "sola")
+        proyecto.mkdir()
+        self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "aviso")
+        proyecto.rmdir()
+        info["LastAccessedDate"] = datetime.now(timezone.utc).replace(tzinfo=None)
+        (ruta / "info.plist").write_bytes(plistlib.dumps(info))
+        envejecer(ruta, 3)
+        self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "aviso")
+        del info["LastAccessedDate"]
+        (ruta / "info.plist").write_bytes(plistlib.dumps(info))
+        envejecer(ruta, 3)
+        self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "ok")
+
+    def test_soporte_solo_sigue_seguro_si_esta_viejo_y_hay_version_superior(self):
+        base = self.casa / "Library/Developer/Xcode/iOS DeviceSupport"
+        vieja, nueva = base / "iPad 17.1", base / "iPad 17.2"
+        for ruta in (vieja, nueva, base / "iPhone 19.0", base / "iPad 17.1 (otra)"):
+            ruta.mkdir(parents=True)
+            envejecer(ruta, 90)
+        h = next(h for h in self.hallazgos(dk.analizar_xcode) if h["ruta"] == str(vieja))
+        self.assertEqual(h["clase"], "sola")
+        os.utime(vieja)
+        self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "aviso")
+        envejecer(vieja, 90)
+        nueva.rmdir()
+        self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "aviso")
+        self.assertTrue(vieja.exists())
+        nueva.mkdir()
+        self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "ok")
+
+    def test_un_archivo_que_reemplaza_una_carpeta_de_xcode_no_se_borra(self):
+        base = self.casa / "Library/Developer/Xcode"
+        for tipo, relativa in (("derived", "DerivedData/X"), ("soporte", "iOS DeviceSupport/iPad 17")):
+            with self.subTest(tipo=tipo):
+                ruta = base / relativa
+                ruta.parent.mkdir(parents=True)
+                ruta.write_text("se queda")
+                envejecer(ruta, 90)
+                h = dk.hallazgo(tipo, "x", "Ejemplo", "", 0, "contigo", "", accion="borrar", ruta=ruta)
+                self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "aviso")
+                self.assertEqual(ruta.read_text(), "se queda")
+
+    def test_simulador_apagado_se_conserva_durante_una_compilacion(self):
+        ruta = self.casa / "Library/Developer/CoreSimulator/Devices" / UDID
+        ruta.mkdir(parents=True)
+        (ruta / "device.plist").write_bytes(plistlib.dumps({"state": 1, "name": "iPad"}))
+        envejecer(ruta, 120)
+        h = self.uno(self.hallazgos(dk.analizar_simuladores), "sim")
+        self.d.compilando = True
+        self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "aviso")
+        self.assertEqual(self.d.simuladores_borrados, [])
+        self.d.compilando = False
+        self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "ok")
+        self.assertEqual(self.d.simuladores_borrados, [UDID])
 
 
 if __name__ == "__main__":
