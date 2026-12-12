@@ -314,6 +314,7 @@ struct VentanaDisco: View {
                                 ScrollView { resultado(r) }
                             }
                             .frame(maxHeight: 180, alignment: .top)
+                            .fixedSize(horizontal: false, vertical: true)
                             .padding([.horizontal, .top], 12)
                         }
                         contenido.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -477,6 +478,10 @@ struct VentanaDisco: View {
 
     // --- contenido
 
+    private var margenesDePagina: EdgeInsets {
+        EdgeInsets(top: m.resultadoDisco == nil ? 20 : 16, leading: 20, bottom: 20, trailing: 20)
+    }
+
     @ViewBuilder var contenido: some View {
         let seccion = m.seccionDisco
         if seccion == "ajustes" {
@@ -529,7 +534,7 @@ struct VentanaDisco: View {
                     }
                 }
             }
-            .padding(20)
+            .padding(margenesDePagina)
         }
     }
 
@@ -866,7 +871,7 @@ struct VentanaDisco: View {
                     .padding(.vertical, 3)
                 }
             }
-            .padding(20)
+            .padding(margenesDePagina)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -926,7 +931,7 @@ struct VentanaDisco: View {
                     ProgressView()
                 }
             }
-            .padding(20)
+            .padding(margenesDePagina)
             .frame(maxWidth: 720, alignment: .leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
