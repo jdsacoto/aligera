@@ -125,18 +125,69 @@ func pausadoHasta() -> Date? {
     return hasta > Date().timeIntervalSince1970 ? Date(timeIntervalSince1970: hasta) : nil
 }
 
+/// Comprueba la carpeta de verdad, también si se llega por un enlace o con otras mayúsculas.
+func mismaCarpeta(_ a: URL, _ b: URL) -> Bool {
+    var primera = stat(), segunda = stat()
+    return stat(a.path, &primera) == 0 && stat(b.path, &segunda) == 0
+        && primera.st_dev == segunda.st_dev && primera.st_ino == segunda.st_ino
+}
+
+func guionEnCopiaDePrueba(_ argumentos: [String], entorno: [String: String], carpeta: URL) -> Bool {
+    var esCarpeta: ObjCBool = false
+    guard let i = argumentos.firstIndex(of: "--carpeta"), i + 1 < argumentos.count,
+          let hogar = entorno["HOME"], hogar.hasPrefix("/"), hogar == entorno["CFFIXED_USER_HOME"],
+          FileManager.default.fileExists(atPath: hogar, isDirectory: &esCarpeta), esCarpeta.boolValue,
+          FileManager.default.fileExists(atPath: carpeta.path, isDirectory: &esCarpeta), esCarpeta.boolValue,
+          let rutaReal = getpwuid(getuid())?.pointee.pw_dir else { return false }
+    let real = URL(fileURLWithPath: String(cString: rutaReal))
+    return !mismaCarpeta(URL(fileURLWithPath: hogar), real)
+        && !mismaCarpeta(carpeta, real.appendingPathComponent(".claude/vigilante-ram"))
+        && !mismaCarpeta(carpeta, real.appendingPathComponent("Library/Application Support/Aligera"))
+}
+
+struct SalidaDeOrden {
+    var codigo: Int32
+    var salida: String
+    var errores: String
+    var mensaje: String {
+        [salida, errores].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+}
+
+private final class LecturaDeErrores: Operation, @unchecked Sendable {
+    let tubo = Pipe()
+    private(set) var texto = ""
+    override func main() {
+        texto = String(decoding: tubo.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    }
+}
+
 @discardableResult
-func correr(_ ruta: String, _ argumentos: [String]) -> (codigo: Int32, salida: String) {
+func correr(_ ruta: String, _ argumentos: [String]) -> SalidaDeOrden {
     let proceso = Process()
     proceso.executableURL = URL(fileURLWithPath: ruta)
     proceso.arguments = argumentos
-    let tubo = Pipe()
-    proceso.standardOutput = tubo
-    proceso.standardError = tubo
-    do { try proceso.run() } catch { return (-1, "No se pudo ejecutar \(ruta): \(error.localizedDescription)") }
-    let datos = tubo.fileHandleForReading.readDataToEndOfFile()
+    if ruta == python, CommandLine.arguments.contains("--guion") {
+        var entorno = ProcessInfo.processInfo.environment
+        guard let hogar = entorno["CFFIXED_USER_HOME"], !hogar.isEmpty else {
+            return SalidaDeOrden(codigo: -1, salida: "", errores: "Falta la carpeta personal de prueba.")
+        }
+        entorno["HOME"] = hogar
+        proceso.environment = entorno
+    }
+    let salida = Pipe(), errores = LecturaDeErrores()
+    proceso.standardOutput = salida
+    proceso.standardError = errores.tubo
+    do { try proceso.run() } catch {
+        return SalidaDeOrden(codigo: -1, salida: "", errores: "No se pudo ejecutar \(ruta): \(error.localizedDescription)")
+    }
+    // Si uno de los tubos se llena, Python espera. Hay que vaciar ambos a la vez.
+    DispatchQueue.global(qos: .utility).async { errores.start() }
+    let datos = salida.fileHandleForReading.readDataToEndOfFile()
+    errores.waitUntilFinished()
     proceso.waitUntilExit()
-    return (proceso.terminationStatus, String(data: datos, encoding: .utf8) ?? "")
+    return SalidaDeOrden(codigo: proceso.terminationStatus, salida: String(decoding: datos, as: UTF8.self), errores: errores.texto)
 }
 
 func motorInstalado() -> Bool {
@@ -160,9 +211,20 @@ func hayClaveGuardada() -> Bool {
 
 /// Guarda la clave en un archivo que solo el usuario puede leer (permisos 600).
 func guardarClave(_ clave: String, en destino: URL) -> Bool {
-    try? FileManager.default.removeItem(at: destino)
-    return FileManager.default.createFile(atPath: destino.path, contents: Data(clave.utf8),
-                                          attributes: [.posixPermissions: 0o600])
+    var esCarpeta: ObjCBool = false
+    if FileManager.default.fileExists(atPath: destino.path, isDirectory: &esCarpeta), esCarpeta.boolValue { return false }
+    var plantilla = Array(destino.deletingLastPathComponent().appendingPathComponent(".clave-XXXXXX").path.utf8CString)
+    let descriptor = mkstemp(&plantilla)
+    guard descriptor >= 0 else { return false }
+    let temporal = String(cString: plantilla)
+    defer { unlink(temporal) }
+    let archivo = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    do {
+        guard fchmod(descriptor, 0o600) == 0 else { return false }
+        try archivo.write(contentsOf: Data(clave.utf8))
+        try archivo.close()
+        return rename(temporal, destino.path) == 0
+    } catch { return false }
 }
 
 func hace(_ fecha: Date) -> String {
@@ -230,6 +292,7 @@ struct DatosPanel: Codable {
     var simuladores: Bool?            // opcionales: un vigilante viejo no los manda
     var minutos_simuladores: Int?
     var disco: Bool?                  // limpiar el disco de los simuladores apagados
+    var error_config: String?
     var ocupan: [Ocupa]
     var hechos: [Hecho]
 }
@@ -320,6 +383,7 @@ func esMasNueva(_ a: String, que b: String) -> Bool {
 // ------------------------------------------------------------------- modelo
 
 final class Modelo: ObservableObject {
+    private let colaDelPanel = DispatchQueue(label: "aligera.panel", qos: .userInitiated)
     @Published var memoria = leerMemoria()
     @Published var presion = false
     @Published var pausa: Date? = nil
@@ -333,6 +397,7 @@ final class Modelo: ObservableObject {
     @Published var minutosSimuladores = 30
     @Published var disco = false
     @Published var hayDisco = false   // el vigilante instalado sabe limpiar el disco de los simuladores
+    @Published var avisoAjuste: String? = nil
     @Published var hayClave = false
     // Disco
     @Published var hayAnalisisDeDisco = false          // el vigilante instalado trae disco.py
@@ -447,7 +512,7 @@ final class Modelo: ObservableObject {
                 case 3: self.avisoInstalacion = "Falta Python de Apple. Instala las herramientas de Apple y vuelve a pulsar «Instalar»."
                 case 4: self.avisoInstalacion = "Primero arrastra Aligera a la carpeta Aplicaciones y ábrela desde ahí."
                 default:
-                    let ultima = r.salida.split(separator: "\n").last.map(String.init) ?? ""
+                    let ultima = r.mensaje.split(separator: "\n").last.map(String.init) ?? ""
                     self.avisoInstalacion = "No se pudo instalar. \(ultima)"
                 }
                 self.cargar()
@@ -477,7 +542,7 @@ final class Modelo: ObservableObject {
         cargarDisco()
         hayClave = hayClaveGuardada()
         ultimaRevision = (try? FileManager.default.attributesOfItem(atPath: rutaEstado.path))?[.modificationDate] as? Date
-        DispatchQueue.global(qos: .userInitiated).async {
+        colaDelPanel.async {
             let encendido = servicioEncendido()
             let salida = correr(python, [programa, "panel"]).salida
             let datos = try? JSONDecoder().decode(DatosPanel.self, from: Data(salida.utf8))
@@ -552,8 +617,10 @@ final class Modelo: ObservableObject {
                 self.relojDisco = nil
                 self.avanceDisco = nil
                 if r.codigo != 0 {
-                    let texto = r.salida.contains("Ya hay un análisis") ? "Ya hay un análisis en marcha. Espera a que termine."
-                                                                       : "No pude analizar el disco. Mira el registro para ver el detalle."
+                    let aviso = (try? JSONDecoder().decode([String: String].self, from: Data(r.salida.utf8)))?["error"]
+                    let texto = (aviso ?? r.mensaje).contains("Ya hay un análisis")
+                        ? "Ya hay un análisis en marcha. Espera a que termine."
+                        : (aviso ?? "No pude analizar el disco. Mira el registro para ver el detalle.")
                     self.resultadoDisco = ResultadoDeDisco(lineas: [Linea(tipo: "error", texto: texto)], liberado_mb: 0, papelera_mb: 0)
                 }
                 self.cargar()
@@ -562,11 +629,11 @@ final class Modelo: ObservableObject {
     }
 
     /// Borra o lleva a la Papelera lo pedido. El vigilante vuelve a comprobar cada cosa antes de tocarla.
-    func aplicarDisco(_ ids: [String], marca: String) {
-        guard avanceDisco == nil, aplicandoDisco == nil else { return }
+    func aplicarDisco(_ ids: [String], marca: String, cuando: Double) {
+        guard !ids.isEmpty, avanceDisco == nil, aplicandoDisco == nil else { return }
         aplicandoDisco = marca
         DispatchQueue.global(qos: .userInitiated).async {
-            let salida = correr(python, [programa, "disco", "aplicar"] + ids + ["--json"]).salida
+            let salida = correr(python, [programa, "disco", "aplicar"] + ids + ["--analisis", String(describing: cuando), "--json"]).salida
             let r = (try? JSONDecoder().decode(ResultadoDeDisco.self, from: Data(salida.utf8)))
                 ?? ResultadoDeDisco(lineas: [Linea(tipo: "error", texto: "No pude completar la limpieza. Mira el registro para ver el detalle.")],
                                     liberado_mb: 0, papelera_mb: 0)
@@ -579,22 +646,30 @@ final class Modelo: ObservableObject {
     }
 
     func pausar(_ minutos: Int) {
-        correr(comando, ["pausar", String(minutos)])
-        refrescarRapido()
+        ejecutarAjuste(comando, ["pausar", String(minutos)])
     }
 
     func reanudar() {
-        correr(comando, ["reanudar"])
-        refrescarRapido()
+        ejecutarAjuste(comando, ["reanudar"])
     }
 
     func cambiar(_ nombre: String, _ valor: Bool) {
-        correr(python, [programa, "interruptor", nombre, valor ? "si" : "no"])
+        ejecutarAjuste(python, [programa, "interruptor", nombre, valor ? "si" : "no"])
     }
 
     func cambiarServicio() {
-        correr(comando, [encendido ? "parar" : "iniciar"])
-        encendido = servicioEncendido()
+        ejecutarAjuste(comando, [encendido ? "parar" : "iniciar"])
+    }
+
+    /// El panel muestra el valor guardado. Al terminar la orden se lo vuelve a pedir al vigilante.
+    private func ejecutarAjuste(_ ruta: String, _ argumentos: [String]) {
+        colaDelPanel.async {
+            let r = correr(ruta, argumentos)
+            DispatchQueue.main.async {
+                self.avisoAjuste = r.codigo == 0 ? nil : (r.mensaje.isEmpty ? "No se pudo cambiar el ajuste." : r.mensaje)
+                self.cargar()
+            }
+        }
     }
 
     func guardar(clave cruda: String) {
@@ -664,17 +739,19 @@ struct Panel: View {
     @AppStorage("detalle") private var detalle = false
     // Disco: lista abierta o cerrada (se recuerda), lo que espera un «sí» y los grupos que se ven enteros.
     @AppStorage("discoAbierto") private var discoAbierto = false
-    @State private var porConfirmar: String? = nil
+    @State private var porConfirmar: (marca: String, ids: [String], cuando: Double)? = nil
     @State private var gruposEnteros: Set<String> = []
 
     var color: Color {
         if !m.instalado || !m.encendido || m.pausa != nil { return .gray }
+        if m.datos?.error_config != nil { return .orange }
         if m.memoria.nivel >= 4 { return .red }
         return m.presion ? .orange : .green
     }
 
     var estado: String {
         if !m.instalado { return "Sin instalar" }
+        if m.datos?.error_config != nil { return "Revisa los ajustes" }
         if !m.encendido { return "Apagado" }
         if let pausa = m.pausa { return "En pausa hasta las \(hora(pausa))" }
         if m.memoria.nivel >= 4 { return "Memoria al límite" }
@@ -687,7 +764,8 @@ struct Panel: View {
         if m.pausa != nil { return "En pausa: mira la memoria, pero no cierra nada." }
         if m.presion {
             let extra = m.memoria.swapMB > 1000 ? " Parte ya está en el disco, y eso vuelve lenta la Mac." : ""
-            return "Queda poca memoria. Estoy atento para cerrar lo que no uses." + extra
+            let ayuda = m.datos?.error_config == nil ? " Estoy atento para cerrar lo que no uses." : ""
+            return "Queda poca memoria." + ayuda + extra
         }
         return "Hay memoria de sobra. No hace falta cerrar nada."
     }
@@ -695,6 +773,17 @@ struct Panel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             cabecera
+            if let error = m.datos?.error_config {
+                Tarjeta {
+                    let detalle = error.trimmingCharacters(in: .whitespacesAndNewlines)
+                    Text("Tu config.json tiene un error: \(detalle)\(detalle.hasSuffix(".") ? "" : ".") Aligera no hace nada automático hasta que lo arregles.")
+                        .font(.callout).fixedSize(horizontal: false, vertical: true)
+                    Button("Abrir config.json", action: abrirAjustes).controlSize(.small)
+                }
+            }
+            if let aviso = m.avisoAjuste {
+                Text(aviso).font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
             memoria
             if !m.instalado || m.instalando {
                 tarjetaBienvenida
@@ -1096,8 +1185,8 @@ struct Panel: View {
                         Spacer(minLength: 4)
                         Text(tamanoDisco(total)).font(.system(size: 12, weight: .semibold, design: .rounded)).monospacedDigit()
                     }
-                    if clase == "sola" { botonLimpiarLoSeguro(lista.count) }
-                    ForEach(vistos) { h in filaDeDisco(h) }
+                    if clase == "sola" { botonLimpiarLoSeguro(lista.map(\.id), cuando: informe.cuando) }
+                    ForEach(vistos) { h in filaDeDisco(h, cuando: informe.cuando) }
                     if lista.count > 3 {
                         Button(enteros ? "Ver menos" : "Ver las \(lista.count)") {
                             if enteros { gruposEnteros.remove(clase) } else { gruposEnteros.insert(clase) }
@@ -1109,18 +1198,18 @@ struct Panel: View {
         }
     }
 
-    func botonLimpiarLoSeguro(_ cuantas: Int) -> some View {
+    func botonLimpiarLoSeguro(_ ids: [String], cuando: Double) -> some View {
         HStack(spacing: 6) {
-            if porConfirmar == "seguro" {
-                Text(cuantas == 1 ? "¿La borro?" : "¿Borro las \(cuantas)?").font(.caption)
-                Button("Sí, limpiar") { porConfirmar = nil; m.aplicarDisco(["seguro"], marca: "seguro") }
+            if let pedido = porConfirmar, pedido.marca == "seguro", pedido.cuando == cuando, pedido.ids == ids {
+                Text(ids.count == 1 ? "¿La borro?" : "¿Borro las \(ids.count)?").font(.caption)
+                Button("Sí, limpiar") { porConfirmar = nil; m.aplicarDisco(pedido.ids, marca: pedido.marca, cuando: pedido.cuando) }
                     .controlSize(.small).buttonStyle(.borderedProminent)
                 Button("No") { porConfirmar = nil }.controlSize(.small)
             } else if m.aplicandoDisco == "seguro" {
                 ProgressView().controlSize(.small)
                 Text("Limpiando…").font(.caption).foregroundStyle(.secondary)
             } else {
-                Button { porConfirmar = "seguro" } label: { Label("Limpiar lo seguro", systemImage: "sparkles") }
+                Button { porConfirmar = ("seguro", ids, cuando) } label: { Label("Limpiar lo seguro", systemImage: "sparkles") }
                     .controlSize(.small).disabled(discoOcupado)
                     .help("Borra solo lo de esta lista: compilaciones y símbolos viejos que Xcode vuelve a crear.")
             }
@@ -1128,7 +1217,7 @@ struct Panel: View {
         }
     }
 
-    func filaDeDisco(_ h: Hallazgo) -> some View {
+    func filaDeDisco(_ h: Hallazgo, cuando: Double) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(h.titulo).font(.system(size: 12.5, weight: .medium)).lineLimit(2)
@@ -1146,16 +1235,16 @@ struct Panel: View {
                     .foregroundStyle(h.clase == "cuidado" ? Color.orange : Color.primary.opacity(0.85))
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if h.clase != "sola" { botonesDeFila(h) }
+            if h.clase != "sola" { botonesDeFila(h, cuando: cuando) }
         }
         .help(h.ruta)
     }
 
-    func botonesDeFila(_ h: Hallazgo) -> some View {
+    func botonesDeFila(_ h: Hallazgo, cuando: Double) -> some View {
         HStack(spacing: 6) {
-            if porConfirmar == h.id {
+            if let pedido = porConfirmar, pedido.marca == h.id, pedido.cuando == cuando {
                 Text(h.accion == "papelera" ? "¿A la Papelera?" : "¿Borrar del todo?").font(.caption)
-                Button("Sí") { porConfirmar = nil; m.aplicarDisco([h.id], marca: h.id) }
+                Button("Sí") { porConfirmar = nil; m.aplicarDisco(pedido.ids, marca: h.id, cuando: pedido.cuando) }
                     .controlSize(.small).buttonStyle(.borderedProminent)
                 Button("No") { porConfirmar = nil }.controlSize(.small)
             } else if m.aplicandoDisco == h.id {
@@ -1163,7 +1252,7 @@ struct Panel: View {
                 Text("Un momento…").font(.caption).foregroundStyle(.secondary)
             } else {
                 if h.clase == "contigo", let accion = h.accion {
-                    Button(accion == "papelera" ? "A la Papelera…" : "Borrar…") { porConfirmar = h.id }
+                    Button(accion == "papelera" ? "A la Papelera…" : "Borrar…") { porConfirmar = (h.id, [h.id], cuando) }
                         .controlSize(.small).disabled(discoOcupado)
                 }
                 if !h.ruta.isEmpty {
@@ -1251,7 +1340,7 @@ struct Panel: View {
 
     var tarjetaAutomatico: some View {
         Tarjeta(titulo: "Automático") {
-            Toggle(isOn: Binding(get: { m.simuladores }, set: { m.simuladores = $0; m.cambiar("simuladores", $0) })) {
+            Toggle(isOn: Binding(get: { m.simuladores }, set: { m.cambiar("simuladores", $0) })) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Apagar simuladores sin uso").font(.system(size: 12.5))
                     Text(m.simuladores
@@ -1262,7 +1351,7 @@ struct Panel: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             if m.hayDisco {
-                Toggle(isOn: Binding(get: { m.disco }, set: { m.disco = $0; m.cambiar("disco", $0) })) {
+                Toggle(isOn: Binding(get: { m.disco }, set: { m.cambiar("disco", $0) })) {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("Limpiar el disco de los simuladores apagados").font(.system(size: 12.5))
                         Text(m.disco
@@ -1280,14 +1369,14 @@ struct Panel: View {
 
     var tarjetaClaude: some View {
         Tarjeta(titulo: "Claude") {
-            Toggle(isOn: Binding(get: { m.consulta }, set: { m.consulta = $0; m.cambiar("claude", $0) })) {
+            Toggle(isOn: Binding(get: { m.consulta }, set: { m.cambiar("claude", $0) })) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Pedirle opinión en los casos dudosos").font(.system(size: 12.5))
                     Text("Si las reglas no alcanzan, Claude mira qué más sobra.").font(.caption).foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Toggle(isOn: Binding(get: { m.cierre && m.consulta }, set: { m.cierre = $0; m.cambiar("cierre", $0) })) {
+            Toggle(isOn: Binding(get: { m.cierre && m.consulta }, set: { m.cambiar("cierre", $0) })) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Dejarle cerrar apps sin uso").font(.system(size: 12.5))
                     Text(m.cierre && m.consulta ? "Cierra lo abandonado. Si hay cambios sin guardar, la app pregunta antes."
@@ -1361,6 +1450,10 @@ struct Panel: View {
         }
     }
 
+    func abrirAjustes() {
+        correr("/usr/bin/open", ["-t", rutaAjustes.path])
+    }
+
     var pie: some View {
         HStack(spacing: 6) {
             if m.encendido, m.pausa == nil, let fecha = m.ultimaRevision {
@@ -1368,13 +1461,13 @@ struct Panel: View {
             }
             Spacer()
             Menu {
-                Toggle("Mostrar notificaciones", isOn: Binding(get: { m.avisos }, set: { m.avisos = $0; m.cambiar("avisos", $0) }))
+                Toggle("Mostrar notificaciones", isOn: Binding(get: { m.avisos }, set: { m.cambiar("avisos", $0) }))
                 Divider()
                 Button("Buscar versiones nuevas ahora") { m.buscarVersion(manual: true) }
                 Toggle("Buscar versiones nuevas cada mes", isOn: Binding(get: { m.buscarCadaMes }, set: { m.buscarCadaMes = $0 }))
                 Divider()
                 Button("Ver todo lo que ha hecho") { correr("/usr/bin/open", ["-t", rutaRegistro.path]) }
-                Button("Ajustes avanzados…") { correr("/usr/bin/open", ["-t", rutaAjustes.path]) }
+                Button("Ajustes avanzados…", action: abrirAjustes)
                 Divider()
                 Button(m.encendido ? "Apagar el vigilante" : "Encender el vigilante") { m.cambiarServicio() }
                 Button("Salir de Aligera (el vigilante sigue)") { NSApp.terminate(nil) }
@@ -1461,7 +1554,7 @@ final class Icono: NSObject, NSApplicationDelegate {
         if let i = args.firstIndex(of: "--probar-guardado"), i + 1 < args.count {
             exit(guardarClave("texto-de-prueba", en: URL(fileURLWithPath: args[i + 1])) ? 0 : 1)
         }
-        modelo.actualizarSiHaceFalta()
+        if args.count == 1 { modelo.actualizarSiHaceFalta() }
         // Versiones nuevas: se mira al arrancar y cada 6 horas, pero solo pregunta a GitHub una vez al mes.
         if !args.contains("--abrir") { modelo.buscarVersion(manual: false) }
         relojVersiones = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in
@@ -1508,9 +1601,8 @@ final class Icono: NSObject, NSApplicationDelegate {
     /// Pulsar botones solo vale sobre una copia de prueba: con `--carpeta` y otra carpeta personal.
     func seguirGuion(_ ruta: String) {
         guard let texto = try? String(contentsOfFile: ruta, encoding: .utf8) else { exit(2) }
-        let deMentira = CommandLine.arguments.contains("--carpeta")
-            && ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"] != nil
         let argumentos = CommandLine.arguments
+        let deMentira = guionEnCopiaDePrueba(argumentos, entorno: ProcessInfo.processInfo.environment, carpeta: carpeta)
         let alto = argumentos.firstIndex(of: "--alto").flatMap { $0 + 1 < argumentos.count ? Double(argumentos[$0 + 1]) : nil } ?? 720
         let vista = NSHostingView(rootView: VentanaDisco(m: modelo).frame(width: 1040, height: alto))
         let ventana = VentanaDePrueba(contentRect: NSRect(x: -20000, y: -20000, width: 1040, height: alto),

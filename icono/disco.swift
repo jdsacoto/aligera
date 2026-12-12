@@ -37,7 +37,9 @@ struct HechoDeDisco: Identifiable {
 
 /// Lo que está a punto de borrarse, a la espera del sí.
 struct ConfirmacionDeDisco {
-    var ids: [String]
+    let cuando: Double
+    let hallazgos: [Hallazgo]
+    var ids: [String] { hallazgos.map(\.id) }
 }
 
 struct ClaseDeDisco {
@@ -200,25 +202,27 @@ extension Modelo {
 
     /// Pide el sí antes de borrar: solo lo que sigue en el último análisis y se puede borrar, en su orden.
     func pedirBorrado(_ ids: [String]) {
-        guard !discoOcupado else { return }
+        guard !discoOcupado, confirmacionDisco == nil, let informe = informeDisco else { return }
         let pedidos = Set(ids)
-        let validos = hallazgosDeDisco.filter { pedidos.contains($0.id) && sePuedeBorrar($0) }.map(\.id)
-        if !validos.isEmpty { confirmacionDisco = ConfirmacionDeDisco(ids: validos) }
+        let validos = informe.hallazgos.filter { pedidos.contains($0.id) && sePuedeBorrar($0) }
+        if !validos.isEmpty { confirmacionDisco = ConfirmacionDeDisco(cuando: informe.cuando, hallazgos: validos) }
     }
 
     func confirmarBorrado() {
         guard let pedido = confirmacionDisco else { return }
         confirmacionDisco = nil
-        aplicarDisco(pedido.ids, marca: "ventana")
+        aplicarDisco(pedido.ids, marca: "ventana", cuando: pedido.cuando)
     }
 
     // --- ajustes
 
-    func cargarAjustesDeDisco() { ordenDeAjustes(["ajustes"]) }
+    func cargarAjustesDeDisco() {
+        ajustesDisco = nil
+        avisoAjustesDisco = nil
+        ordenDeAjustes(["ajustes"])
+    }
 
     func cambiarAjusteDeDisco(_ clave: String, _ valor: String) {
-        if let numero = Double(valor) { ajustesDisco?.numeros[clave] = numero }           // se ve al momento
-        if clave == "comprobar_en_linea" { ajustesDisco?.comprobar_en_linea = valor == "si" }
         ordenDeAjustes(["ajuste", clave, valor])
     }
 
@@ -227,16 +231,30 @@ extension Modelo {
     func cambiarCarpetaDeDisco(_ orden: String, _ ruta: String) { ordenDeAjustes(["carpeta", orden, ruta]) }
 
     private func ordenDeAjustes(_ orden: [String]) {
+        let consulta = orden == ["ajustes"]
+        guard let cuando = informeDisco?.cuando, consulta || ajustesDisco != nil else { return }
+        // Un vigilante antiguo puede interpretar «disco ajustes» como una limpieza de simuladores.
+        // disco.py solo muestra el uso si no conoce la orden. Los cambios sí pasan por el registro del vigilante.
+        let argumentos = consulta ? [carpeta.appendingPathComponent("disco.py").path] : [programa, "disco"]
         colaDeAjustesDeDisco.async {
-            let salida = correr(python, [programa, "disco"] + orden + ["--json"]).salida
-            let datos = try? JSONDecoder().decode(AjustesDeDisco.self, from: Data(salida.utf8))
+            let r = correr(python, argumentos + orden + ["--json"])
+            let salida = Data(r.salida.utf8)
+            let datos = try? JSONDecoder().decode(AjustesDeDisco.self, from: salida)
+            let aviso: String?
+            if let error = datos?.error ?? (try? JSONDecoder().decode([String: String].self, from: salida)["error"]) {
+                aviso = error
+            } else if r.codigo == 0, datos != nil {
+                aviso = nil
+            } else if consulta {
+                aviso = "No pude leer los ajustes del disco. Puede que el vigilante instalado sea antiguo."
+            } else {
+                aviso = r.codigo != 0 && !r.mensaje.isEmpty ? r.mensaje : "No pude guardar los ajustes del disco."
+            }
             DispatchQueue.main.async {
-                if let datos = datos {
-                    self.ajustesDisco = datos
-                    self.avisoAjustesDisco = datos.error
-                } else {
-                    self.avisoAjustesDisco = "No pude leer los ajustes del disco. Puede que el vigilante instalado sea antiguo."
-                }
+                guard self.informeDisco?.cuando == cuando else { return }
+                if let datos = datos, aviso == nil { self.ajustesDisco = datos }
+                self.avisoAjustesDisco = aviso
+                if !consulta { self.cargar() }
             }
         }
     }
@@ -273,7 +291,8 @@ struct VentanaDisco: View {
     var ocupado: Bool { m.discoOcupado }
 
     var body: some View {
-        ZStack {
+        let fondoBloqueado = m.confirmacionDisco != nil || m.aplicandoDisco != nil
+        return ZStack {
             VStack(spacing: 0) {
                 cabecera
                 Divider()
@@ -281,6 +300,14 @@ struct VentanaDisco: View {
                     barraLateral.frame(width: 292)
                     Divider()
                     VStack(spacing: 0) {
+                        if let r = m.resultadoDisco {
+                            ViewThatFits(in: .vertical) {
+                                resultado(r).fixedSize(horizontal: false, vertical: true)
+                                ScrollView { resultado(r) }
+                            }
+                            .frame(maxHeight: 180, alignment: .top)
+                            .padding([.horizontal, .top], 12)
+                        }
                         contenido.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         if !m.elegidosDisco.isEmpty {
                             Divider()
@@ -289,6 +316,8 @@ struct VentanaDisco: View {
                     }
                 }
             }
+            .disabled(fondoBloqueado)
+            .accessibilityHidden(fondoBloqueado)
             if m.aplicandoDisco != nil {
                 capa { borrando }
             } else if let pedido = m.confirmacionDisco {
@@ -299,8 +328,10 @@ struct VentanaDisco: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
             m.cargarDisco()
-            m.cargarAjustesDeDisco()
             m.cargarHistorialDeDisco()
+        }
+        .onChange(of: m.informeDisco?.cuando, initial: true) { _, _ in
+            m.cargarAjustesDeDisco()
         }
         .onChange(of: m.aplicandoDisco) { _, nuevo in if nuevo == nil { m.cargarHistorialDeDisco() } }
         .onChange(of: m.avanceDisco) { _, nuevo in if nuevo == nil { m.cargarHistorialDeDisco() } }
@@ -469,7 +500,6 @@ struct VentanaDisco: View {
                 Text("El vigilante instalado es antiguo y no sabe analizar el disco. Actualiza Aligera.")
                     .font(.callout).foregroundStyle(.orange)
             }
-            if let r = m.resultadoDisco { resultado(r).frame(maxWidth: 520) }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(30)
@@ -479,7 +509,6 @@ struct VentanaDisco: View {
     var paginaDeResumen: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                if let r = m.resultadoDisco { resultado(r) }
                 if let informe = m.informeDisco {
                     Text(fraseDeDisco(informe)).font(.title3.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
@@ -568,7 +597,6 @@ struct VentanaDisco: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
-                    if let r = m.resultadoDisco { resultado(r) }
                     if lista.isEmpty {
                         Text(todos.isEmpty ? (clase?.vacio ?? "Aquí no encontré nada grande que comentar.") : "Nada coincide con «\(buscado)».")
                             .foregroundStyle(.secondary).padding(.vertical, 20).frame(maxWidth: .infinity)
@@ -727,8 +755,7 @@ struct VentanaDisco: View {
     }
 
     func confirmacion(_ pedido: ConfirmacionDeDisco) -> some View {
-        let pedidos = Set(pedido.ids)
-        let cosas = m.hallazgosDeDisco.filter { pedidos.contains($0.id) }
+        let cosas = pedido.hallazgos
         let delTodo = cosas.filter { $0.accion != "papelera" }
         let aPapelera = cosas.filter { $0.accion == "papelera" }
         let listas = VStack(alignment: .leading, spacing: 12) {
@@ -846,7 +873,9 @@ struct VentanaDisco: View {
                     Label(aviso, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).font(.callout)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if let a = m.ajustesDisco {
+                if m.informeDisco == nil {
+                    Text("Analiza el disco una vez para ver sus ajustes.").foregroundStyle(.secondary)
+                } else if let a = m.ajustesDisco {
                     Tarjeta(titulo: "Cuándo algo se considera viejo") {
                         ForEach(ajustesDeDias, id: \.clave) { uno in filaDeNumero(uno.clave, uno.texto, "días", a) }
                     }

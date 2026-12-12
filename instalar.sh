@@ -2,6 +2,7 @@
 # Instala el Vigilante de RAM y su app Aligera en esta Mac. Se puede repetir sin problema.
 # Antes: clonar el repositorio en ~/.claude/vigilante-ram y tener Xcode (o sus herramientas de línea de comandos).
 set -e
+setopt pipefail
 AQUI="${0:A:h}"
 DESTINO="$HOME/.claude/vigilante-ram"
 if [[ "$AQUI" != "$DESTINO" ]]; then
@@ -21,7 +22,10 @@ echo "3/5  App Aligera"
 "$DESTINO/icono/compilar.sh"
 
 echo "4/5  Pruebas"
-"$DESTINO/venv/bin/python" "$DESTINO/pruebas.py" 2>&1 | tail -3
+if ! "$DESTINO/venv/bin/python" "$DESTINO/pruebas.py" 2>&1 | tail -3; then
+  echo "Las pruebas fallaron. No se instaló el arranque automático." >&2
+  exit 1
+fi
 
 echo "5/5  Arranque automático"
 for nombre in local.vigilante-ram local.vigilante-ram-icono; do

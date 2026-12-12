@@ -26,10 +26,12 @@ La tarjeta «Disco» del panel muestra el espacio libre, tiene el botón «Anali
 |---|---|---|
 | **Aligera puede limpiarlo sola** | Lo que se vuelve a crear solo: compilaciones de Xcode sin uso hace 14 días o de proyectos que ya no están en el disco, y símbolos de dispositivos de versiones anteriores (de cada dispositivo se queda la más nueva) | Lo borra con el botón «Limpiar lo seguro» |
 | **Te recomiendo borrarlo; decides tú** | Proyectos viejos que están completos en su repositorio en internet, carpetas de trabajo (worktrees) viejas y sin cambios, carpetas `build`, `node_modules` y parecidas de proyectos quietos, chats de hace más de 30 días, descargas grandes sin abrir, simuladores sin uso, cachés grandes, símbolos de un dispositivo que ya se actualizó a una versión más nueva y apps grandes sin señales de uso | Pide un sí por cada cosa. Lo que no se vuelve a crear va a la Papelera |
-| **Ocupa, pero no lo borres todavía** | Proyectos viejos a los que les falta algo: commits sin subir, cambios sin guardar, cambios apartados con «stash», sin repositorio en internet, o un repositorio que ya no tiene todo | Solo dice qué falta |
+| **Ocupa, pero no lo borres todavía** | Proyectos viejos con commits sin subir, cambios sin guardar o apartados con «stash», o sin una copia completa en internet. También los que tienen submódulos o archivos Git LFS, o cuyo estado no se pudo leer con git | Explica por qué conviene conservarlos |
 | **En uso** | Lo que se tocó hace poco | Solo lo muestra |
 
-Para decir que un proyecto «está completo en internet», Aligera le pregunta al repositorio en ese momento (`git ls-remote`) y comprueba que tiene los commits de todas las ramas locales. Sin conexión no lo recomienda. Antes de borrar cualquier cosa la vuelve a comprobar, y si cambió desde el análisis no la toca.
+Para decir que un proyecto «está completo en internet», solo cuenta un repositorio con una dirección de internet (`https://`, `ssh://`, `git://` o `usuario@host:ruta`). Una carpeta del mismo disco no cuenta.
+
+Aligera consulta ese repositorio con `git ls-remote` y comprueba que tiene los commits de todas las ramas locales. Si hace falta, descarga solo los commits, sin los archivos del proyecto, a una carpeta temporal que luego borra. Sin conexión no recomienda borrar el proyecto. Antes de borrarlo, siempre vuelve a preguntar al repositorio.
 
 Para saber si un iPhone o iPad ya se actualizó, le pregunta a Xcode qué dispositivos conoce y en qué versión están (`devicectl`). Si no puede saberlo, deja los símbolos como estaban.
 
@@ -44,7 +46,7 @@ Se abre con «Abrir la ventana de Disco», en la tarjeta «Disco» del panel. Ti
 - **Una lista por grupo y otra por zona** (Proyectos, Apps, Simuladores, Xcode, Claude, Descargas, Cachés). Cada cosa dice qué es, cuánto ocupa, la recomendación y dónde está, con «Mostrar en el Finder» y, si se puede borrar, «Borrar…» o «A la Papelera…». Las casillas sirven para elegir varias y borrarlas juntas, y hay un buscador en las listas largas.
 - **Antes de borrar**, un cuadro que separa lo que se borra del todo de lo que va a la Papelera y pide el sí. Después dice qué hizo con cada cosa y qué dejó sin tocar, y por qué.
 - **Lo que se ha hecho**: los análisis y los borrados, sacados del registro.
-- **Ajustes**: los días de cada regla, el tamaño mínimo, si pregunta a GitHub por los proyectos y las carpetas donde busca proyectos (solo dentro de tu carpeta personal: fuera de ella Aligera no borra nada), con «Volver a los de fábrica».
+- **Ajustes**: los días de cada regla, el tamaño mínimo, si pregunta al repositorio en internet por cada proyecto y las carpetas donde busca proyectos (solo dentro de tu carpeta personal: fuera de ella Aligera no borra nada), con «Volver a los de fábrica».
 
 Los umbrales (días y tamaños) y las carpetas donde busca proyectos se cambian ahí o con `vigilante-ram disco ajuste` y `disco carpeta`. Quedan en `config.json`, dentro de `"disco"`; un valor igual al de fábrica no se guarda. Los de fábrica están al principio de `disco.py`.
 
@@ -52,20 +54,25 @@ Los umbrales (días y tamaños) y las carpetas donde busca proyectos se cambian 
 
 Mandan sobre lo que diga Claude:
 
+- Si `config.json` tiene un error, el panel te avisa. Aligera conserva el archivo sin sobrescribirlo y suspende todas las acciones automáticas, incluidas las consultas a Claude, hasta que lo arregles.
 - Nunca toca las apps de `nunca_tocar` (Claude, Finder, Terminal, Energiza, Monitor de Actividad, Ajustes del Sistema).
 - Solo cierra apps con ventana que llevan 30 minutos o más sin usarse, y con el cierre normal de macOS: una app con cambios sin guardar pregunta antes.
 - De Xcode, Android Studio, el Simulador y los procesos de fondo (por ejemplo, el emulador de Android) solo avisa.
 - No toca un simulador mientras tenga pruebas, ni justo después; si unas pruebas no dicen en qué simulador corren, no toca ninguno. Tampoco detiene los ayudantes de Gradle durante una compilación ni justo después.
 - La limpieza de disco solo entra en simuladores apagados, nunca en uno encendido ni en uno que Xcode esté por encender, y vuelve a comprobarlo justo antes de borrar. Solo borra esas dos carpetas: no sigue enlaces ni sale de la carpeta del simulador.
-- El análisis del disco no borra nada. Al borrar, cada cosa se comprueba otra vez en el momento. Nunca toca la carpeta `memory` de los chats, un proyecto con algo sin subir, una compilación mientras hay otra en marcha, una app abierta o protegida, ni nada fuera de los sitios que el propio análisis revisa. No sigue enlaces.
+- El análisis del disco no borra nada. Si el análisis cambió desde que lo viste, Aligera cancela el borrado. También vuelve a comprobar cada cosa justo antes de borrarla. Si ha cambiado, la deja donde está.
+- Nunca toca la carpeta `memory` de los chats, un proyecto con algo sin subir, una compilación mientras hay otra en marcha, una app abierta o protegida, ni nada fuera de los sitios que el propio análisis revisa. No sigue enlaces.
+- De CocoaPods solo ofrece borrar el índice público (`trunk` y `master`). Los repositorios de especificaciones privados se conservan.
 
 ### Qué sale de la Mac
 
-A la API de Claude solo van nombres de apps y procesos, y números: memoria, CPU, minutos sin usar y minutos abierta. No van rutas, argumentos ni identificadores.
+A la API de Claude van los nombres de las apps. De los demás procesos se envía el nombre del ejecutable. Si es un intérprete como Node o Python, se añade solo el nombre del guion. También se envían cifras de memoria, CPU, minutos sin usar y minutos abierta. No van rutas, argumentos ni identificadores.
+
+Claude recibe además la hora, la app que está al frente y los minutos desde que usaste el teclado o el ratón. Sabe si hay pruebas o compilaciones de Xcode en marcha, cuántos chats de Claude Code están abiertos y cuánta memoria usan.
 
 Una vez al mes, Aligera pregunta a GitHub cuál es la última versión publicada (se puede apagar; ver abajo). Esa consulta no lleva ningún dato tuyo.
 
-El análisis del disco no manda nada a Claude ni a ningún servicio. Lo único que sale es la pregunta de git al repositorio de cada proyecto viejo (`git ls-remote`), con las credenciales de git que ya tengas. El informe queda en `disco.json`, en la carpeta del vigilante.
+El informe del disco queda en `disco.json`, en la carpeta del vigilante. No se envía a Claude ni a ningún servicio. Para comprobar los proyectos viejos, Aligera solo se conecta a sus repositorios en internet con las credenciales de git que ya tengas.
 
 ## Instalar
 

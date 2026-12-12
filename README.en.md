@@ -28,10 +28,12 @@ The «Disco» (Disk) card in the panel shows free space, has an «Analizar» (An
 |---|---|---|
 | **Aligera can clean it by itself** | Things that are recreated automatically: Xcode builds unused for 14 days or belonging to projects no longer on disk, and device symbols from earlier versions (the newest one of each device is kept) | Deletes them with the «Limpiar lo seguro» (Clean the safe ones) button |
 | **I recommend deleting it; you decide** | Old projects that are complete in their online repository, old worktrees with no changes, `build`, `node_modules` and similar folders of idle projects, chats older than 30 days, large unopened downloads, unused simulators, large caches, symbols of a device that has since been updated to a newer version, and large apps with no signs of use | Asks for a yes for each one. Anything that is not recreated goes to the Trash |
-| **It takes space, but do not delete it yet** | Old projects that are missing something: unpushed commits, uncommitted changes, stashed changes, no online repository, or a repository that no longer has everything | Only says what is missing |
+| **It takes space, but do not delete it yet** | Old projects with unpushed commits, uncommitted or stashed changes, or no complete copy online. Also projects with submodules or Git LFS files, or whose status git could not read | Explains why you should keep them |
 | **In use** | Anything touched recently | Only shows it |
 
-To say a project «is complete online», Aligera asks the repository at that moment (`git ls-remote`) and checks that it has the commits of every local branch. With no connection it does not recommend it. Before deleting anything it checks it again, and if it changed since the analysis it leaves it alone.
+For a project to count as «complete online», its repository must have an internet address (`https://`, `ssh://`, `git://` or `user@host:path`). A folder on the same disk does not count.
+
+Aligera checks that repository with `git ls-remote` and verifies that it has the commits from every local branch. If needed, it downloads just the commits, without the project files, into a temporary folder that it then deletes. When offline, it does not recommend deleting the project. It always checks the repository again before deleting the project.
 
 To know whether an iPhone or iPad has been updated, it asks Xcode which devices it knows and which version they run (`devicectl`). If it cannot tell, it leaves the symbols as they were.
 
@@ -46,7 +48,7 @@ It opens with «Abrir la ventana de Disco» (Open the Disk window), in the «Dis
 - **One list per group and one per area** (Projects, Apps, Simulators, Xcode, Claude, Downloads, Caches). Each item says what it is, how much it takes, the recommendation and where it is, with «Mostrar en el Finder» (Show in Finder) and, when it can be deleted, «Borrar…» (Delete…) or «A la Papelera…» (To the Trash…). The checkboxes let you pick several and delete them together, and long lists have a search box.
 - **Before deleting**, a dialog that separates what is deleted for good from what goes to the Trash and asks for your yes. Afterwards it says what it did with each item, what it left alone and why.
 - **Lo que se ha hecho** (What has been done): the analyses and deletions, taken from the log.
-- **Ajustes** (Settings): the days of each rule, the minimum size, whether it asks GitHub about projects and the folders where it looks for projects (only inside your home folder: outside it Aligera deletes nothing), with «Volver a los de fábrica» (Back to defaults).
+- **Ajustes** (Settings): the days of each rule, the minimum size, whether it checks each project's online repository and the folders where it looks for projects (only inside your home folder: outside it Aligera deletes nothing), with «Volver a los de fábrica» (Back to defaults).
 
 The thresholds (days and sizes) and the folders where it looks for projects are changed there or with `vigilante-ram disco ajuste` and `disco carpeta`. They are kept in `config.json`, under `"disco"`; a value equal to the default is not stored. The defaults are at the top of `disco.py`.
 
@@ -54,20 +56,25 @@ The thresholds (days and sizes) and the folders where it looks for projects are 
 
 These override whatever Claude says:
 
+- If `config.json` has an error, the panel tells you. Aligera keeps the file without overwriting it and pauses all automatic actions, including requests to Claude, until you fix it.
 - It never touches the apps in `nunca_tocar` (Claude, Finder, Terminal, Energiza, Activity Monitor, System Settings).
 - It only closes windowed apps that have gone unused for 30 minutes or more, and with the normal macOS quit: an app with unsaved changes asks first.
 - For Xcode, Android Studio, Simulator and background processes (such as the Android emulator) it only warns.
 - It does not touch a simulator while it has tests running, or right after; if some tests don't say which simulator they run on, it touches none. It also leaves Gradle daemons alone during a build and right after.
 - Disk cleaning only goes into shut-down simulators, never a booted one or one Xcode is about to boot, and it checks again right before deleting. It only deletes those two folders: it does not follow links or leave the simulator's folder.
-- The disk analysis deletes nothing. When deleting, each item is checked again at that moment. It never touches the chats' `memory` folder, a project with anything unpushed, a build while another build is running, an open or protected app, or anything outside the places the analysis itself reviews. It does not follow links.
+- The disk analysis deletes nothing. If the analysis has changed since you saw it, Aligera cancels the deletion. It also checks each item again just before deleting it. If the item has changed, it leaves it in place.
+- It never touches the chats' `memory` folder, a project with anything unpushed, a build while another build is running, an open or protected app, or anything outside the places the analysis itself reviews. It does not follow links.
+- For CocoaPods, Aligera only offers to delete the public index (`trunk` and `master`). It leaves private spec repositories alone.
 
 ### What leaves your Mac
 
-Only app and process names go to the Claude API, plus numbers: memory, CPU, minutes unused and minutes open. No paths, arguments or identifiers.
+The Claude API receives app names. For other processes, it receives the name of the executable. If that is an interpreter such as Node or Python, Aligera adds only the script name. It also sends memory and CPU usage, minutes unused and minutes open. No paths, arguments or identifiers are sent.
+
+Claude also receives the time, the app in front and the minutes since you last used the keyboard or mouse. It knows whether Xcode tests or builds are running, how many Claude Code chats are open and how much memory they use.
 
 Once a month, Aligera asks GitHub for the latest published version (you can turn this off; see below). That request carries no data about you.
 
-The disk analysis sends nothing to Claude or to any service. The only thing that leaves is git's question to the repository of each old project (`git ls-remote`), with the git credentials you already have. The report stays in `disco.json`, in the watcher's folder.
+The disk report stays in `disco.json`, in the watcher's folder. It is never sent to Claude or to any service. To check old projects, Aligera connects only to their online repositories with your existing git credentials.
 
 ## Install
 
