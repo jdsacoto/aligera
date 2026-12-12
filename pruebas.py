@@ -21,6 +21,13 @@ import vigilante as v
 AHORA = 1_800_000_000.0
 JBR = "/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin/java"
 GRADLE = JBR + " -Xmx2g -cp /Users/x/.gradle/lib/gradle-daemon-main-8.9.jar org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.9"
+CLIENTE_GRADLE_9 = (JBR + " -Xmx64m -Xms64m -Dorg.gradle.appname=gradlew -jar "
+                   "/Users/x/Documents/Finanzas-android/android/gradle/wrapper/gradle-wrapper.jar :app:connectedDebugAndroidTest")
+LIB_GRADLE_9 = "/Users/x/.gradle/wrapper/dists/gradle-9.9.2-bin/97064c5p4ehinw82kldqczj5t/gradle-9.9.2/lib"
+DAEMON_GRADLE_9 = (JBR + " --add-opens=java.base/java.lang=ALL-UNNAMED -Xmx2g -Dfile.encoding=UTF-8 "
+                   "-Duser.country=EC -Duser.language=en -Duser.variant -cp " + LIB_GRADLE_9 + "/gradle-daemon-main-9.9.2.jar"
+                   " -javaagent:" + LIB_GRADLE_9 + "/agents/gradle-instrumentation-agent-9.9.2.jar"
+                   " org.gradle.launcher.daemon.bootstrap.GradleDaemon 9.9.2")
 KOTLIN = JBR + " -Dkotlin.daemon.jvm.options=x org.jetbrains.kotlin.daemon.KotlinCompileDaemon"
 UDID = "0A4A8DC7-017A-40C7-AD9A-C5C449EA4B63"
 OTRO_UDID = "5B1E2C3D-4F50-4A6B-8C7D-9E0F1A2B3C4D"
@@ -173,6 +180,26 @@ class Lectores(unittest.TestCase):
         self.assertEqual(datos[10], (1536.0, 3.5))
         self.assertAlmostEqual(datos[20][0], 6000 / 1024)
 
+    def test_pgrep_busca_el_jar_y_distingue_al_cliente_de_los_daemons(self):
+        sis = v.Sistema()
+        llamadas = []
+
+        def correr(args):
+            llamadas.append(args)
+            return "42 " + comando
+
+        sis.correr = correr
+        for comando, hay_cliente in (
+                (CLIENTE_GRADLE_9, True), (JBR + " -jar /p/gradle-wrapper.jar build", True),
+                (DAEMON_GRADLE_9, False), (DAEMON_GRADLE_9 + " -Dorg.gradle.appname=gradlew", False),
+                (DAEMON_GRADLE_9.replace(" -cp ", " -cp gradle-wrapper.jar:"), False),
+                (KOTLIN + " gradle-wrapper.jar", False)):
+            with self.subTest(comando=comando):
+                self.assertEqual(sis.actividad_de_desarrollo()["gradle"], hay_cliente)
+                args = llamadas.pop()
+                self.assertEqual(args[:2], ["/usr/bin/pgrep", "-fl"])
+                self.assertIn(r"gradle-wrapper\.jar", args[2])
+
     def test_lsappinfo(self):
         salida = ''' 8) "Finder" ASN:0x0-0x14014:
     bundleID="com.apple.finder"
@@ -262,6 +289,45 @@ class ReglaGradle(unittest.TestCase):
     def test_no_toca_los_recientes_ni_los_ocupados(self):
         self.assertEqual(v.regla_gradle(tabla(proc(1, GRADLE, 1800, 0.1, minutos=4)), cfg()), [])
         self.assertEqual(v.regla_gradle(tabla(proc(1, GRADLE, 1800, cpu=85.0, minutos=45)), cfg()), [])
+
+    def test_cliente_de_gradle_9_protege_el_daemon(self):
+        procesos = tabla(proc(1, DAEMON_GRADLE_9, 1800, 0.1, 45), proc(9, CLIENTE_GRADLE_9))
+        self.assertEqual(v.regla_gradle(procesos, cfg()), [])
+
+    def test_variantes_del_cliente_protegen_el_daemon(self):
+        for cliente in (JBR + " -jar /p/gradle/wrapper/gradle-wrapper.jar build",
+                        JBR + " -Dorg.gradle.appname=gradlew otra.Clase",
+                        JBR + " -classpath /p/gradle/wrapper/gradle-wrapper.jar:/p/otro.jar org.gradle.wrapper.GradleWrapperMain build",
+                        "/bin/zsh ./gradlew assembleDebug", JBR + " org.gradle.wrapper.GradleWrapperMain",
+                        JBR + " org.gradle.launcher.GradleMain", "gradle-wrapper.jar", JBR + " -jar gradle-wrapper.jar",
+                        JBR + " -Darchivo=gradle-wrapper.jar", JBR + " -cp /p/otro.jar:gradle-wrapper.jar:/p/fin.jar otra.Clase"):
+            with self.subTest(cliente=cliente):
+                procesos = tabla(proc(1, DAEMON_GRADLE_9, 1800, 0.1, 45), proc(9, cliente))
+                self.assertEqual(v.regla_gradle(procesos, cfg()), [])
+
+    def test_cliente_de_gradle_8_con_opciones_del_daemon_kotlin_protege_el_daemon(self):
+        cliente = (JBR + " -Dkotlin.daemon.jvm.options=-Xmx1g -classpath /p/gradle/wrapper/gradle-wrapper.jar "
+                   "org.gradle.wrapper.GradleWrapperMain build")
+        procesos = tabla(proc(1, DAEMON_GRADLE_9, 1800, 0.1, 45), proc(9, cliente))
+        self.assertEqual(v.regla_gradle(procesos, cfg()), [])
+
+    def test_daemon_solo_o_con_marcas_del_cliente_se_detiene(self):
+        for comando, nombre in ((DAEMON_GRADLE_9, "Ayudante de Gradle"),
+                                (DAEMON_GRADLE_9.replace(" -cp ", " -Dorg.gradle.appname=gradlew -cp "), "Ayudante de Gradle"),
+                                (DAEMON_GRADLE_9.replace(" -cp ", " -cp gradle-wrapper.jar:"), "Ayudante de Gradle"),
+                                (KOTLIN.replace(" -Dkotlin", " -Dorg.gradle.appname=gradlew -Dkotlin"), "Ayudante de Kotlin")):
+            with self.subTest(comando=comando):
+                acciones = v.regla_gradle(tabla(proc(1, comando, 1800, 0.1, 45)), cfg())
+                self.assertEqual([(a["tipo"], a["pid"], a["nombre"]) for a in acciones], [("terminar_pid", 1, nombre)])
+
+    def test_nombres_parecidos_al_cliente_no_protegen_el_daemon(self):
+        for comando in ("vim /p/gradle/wrapper/gradle-wrapper.properties", "cp gradle-wrapper.jar.bak /tmp",
+                        JBR + " -Dorg.gradle.appname=gradlew.bat", JBR + " -Dorg.gradle.appname=gradlewx",
+                        JBR + " -jar otro-gradle-wrapper.jar"):
+            with self.subTest(comando=comando):
+                procesos = tabla(proc(1, DAEMON_GRADLE_9, 1800, 0.1, 45), proc(9, comando))
+                acciones = v.regla_gradle(procesos, cfg())
+                self.assertEqual([(a["tipo"], a["pid"]) for a in acciones], [("terminar_pid", 1)])
 
     def test_no_toca_nada_si_hubo_compilacion_hace_poco(self):
         procesos = tabla(proc(1, GRADLE, 1800, 0.1, 45))
@@ -575,6 +641,14 @@ class Ciclo(unittest.TestCase):
         sis, estado = self.escena([MEM_MAL])
         sis.actividad = {"pruebas_ios": False, "gradle": True}
         v.ciclo(sis, cfg(claude={"activo": False}), estado, crear=self.nunca)
+        self.assertEqual(sis.hizo("terminar_pid"), [])
+
+    def test_con_presion_y_cliente_gradle_9_en_procesos_no_detiene_el_daemon(self):
+        procesos = tabla(proc(1, DAEMON_GRADLE_9, 1800, 0.1, 45), proc(9, CLIENTE_GRADLE_9))
+        sis = SistemaFalso([MEM_MAL], procesos)
+        informe = v.ciclo(sis, cfg(claude={"activo": False}), {}, crear=self.nunca)
+        self.assertTrue(informe["revisado"])
+        self.assertFalse(any(a["tipo"] == "terminar_pid" for a in informe["acciones"]))
         self.assertEqual(sis.hizo("terminar_pid"), [])
 
     def test_si_las_reglas_alcanzan_no_consulta(self):

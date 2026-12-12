@@ -114,7 +114,16 @@ CONFIG_BASE = {
 PRUEBAS_EN_CURSO = re.compile(r"(^|/)(xcodebuild|xctest|XCTRunner)(\s|$)|-Runner\.app/")
 PROYECTO_EN_PRUEBAS = re.compile(r"\s-(?:project|workspace)\s+(.+?)\.(?:xcodeproj|xcworkspace)/?(?=\s|$)")
 ESQUEMA_EN_PRUEBAS = re.compile(r"\s-scheme\s+(\S+)")
-CLIENTE_GRADLE = re.compile(r"GradleWrapperMain|org\.gradle\.launcher\.GradleMain|(^|/|\s)gradlew(\s|$)")
+# Gradle 9 reemplaza el script con exec java … -Dorg.gradle.appname=gradlew -jar …/gradle-wrapper.jar.
+CLIENTE_GRADLE = re.compile(
+    r"GradleWrapperMain|org\.gradle\.launcher\.GradleMain|(^|/|\s)gradlew(\s|$)"
+    r"|(?:^|[\s/=:])gradle-wrapper\.jar(?=$|[\s:])"
+    r"|(?:^|\s)-Dorg\.gradle\.appname=gradlew(?=\s|$)"
+)
+CLASES_DE_DAEMON = {
+    "org.gradle.launcher.daemon.bootstrap.GradleDaemon": "Ayudante de Gradle",
+    "org.jetbrains.kotlin.daemon.KotlinCompileDaemon": "Ayudante de Kotlin",
+}
 DEMONIO_GRADLE = re.compile(r"org\.gradle\.launcher\.daemon|GradleDaemon")
 DEMONIO_KOTLIN = re.compile(r"KotlinCompileDaemon|kotlin\.daemon")
 RUTA_APP = re.compile(r"^(/.+?\.app)/Contents/")
@@ -368,13 +377,19 @@ def hay_presion(mem, cfg):
     return mem["swap_mb"] > cfg["umbral_swap_mb"] and mem["libre_pct"] < cfg["umbral_libre_con_swap_pct"]
 
 
+def es_cliente_gradle(comando):
+    if not CLIENTE_GRADLE.search(comando):
+        return False
+    return not any(palabra in CLASES_DE_DAEMON for palabra in comando.split())
+
+
 def regla_gradle(procesos, cfg, estado=None, ahora=0):
     """Ayudantes de Gradle y Kotlin inactivos: se apagan solos en horas; aquí, ya."""
     if not cfg["reglas"].get("gradle"):
         return []
     if estado and (ahora - estado.get("ultima_compilacion_gradle", 0)) / 60 < cfg["gradle_min_minutos"]:
         return []  # hubo una compilación hace poco
-    if any(CLIENTE_GRADLE.search(p["comando"]) for p in procesos.values()):
+    if any(es_cliente_gradle(p["comando"]) for p in procesos.values()):
         return []  # hay una compilación en curso
     acciones = []
     for p in procesos.values():
@@ -889,11 +904,12 @@ class Sistema:
     def actividad_de_desarrollo(self):
         """¿Hay ahora mismo pruebas de iOS o una compilación de Gradle? (consulta barata)"""
         salida = self.correr(["/usr/bin/pgrep", "-fl",
-                              "xcodebuild|xctest|XCTRunner|-Runner\\.app/|gradlew|GradleWrapperMain|GradleMain"])
+                              r"xcodebuild|xctest|XCTRunner|-Runner\.app/|gradlew|GradleWrapperMain|GradleMain"
+                              r"|gradle-wrapper\.jar"])
         comandos = [linea.split(None, 1)[1] for linea in salida.splitlines() if " " in linea.strip()]
         pruebas = [c for c in comandos if PRUEBAS_EN_CURSO.search(c)]
         return {"pruebas_ios": bool(pruebas), "comandos_pruebas": pruebas,
-                "gradle": any(CLIENTE_GRADLE.search(c) for c in comandos)}
+                "gradle": any(es_cliente_gradle(c) for c in comandos)}
 
     def sigue_vivo(self, pid):
         try:
