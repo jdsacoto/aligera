@@ -27,6 +27,7 @@ import disco as dk
 
 AHORA = 1_800_000_000.0
 JBR = "/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin/java"
+QEMU_ANDROID = "/Users/x/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless"
 GRADLE = JBR + " -Xmx2g -cp /Users/x/.gradle/lib/gradle-daemon-main-8.9.jar org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.9"
 KOTLIN = JBR + " -Dkotlin.daemon.jvm.options=x org.jetbrains.kotlin.daemon.KotlinCompileDaemon"
 UDID = "0A4A8DC7-017A-40C7-AD9A-C5C449EA4B63"
@@ -48,6 +49,14 @@ def proc(pid, comando, mem=0.0, cpu=0.0, minutos=120.0, ppid=0, ejecutable=None)
         ejecutable = JBR if comando == JBR or comando.startswith(JBR + " ") else comando.split()[0]
     return {"pid": pid, "ppid": ppid, "minutos": minutos, "comando": comando,
             "ejecutable": ejecutable, "mem_mb": mem, "cpu": cpu}
+
+
+def datos_de_argv(ruta, argv, entorno=()):
+    # KERN_PROCARGS2 añade argc al principio. La ruta y su relleno ocupan múltiplos de 8 bytes.
+    cabecera = os.fsencode(ruta) + b"\0"
+    cabecera += b"\0" * (-len(cabecera) % 8)
+    cadenas = b"".join(os.fsencode(palabra) + b"\0" for palabra in (*argv, *entorno))
+    return len(argv).to_bytes(4, sys.byteorder) + cabecera + cadenas
 
 
 def tabla(*procesos):
@@ -224,11 +233,10 @@ class Lectores(unittest.TestCase):
     def test_nombres_sin_rutas(self):
         node = "/opt/homebrew/bin/node"
         motor = "/Users/x/Library/Application Support/Cosa/bin/motor"
-        emulador = "/Users/x/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless"
-        self.assertEqual(v.nombre_corto(node + " --max-old-space-size=4096 /Users/x/secreto/a.js", node), "node a.js")
-        self.assertEqual(v.nombre_corto("node /Users/x/Documents/Finanzas/server.js --port 3000", node), "node server.js")
-        self.assertEqual(v.nombre_corto(motor, motor), "motor")
-        self.assertEqual(v.nombre_corto(emulador + " -avd ProyectoPrivado_temp -no-window", emulador), "Emulador de Android")
+        self.assertEqual(v.nombre_corto(node, "/Users/x/secreto/a.js"), "node a.js")
+        self.assertEqual(v.nombre_corto(node, "/Users/x/Documents/Finanzas/server.js"), "node server.js")
+        self.assertEqual(v.nombre_corto(motor), "motor")
+        self.assertEqual(v.nombre_corto(QEMU_ANDROID), "Emulador de Android")
         self.assertEqual(v.ruta_de_app("/Applications/Google Chrome.app/Contents/Frameworks/X.framework/Helpers/"
                                        "Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper --type=renderer"),
                          "/Applications/Google Chrome.app")
@@ -402,7 +410,8 @@ class Candidatos(unittest.TestCase):
             proc(31, "/Users/x/Library/Application Support/Claude/claude-code/2.1/claude.app/Contents/MacOS/claude --resume", 340),
             proc(40, "/Applications/Xcode.app/Contents/MacOS/Xcode", 1200),
             proc(50, "/Applications/Notas.app/Contents/MacOS/Notas", 80),
-            proc(60, "node /Users/x/Documents/Proyecto Secreto/server.js --token abc123", 450, 1.0, 600),
+            dict(proc(60, "node /Users/x/Documents/Proyecto Secreto/server.js --token abc123", 450, 1.0, 600),
+                 guion="server.js"),
             proc(70, "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer -daemon", 900),
             proc(80, LAUNCHD_SIM, 20), proc(81, "/algo/RuntimeRoot/usr/libexec/backboardd", 800, ppid=80),
             proc(90, JBR + " -jar huerfano.jar", 700, 0.0, 50),
@@ -718,7 +727,7 @@ class Panel(unittest.TestCase):
             proc(30, "/Applications/Claude.app/Contents/MacOS/Claude", 1500),
             proc(31, "/Users/x/Library/Application Support/Claude/claude-code/2.1/claude.app/Contents/MacOS/claude --resume", 340),
             proc(32, "/Users/x/Library/Application Support/Claude/claude-code/2.1/claude.app/Contents/MacOS/claude --resume", 300),
-            proc(60, "/Users/x/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless -avd Privado", 8387),
+            proc(60, "servidor ClientePrivado contrato.pdf", 8387, ejecutable=QEMU_ANDROID),
             proc(80, LAUNCHD_SIM, 20), proc(81, "/algo/RuntimeRoot/usr/libexec/backboardd", 800, ppid=80),
             proc(1, GRADLE, 1800), proc(2, KOTLIN, 900),
             proc(70, "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer -daemon", 900),
@@ -846,7 +855,7 @@ class CierreTrasLaConsulta(unittest.TestCase):
             informe = v.ciclo(sis, cfg(), estado, forzar=True, crear=lambda: cliente)
         resumen = v.resumen_amigable(informe)
         textos = [linea["texto"] for linea in resumen["lineas"]]
-        self.assertIn("No cerré Fotos: la estabas usando.", textos)
+        self.assertIn("No cerré Fotos: la volviste a abrir o la estás usando.", textos)
         self.assertFalse(any("No encontré nada seguro" in texto for texto in textos))
         self.assertEqual(resumen["liberado_mb"], 0)
         self.assertEqual(sis.hizo("cerrar_app"), [])
@@ -857,8 +866,12 @@ class CierreTrasLaConsulta(unittest.TestCase):
                          proc(20, apps[1]["ruta"] + "/Contents/MacOS/Fotos", 800))
         cliente = ClienteFalso({"decisiones": [decision("c1", "cerrar"), decision("c2", "cerrar")],
                                 "resumen": "Cerrar dos apps"})
-        for cambio in ([dict(apps[1], al_frente=True)], [dict(apps[1], pid=21)],
-                       [dict(apps[1], bundle="otra.id")], []):
+        en_uso = "No cerré Fotos: la volviste a abrir o la estás usando."
+        cerrada = "No cerré Fotos: ya estaba cerrada."
+        for cambio, nota in (([dict(apps[1], al_frente=True)], en_uso),
+                             ([dict(apps[1], pid=21)], en_uso),
+                             ([dict(apps[1], bundle="otra.id")], cerrada),
+                             ([], cerrada)):
             with self.subTest(cambio=cambio):
                 sis = SistemaFalso([MEM_MAL], procesos, apps)
                 estado = {"ultimo_frente": {a["bundle"]: AHORA - 90 * 60 for a in apps}}
@@ -867,10 +880,6 @@ class CierreTrasLaConsulta(unittest.TestCase):
                 self.assertEqual(sis.hizo("cerrar_app"), [("cerrar_app", 10)])
                 self.assertEqual([a["pid"] for a in informe["acciones"]], [10])
                 self.assertEqual(estado["ultimo_frente"]["fotos.id"], AHORA)
-                if cambio and cambio[0]["al_frente"]:
-                    nota = "No cerré Fotos: la estabas usando."
-                else:
-                    nota = "No cerré Fotos: se cerró o se volvió a abrir mientras tanto."
                 self.assertEqual(sis.notas[-1], "[claude] " + nota)
                 self.assertIn({"tipo": "info", "texto": nota}, v.resumen_amigable(informe)["lineas"])
 
@@ -915,38 +924,175 @@ class MedidaDeMemoria(unittest.TestCase):
 
 
 class NombresPrivados(unittest.TestCase):
-    def test_solo_el_ejecutable_o_el_nombre_del_primer_guion(self):
-        for comando, nombre in (
-            ("convertidor contrato.pdf", "convertidor"),
-            ("python3 informe.py ClientePrivado", "python3 informe.py"),
-            ("node --inspect /equipo/lector.mjs ClientePrivado.js", "node lector.mjs"),
-            ("node --trace-warnings ./lector.cjs", "node lector.cjs"),
-            ("bun run ./cliente.ts", "bun cliente.ts"),
-            ("deno run archivo.ts", "deno archivo.ts"),
-            ("ruby --verbose registro.rb ClientePrivado", "ruby registro.rb"),
-            ("perl -w ./equipo/lector.pl", "perl lector.pl"),
-            ("python3.11 /equipo/lector.py contrato.pdf", "python3.11 lector.py"),
-            ("python tarea.py /privado/segunda.py", "python tarea.py"),
-            ('node "/equipo/Cliente Privado.js" --port 3000', "node"),
-            ("node /equipo/Cliente Privado.js --port 3000", "node"),
-            ("python3 --archivo=ClientePrivado.py contrato.pdf", "python3"),
-            ("nodejs contrato.js", "nodejs"),
+    def test_el_aviso_del_emulador_android_con_titulo_cambiado(self):
+        procesos = tabla(proc(60, "servidor ClientePrivado contrato.pdf", 800, ejecutable=QEMU_ANDROID))
+        sis, estado = SistemaFalso([MEM_MAL], procesos), {}
+        cliente = ClienteFalso({"decisiones": [decision("c1", "avisar", "Ocupa memoria")]})
+        with patch.dict(sys.modules, {"anthropic": SimpleNamespace()}):
+            informe = v.ciclo(sis, cfg(), estado, crear=lambda: cliente)
+        v.informar(sis, cfg(), informe, estado)
+        enviado = cliente.pedidos[0][1]["messages"][0]["content"]
+        self.assertEqual(json.loads(enviado)["candidatos"][0]["nombre"], "Emulador de Android")
+        self.assertNotIn("ClientePrivado", enviado)
+        self.assertNotIn("contrato.pdf", enviado)
+        self.assertEqual(sis.avisos, [("Aligera: Emulador de Android ocupa 800 MB", "Ocupa memoria")])
+        registro = "\n".join("2026-12-12 10:00:00  " + nota for nota in sis.notas)
+        self.assertIn("Aviso: Emulador de Android (800 MB): Ocupa memoria",
+                      [hecho["texto"] for hecho in v.hechos_del_registro(registro)])
+
+    def test_el_respaldo_del_emulador_android_distingue_otras_maquinas(self):
+        corto = "qemu-system-aar"  # ucomm puede estar recortado
+        titulo = "qemu-system-aarch64 -avd ClientePrivado"
+        for ejecutable, comando, nombre in (
+            (corto, titulo, "Emulador de Android"),
+            (corto, "qemu-system-aarch64 -avd-otro", corto),
+            ("/Applications/UTM.app/Contents/MacOS/qemu-system-aarch64", titulo, "qemu-system-aarch64"),
+            ("/opt/homebrew/bin/qemu-system-x86_64", QEMU_ANDROID + " -avd ClientePrivado", "qemu-system-x86_64"),
+            ("editor", titulo, "editor"),
         ):
-            with self.subTest(comando=comando):
-                self.assertEqual(v.nombre_corto(comando, comando.split()[0]), nombre)
+            with self.subTest(ejecutable=ejecutable, comando=comando):
+                procesos = tabla(proc(60, comando, 800, ejecutable=ejecutable))
+                pedido = json.loads(self.pedido_de_prueba(procesos))
+                self.assertEqual(pedido["candidatos"][0]["nombre"], nombre)
+                fila = v.lo_que_ocupa(procesos, [], {}, cfg(), AHORA)[0]
+                self.assertEqual(fila["nombre"], nombre)
+                self.assertEqual(fila["nota"], "encendido" if nombre == "Emulador de Android" else "en segundo plano")
+
+    def pedido_de_prueba(self, procesos):
+        cliente = ClienteFalso()
+        candidatos = v.armar_candidatos(procesos, [], {}, cfg(), AHORA)
+        with patch.dict(sys.modules, {"anthropic": SimpleNamespace()}):
+            v.consultar_claude(cliente, cfg(), candidatos, v.contexto_para_claude(procesos, [], MEM_MAL))
+        return cliente.pedidos[0][1]["messages"][0]["content"]
+
+    def nombre(self, ejecutable, argv, entorno=()):
+        datos = datos_de_argv(ejecutable, argv, entorno)
+        return v.nombre_corto(ejecutable, v.argumento_del_guion(datos, ejecutable))
+
+    def test_libproc_lee_la_ruta_en_su_buffer_y_admite_pid_inaccesible(self):
+        def leer(pid, memoria, largo):
+            self.assertEqual(largo, len(memoria))
+            if pid == 42:
+                memoria.value = b"/opt/bin/node"
+                return len(memoria.value)
+            return 0
+
+        v.lector_de_rutas.cache_clear()
+        self.addCleanup(v.lector_de_rutas.cache_clear)
+        with patch.object(v.ctypes, "CDLL") as cargar:
+            cargar.return_value.proc_pidpath.side_effect = leer
+            self.assertEqual(v.ruta_del_pid(42), "/opt/bin/node")
+            self.assertEqual(v.ruta_del_pid(55), "")
+            cargar.assert_called_once_with("/usr/lib/libproc.dylib")
+
+    def test_un_titulo_borrado_no_convierte_el_entorno_en_argumentos(self):
+        ruta = "/opt/bin/node"
+        entorno = ["EDITOR=/opt/bin/node", "RUTA=/privado/ClientePrivado.js"]
+        for argumentos in (["", "node"], ["", ""], ["node", "-v"]):
+            with self.subTest(argumentos=argumentos):
+                self.assertEqual(self.nombre(ruta, argumentos, entorno), "node")
+        # Si cambió el PID entre las dos lecturas, los argumentos pertenecen a otro ejecutable.
+        datos = datos_de_argv("/opt/bin/editor", ["node", "ClientePrivado.js"])
+        self.assertEqual(v.argumento_del_guion(datos, ruta), "")
+
+    def test_un_enlace_al_interprete_conserva_el_nombre_del_guion(self):
+        with tempfile.TemporaryDirectory() as carpeta:
+            for destino in ("python3.12", "Python.app/Contents/MacOS/Python"):
+                with self.subTest(destino=destino):
+                    real = Path(carpeta).resolve() / destino
+                    real.parent.mkdir(parents=True, exist_ok=True)
+                    real.touch()
+                    enlace = Path(carpeta) / ("entorno-" + real.name) / "bin" / "python3"
+                    enlace.parent.mkdir(parents=True)
+                    enlace.symlink_to(real)
+                    datos = datos_de_argv(enlace, ["python3", "-u", "/equipo/lector.py"])
+                    guion = v.argumento_del_guion(datos, str(real))
+                    self.assertEqual(guion, "/equipo/lector.py")
+                    self.assertEqual(v.nombre_corto(str(real), guion), real.name.lower() + " lector.py")
+
+    def test_python_app_aparece_como_python_y_protege_el_guion(self):
+        app = "/opt/Python.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python"
+        otra = "/opt/Otra.app/Contents/MacOS/Python"
+        guion = "/equipo/lector.py"
+        sis = v.Sistema()
+        salidas = {"pid=,ppid=,etime=,command=": "88 1 30:00 python3 ClientePrivado.py",
+                   "pid=,ucomm=": "88 Python", "pid,mem,cpu": "PID MEM %CPU\n88 800M 0.0"}
+        sis.correr = lambda args, **kw: salidas[args[-1]]
+        for real, titulo, archivo, esperado in (
+            (app, app, guion, "python lector.py"),
+            (app, "Python ClientePrivado", guion, "python"),
+            (app, app, "/equipo/ClientePrivado!.py", "python"),
+            (otra, otra, guion, "python lector.py"),
+            ("", "Python", guion, "python lector.py"),
+        ):
+            with self.subTest(real=real, titulo=titulo, archivo=archivo):
+                datos = datos_de_argv(real or app, [titulo, "-u", archivo, "ClientePrivado"])
+                with patch.object(v, "ruta_del_pid", return_value=real), \
+                        patch.object(v, "argumento_del_pid", side_effect=lambda pid, ej: v.argumento_del_guion(datos, ej)):
+                    enviado = self.pedido_de_prueba(sis.procesos())
+                self.assertEqual(json.loads(enviado)["candidatos"][0]["nombre"], esperado)
+                self.assertNotIn("ClientePrivado", enviado)
+
+    def test_solo_el_ejecutable_o_el_nombre_del_primer_guion(self):
+        for ejecutable, argumentos, nombre in (
+            ("convertidor", ["contrato.pdf"], "convertidor"),
+            ("python3", ["informe.py", "ClientePrivado"], "python3 informe.py"),
+            ("PyThOn3.12", ["informe.py"], "python3.12 informe.py"),
+            ("NoDe", ["lector.js"], "node lector.js"),
+            ("MiEditor", ["lector.js"], "MiEditor"),
+            ("node", ["--inspect", "/equipo/lector.mjs", "ClientePrivado.js"], "node lector.mjs"),
+            ("node", ["--trace-warnings", "./lector.cjs"], "node lector.cjs"),
+            ("bun", ["run", "./cliente.ts"], "bun"),
+            ("deno", ["run", "archivo.ts"], "deno"),
+            ("ruby", ["--verbose", "registro.rb", "ClientePrivado"], "ruby registro.rb"),
+            ("perl", ["-w", "./equipo/lector.pl"], "perl lector.pl"),
+            ("python3.11", ["/equipo/lector.py", "contrato.pdf"], "python3.11 lector.py"),
+            ("python", ["tarea.py", "/privado/segunda.py"], "python tarea.py"),
+            ("node", ["/equipo/Cliente Privado.js", "--port", "3000"], "node"),
+            ("node", ["parte.js privada", "secreto.js"], "node"),
+            ("node", ["lector🙂.js"], "node"),
+            ("node", ["lector'privado'.js"], "node"),
+            ("node", ["datos", "/privado/otro.js"], "node"),
+            ("node", ["-v"], "node"),
+            ("python3", ["--archivo=ClientePrivado.py", "contrato.pdf"], "python3"),
+            ("nodejs", ["contrato.js"], "nodejs"),
+        ):
+            with self.subTest(argumentos=argumentos):
+                self.assertEqual(self.nombre(ejecutable, [ejecutable] + argumentos,
+                                             entorno=["AUTOR=/privado/ClientePrivado.js"]), nombre)
 
     def test_sin_ejecutable_confirmado_oculta_el_nombre_y_los_argumentos(self):
         for ejecutable, argumentos, esperado in (
-            ("/Clientes Privados/herramientas/convertidor", " contrato.pdf", "convertidor"),
-            (JBR, " ClientePrivado --informe contrato.pdf", "java"),
-            ("/opt/Equipo Privado/bin/python3.12", " -u /Clientes Privados/informe.py ClientePrivado", "python3.12 informe.py"),
-            ("/opt/homebrew/bin/node", " --inspect /equipo/servidor.js ClientePrivado.js", "node servidor.js"),
+            ("/Clientes Privados/herramientas/convertidor", ["contrato.pdf"], "convertidor"),
+            (JBR, ["ClientePrivado", "--informe", "contrato.pdf"], "java"),
+            ("/opt/Equipo Privado/bin/python3.12", ["-u", "/Clientes Privados/informe.py"], "python3.12 informe.py"),
+            ("/opt/homebrew/bin/node", ["--inspect", "/equipo/servidor.js", "ClientePrivado.js"], "node servidor.js"),
         ):
             with self.subTest(ejecutable=ejecutable):
-                comando = ejecutable + argumentos
-                self.assertEqual(v.nombre_corto(comando), "?")
-                self.assertEqual(v.nombre_corto(comando, ""), "?")
-                self.assertEqual(v.nombre_corto(comando, ejecutable), esperado)
+                self.assertEqual(v.nombre_corto(None, "ClientePrivado.js"), "?")
+                self.assertEqual(v.nombre_corto("", "ClientePrivado.js"), "?")
+                self.assertEqual(self.nombre(ejecutable, [ejecutable] + argumentos), esperado)
+
+    def test_un_titulo_reescrito_no_llega_a_la_api(self):
+        for titulo in ("servidor ClientePrivado contrato.pdf", "node ClientePrivado", "node ClientePrivado.js"):
+            for ruta in ("/opt/bin/node", ""):
+                with self.subTest(titulo=titulo, ruta=ruta):
+                    sis = v.Sistema()
+                    salidas = {"pid=,ppid=,etime=,command=": "80 1 30:00 " + titulo,
+                               "pid=,comm=": "80 " + titulo, "pid=,ucomm=": "80 node" + " " * 12,
+                               "pid,mem,cpu": "PID MEM %CPU\n80 800M 1.0"}
+                    sis.correr = lambda args, **kw: salidas[args[-1]]
+                    # El título entero ocupa argv[0], incluso cuando contiene espacios.
+                    datos = datos_de_argv("/opt/bin/node", [titulo, "secreto.js"])
+                    with patch.object(v, "ruta_del_pid", return_value=ruta, create=True), \
+                            patch.object(v, "argumento_del_pid", create=True,
+                                         side_effect=lambda pid, ejecutable: v.argumento_del_guion(datos, ejecutable)):
+                        procesos = sis.procesos()
+                    self.assertEqual(procesos[80]["ejecutable"], ruta or "node")
+                    enviado = self.pedido_de_prueba(procesos)
+                    self.assertEqual(json.loads(enviado)["candidatos"][0]["nombre"], "node")
+                    for privado in ("ClientePrivado", "contrato.pdf", "secreto.js"):
+                        self.assertNotIn(privado, enviado)
 
     def test_el_ejecutable_se_une_por_pid_y_sus_argumentos_no_llegan_a_la_api(self):
         ruta = "/opt/Mis Programas/Motor local"
@@ -954,22 +1100,57 @@ class NombresPrivados(unittest.TestCase):
         salidas = {
             "pid=,ppid=,etime=,command=": "88 1 30:00 %s contrato.pdf\n89 1 40:00 python3 informe.py ClientePrivado\n"
                                         "90 1 40:00 %s diario.docx\n91 1 40:00 dato.conf argumento\n" % (ruta, JBR),
-            "pid=,comm=": "  90 %s\n  89 /opt/bin/python3\n  88 %s\n" % (JBR, ruta),
+            "pid=,ucomm=": "90 java\n 89 python3\n",
             "pid,mem,cpu": "PID MEM %CPU\n88 800M 1.0\n89 750M 0.0\n90 700M 0.0\n91 650M 1.0\n",
         }
         sis.correr = lambda args, **kw: salidas[args[-1]]
-        procesos = sis.procesos()
-        candidatos = v.armar_candidatos(procesos, [], {}, cfg(), AHORA)
-        cliente = ClienteFalso()
-        v.consultar_claude(cliente, cfg(), candidatos, v.contexto_para_claude(procesos, [], MEM_MAL))
-        cuerpo = json.loads(cliente.pedidos[0][1]["messages"][0]["content"])
+        with patch.object(v, "ruta_del_pid", side_effect=lambda pid: {88: ruta, 90: JBR}.get(pid, "")), \
+                patch.object(v, "argumento_del_pid", return_value="informe.py"):
+            procesos = sis.procesos()
+        cuerpo = json.loads(self.pedido_de_prueba(procesos))
         self.assertEqual([c["nombre"] for c in cuerpo["candidatos"]], ["Motor local", "python3 informe.py", "java", "?"])
         for privado in ("contrato.pdf", "ClientePrivado", "diario.docx", "dato.conf", "/opt/", "/Applications/"):
             self.assertNotIn(privado, str(cuerpo))
 
 
 class CompilacionDeAndroid(unittest.TestCase):
-    def test_la_suma_de_cpu_o_un_trabajador_renuevan_el_margen(self):
+    def test_java_enlazado_con_espacios_reconoce_y_revalida_la_clase_principal(self):
+        with tempfile.TemporaryDirectory() as carpeta:
+            real = Path(carpeta).resolve() / "JDK real/bin/java"
+            real.parent.mkdir(parents=True)
+            real.touch()
+            enlace = real.parents[2] / "java de prueba"
+            enlace.symlink_to(real.parents[1])
+            java = str(enlace / "bin/java")
+            gradle = "org.gradle.launcher.daemon.bootstrap.GradleDaemon"
+            kotlin = "org.jetbrains.kotlin.daemon.KotlinCompileDaemon"
+            for clase, esperado in ((gradle, "Ayudante de Gradle"), (kotlin, "Ayudante de Kotlin"),
+                                    ("Editor", None)):
+                with self.subTest(clase=clase):
+                    # El nombre de la clase también puede aparecer en el classpath o después de la clase real.
+                    argv = [java, "-cp", "/Mi proyecto/" + gradle, clase, gradle]
+                    datos = datos_de_argv(real, argv)
+                    comando = " ".join(argv)
+                    salidas = {"pid=,ppid=,etime=,command=": "42 1 02:00:00 " + comando,
+                               "pid,mem,cpu": "PID MEM %CPU\n42 400M 0.0", "command=": comando}
+                    sis = v.Sistema()
+                    sis.correr = lambda args, **kw: salidas[args[-1]]
+                    with patch.object(v, "ruta_del_pid", return_value=str(real)), \
+                            patch.object(v, "datos_de_argumentos_del_pid", create=True, return_value=datos) as leer, \
+                            patch.object(v.os, "kill") as detener:
+                        acciones = v.regla_gradle(sis.procesos(), cfg())
+                        self.assertEqual([a["nombre"] for a in acciones], [esperado] if esperado else [])
+                        self.assertEqual(sis.terminar_pid(42), bool(esperado))
+                        if esperado:
+                            detener.assert_called_once_with(42, v.signal.SIGTERM)
+                        else:
+                            detener.assert_not_called()
+                        detener.reset_mock()
+                        leer.return_value = b""  # Si ya no se puede verificar, descarta la identificación anterior.
+                        self.assertFalse(sis.terminar_pid(42))
+                        detener.assert_not_called()
+
+    def test_la_suma_de_cpu_o_un_ejecutor_de_pruebas_renuevan_el_margen(self):
         trabajador = "java worker.org.gradle.process.internal.worker.GradleWorkerMain"
         persistente = trabajador + " Gradle Worker Daemon 3"
         for cpu, comando in ((1.0, "proceso hijo"), (1.0, persistente), (0.0, trabajador + " Gradle Test Executor 2")):
@@ -989,6 +1170,19 @@ class CompilacionDeAndroid(unittest.TestCase):
                 procesos[25]["medido"] = False
                 acciones = v.regla_gradle(procesos, cfg(), estado, AHORA + 11 * 60)
                 self.assertEqual([a["pid"] for a in acciones], [22])
+
+    def test_trabajador_persistente_en_el_umbral_no_prolonga_la_espera(self):
+        procesos = tabla(proc(23, GRADLE, cpu=0.7),
+                         proc(24, "java worker.org.gradle.process.internal.worker.GradleWorkerMain Gradle Worker Daemon",
+                              cpu=1.0, ppid=23),
+                         proc(25, "proceso hijo", cpu=0.3, ppid=24))
+        estado = {}
+        acciones = v.regla_gradle(procesos, cfg(), estado, AHORA)
+        self.assertEqual([a["pid"] for a in acciones], [23])
+        self.assertNotIn("ultima_compilacion_gradle", estado)
+        procesos[25]["cpu"] += 0.1
+        self.assertEqual(v.regla_gradle(procesos, cfg(), estado, AHORA), [])
+        self.assertEqual(estado["ultima_compilacion_gradle"], AHORA)
 
     def test_pide_java_y_la_clase_completa_como_palabra(self):
         clase = "org.gradle.launcher.daemon.bootstrap.GradleDaemon"
@@ -1011,9 +1205,10 @@ class CompilacionDeAndroid(unittest.TestCase):
                                         (JBR, JBR + " -Darchivo=GradleDaemon.java", False),
                                         (JBR, KOTLIN, True)):
             with self.subTest(comando=comando), patch.object(v.os, "kill") as detener:
-                salidas = {"comm=": ruta, "command=": comando}
+                salidas = {"ucomm=": os.path.basename(ruta), "command=": comando}
                 sis.correr = lambda args, **kw: salidas[args[-1]]
-                self.assertEqual(sis.terminar_pid(20), esperado)
+                with patch.object(v, "ruta_del_pid", return_value=ruta):
+                    self.assertEqual(sis.terminar_pid(20), esperado)
                 if esperado:
                     detener.assert_called_once_with(20, v.signal.SIGTERM)
                 else:
@@ -1035,10 +1230,13 @@ class ProcesosSinMedir(unittest.TestCase):
         sis = v.Sistema()
         salidas = {
             "pid=,ppid=,etime=,command=": "22 1 01:30:00 %s\n23 1 01:30:00 %s\n" % (GRADLE, LAUNCHD_SIM),
-            "pid=,comm=": "22 %s\n23 launchd_sim\n" % JBR,
+            "pid=,ucomm=": "",
             "pid,mem,cpu": "",
         }
         sis.correr = lambda args, **kw: salidas[args[-1]]
+        rutas = patch.object(v, "ruta_del_pid", side_effect={22: JBR, 23: "launchd_sim"}.__getitem__)
+        rutas.start()
+        self.addCleanup(rutas.stop)
         sims = [{"udid": UDID, "nombre": "iPad"}]
         procesos = sis.procesos()
         self.assertEqual(v.regla_gradle(procesos, cfg()), [])
@@ -1128,7 +1326,7 @@ class ConfigConError(unittest.TestCase):
                 ajustes = v.cargar_config(self.config)
                 self.assertTrue(ajustes["_error_config"])
                 if "\n" in contenido:
-                    self.assertIn("línea 2, columna 13", ajustes["_error_config"])
+                    self.assertIn("sobra una coma al final de la línea 2", ajustes["_error_config"])
                 self.assertFalse(ajustes["claude"]["activo"])
                 self.assertFalse(ajustes["claude"]["puede_cerrar_apps"])
                 self.assertFalse(any(ajustes["reglas"].values()))
@@ -1168,7 +1366,7 @@ class ConfigConError(unittest.TestCase):
                     self.assertEqual(codigo, 1)
                     mensaje = json.loads(salida)["error"] if "--json" in args else salida
                     self.assertIn("config.json", mensaje)
-                    self.assertIn("línea 2, columna 20", mensaje)
+                    self.assertIn("sobra una coma al final de la línea 2", mensaje)
                     self.assertEqual(self.config.read_text(), contenido)
 
     def test_panel_informa_el_error_y_lo_quita_al_corregirlo(self):
@@ -1194,17 +1392,29 @@ class ConfigConError(unittest.TestCase):
         self.assertFalse(self.pausa.exists())
 
     def test_la_coma_sobrante_se_identifica_en_objetos_y_listas(self):
-        for texto, lugar, tipo in (('{\n "claude": {},\n}', "línea 2, columna 14", "object"),
-                                   ('{\n "lista": [\n  1,\n ]\n}', "línea 3, columna 4", "array")):
+        for texto, linea, tipo in (('{\n "claude": {},\n}', 2, "object"),
+                                   ('{\n "lista": [\n  1,\n ]\n}', 3, "array")):
             with self.subTest(texto=texto):
                 self.config.write_text(texto)
                 error = v.cargar_config(self.config)["_error_config"]
-                self.assertIn(lugar, error)
-                self.assertIn("sobra la coma", error)
+                self.assertEqual(error, "sobra una coma al final de la línea %d" % linea)
                 # En Python 3.13 el lector apunta directamente a la coma.
                 en_la_coma = json.JSONDecodeError("Illegal trailing comma before end of " + tipo, texto, texto.index(","))
                 with patch.object(v.json, "loads", side_effect=en_la_coma):
                     self.assertEqual(v.cargar_config(self.config)["_error_config"], error)
+
+    def test_lee_config_con_bom_y_explica_vacios_y_mayusculas(self):
+        self.config.write_text('{"notificaciones": false}', encoding="utf-8-sig")
+        self.assertIs(v.cargar_config(self.config)["notificaciones"], False)
+        for texto, motivo in (("", "está vacío"), (" \n ", "está vacío"),
+                              ('{"x": True}', "escribe true en minúsculas"),
+                              ('{"x": [False]}', "escribe false en minúsculas"),
+                              ('{"x": None}', "escribe null en minúsculas")):
+            with self.subTest(texto=texto):
+                self.config.write_text(texto)
+                self.assertIn(motivo, v.cargar_config(self.config)["_error_config"])
+        self.config.write_text('{"ejemplo": "True o None"}')
+        self.assertEqual(v.leer_ajustes_propios(self.config)["ejemplo"], "True o None")
 
     def test_doble_coma_y_errores_junto_a_comas_validas(self):
         for texto, lugar, motivo in (
@@ -1260,11 +1470,11 @@ class ConfigConError(unittest.TestCase):
 
     def test_ajustes_de_disco_entregan_el_error_con_el_formato_de_la_ventana(self):
         self.config.write_text("[42]")
-        with patch.object(dk, "principal", side_effect=AssertionError("leyó ajustes dañados")):
+        with patch.object(dk, "Disco", return_value=SimpleNamespace(carpeta=self.config.parent)):
             for args in (("ajustes",), ("ajuste", "dias_proyecto", "45"), ("carpeta", "quitar", "~/Documents")):
                 with self.subTest(args=args):
                     codigo, salida = self.orden("disco", *args, "--json")
-                    self.assertEqual(codigo, 1)
+                    self.assertEqual(codigo, 0 if args[0] == "ajustes" else 1)
                     datos = json.loads(salida)
                     self.assertIn("config.json", datos["error"])
                     self.assertEqual(datos["numeros"], {})
@@ -1273,7 +1483,7 @@ class ConfigConError(unittest.TestCase):
                     self.assertIs(datos["cambiado"], False)
                     self.assertEqual(datos["carpetas"], [])
             codigo, salida = self.orden("disco", "ajustes")
-            self.assertEqual(codigo, 1)
+            self.assertEqual(codigo, 0)
             self.assertIn("config.json", salida)
 
 
@@ -2009,6 +2219,18 @@ class CasoDeDisco(unittest.TestCase):
 
 
 class DiscoProyectos(CasoDeDisco):
+    def test_proyecto_sin_ningun_commit_se_queda_en_cuidado(self):
+        ruta = self.casa / "Developer" / "Nuevo"
+        ruta.mkdir()
+        git_de_prueba(ruta, "init", "-q", "-b", "main")
+        (ruta / "pendiente.txt").write_text("Por guardar")
+        for dias in (0, 60):
+            with self.subTest(dias=dias):
+                envejecer(ruta, dias)
+                h = self.uno(self.hallazgos(dk.analizar_proyectos), "proyecto")
+                self.assertEqual((h["clase"], h["accion"]), ("cuidado", None))
+                self.assertEqual(h["consejo"], "No lo borres: no tiene ningún commit todavía.")
+
     def test_viejo_y_todo_subido_se_recomienda_borrar(self):
         ruta = self.proyecto()
         h = self.uno(self.hallazgos(dk.analizar_proyectos), "proyecto")
@@ -2938,6 +3160,59 @@ class DiscoAplicarConCuidado(CasoDeDisco):
 
 
 class DiscoInformeYOrdenes(CasoDeDisco):
+    def test_ordenes_directas_del_disco_con_ajustes_danados(self):
+        self.d.carpeta.mkdir()
+        ruta = self.d.carpeta / "config.json"
+        contenido = '{"disco": null,}'
+        ruta.write_text(contenido)
+        informe = '{"cuando": 7}'
+        self.d.ruta_informe.write_text(informe)
+        error = v.mensaje_de_config(v.cargar_config(ruta)["_error_config"])
+        ordenes = (["analizar"], ["aplicar", "seguro"], ["ajuste", "dias_proyecto", "45"],
+                   ["carpeta", "quitar", "~/Documents"], ["ajustes"], ["informe"])
+        with patch.object(dk, "analizar", side_effect=AssertionError("empezó a analizar")), \
+                patch.object(dk, "aplicar", side_effect=AssertionError("intentó borrar")), patch.object(os, "nice"):
+            for orden in ordenes:
+                with self.subTest(orden=orden):
+                    salida = StringIO()
+                    with redirect_stdout(salida):
+                        codigo = dk.principal(orden + ["--json"], d=self.d)
+                    datos = json.loads(salida.getvalue())
+                    self.assertEqual(codigo, 0 if orden[0] in ("informe", "ajustes") else 1)
+                    if orden[0] == "informe":
+                        self.assertEqual(datos, {"cuando": 7})
+                    elif orden[0] == "aplicar":
+                        self.assertEqual(datos, {"lineas": [{"tipo": "error", "texto": error}],
+                                                 "liberado_mb": 0, "papelera_mb": 0})
+                    else:
+                        self.assertEqual(datos["error"], error)
+                        if orden[0] in ("ajustes", "ajuste", "carpeta"):
+                            self.assertEqual(datos["numeros"], {})
+                    self.assertEqual(ruta.read_text(), contenido)
+                    self.assertEqual(self.d.ruta_informe.read_text(), informe)
+                    self.assertFalse(self.d.ruta_progreso.exists())
+
+    def test_disco_py_ajustes_json_entrega_lo_que_lee_la_app(self):
+        motor = self.d.carpeta
+        motor.mkdir()
+        for modulo in (v, dk):
+            shutil.copy(modulo.__file__, motor)
+        (motor / "config.json").write_text(json.dumps({"disco": {
+            "dias_proyecto": 47, "comprobar_en_linea": False, "carpetas_proyectos": ["~/Developer", "~/Otra"]
+        }}), encoding="utf-8-sig")
+        ejecucion = subprocess.run([sys.executable, str(motor / "disco.py"), "ajustes", "--json"],
+                                   cwd=motor, env=dict(os.environ, HOME=str(self.casa)),
+                                   capture_output=True, text=True, timeout=15)
+        self.assertEqual(ejecucion.returncode, 0, ejecucion.stderr)
+        datos = json.loads(ejecucion.stdout)
+        fabrica = {k: dk.CONFIG_DISCO[k] for k in dk.AJUSTABLES}
+        self.assertEqual(datos["de_fabrica"], fabrica)
+        self.assertEqual(datos["numeros"], dict(fabrica, dias_proyecto=47))
+        self.assertIs(datos["comprobar_en_linea"], False)
+        self.assertIs(datos["cambiado"], True)
+        self.assertIsNone(datos["error"])
+        self.assertEqual(datos["carpetas"], [{"ruta": "~/Developer", "existe": True}, {"ruta": "~/Otra", "existe": False}])
+
     def test_el_informe_ordena_suma_y_explica(self):
         self.proyecto()
         ruta = self.casa / "Library" / "Developer" / "Xcode" / "DerivedData" / "Vieja-abcdefghijklmnopqrstuvwxyzab"
@@ -3069,11 +3344,15 @@ class DiscoInformeYOrdenes(CasoDeDisco):
         self.assertIn(self.casa / "Documents", raices)
 
     def test_no_arranca_dos_analisis_a_la_vez(self):
-        dk.guardar_json(self.d.ruta_progreso, {"pid": os.getppid(), "fase": "Proyectos", "paso": 3, "de": 7, "cuando": time.time()})
-        codigo, texto, _ = self.correr("analizar")
-        self.assertEqual((codigo, texto.strip()), (1, "Ya hay un análisis en marcha."))
-        dk.guardar_json(self.d.ruta_progreso, {"pid": 999999, "fase": "x", "paso": 1, "de": 7, "cuando": time.time()})    # uno que murió
-        self.assertEqual(self.correr("analizar")[0], 0)
+        pid = os.getpid() + 1
+        dk.guardar_json(self.d.ruta_progreso, {"pid": pid, "fase": "Proyectos", "paso": 3, "de": 7, "cuando": time.time()})
+        with patch.object(dk.os, "kill", return_value=None) as comprobar:
+            codigo, texto, _ = self.correr("analizar")
+            self.assertEqual((codigo, texto.strip()), (1, "Ya hay un análisis en marcha."))
+            comprobar.assert_called_once_with(pid, 0)
+        with patch.object(dk.os, "kill", side_effect=ProcessLookupError) as comprobar:
+            self.assertEqual(self.correr("analizar")[0], 0)
+            comprobar.assert_called_once_with(pid, 0)
 
     def test_palabras(self):
         self.assertEqual([dk.quieto(n, "tocado", "sin tocar") for n in (0.2, 1.5, 16)], ["tocado hoy", "tocado ayer", "sin tocar hace 16 días"])
@@ -3397,7 +3676,7 @@ class DiscoRaicesYAjustes(CasoDeDisco):
         ruta = self.d.carpeta / "config.json"
         ruta.parent.mkdir()
         for contenido in (b'{"incompleto"', b'["esto no es un objeto"]', b'null', b'\xff',
-                          b'{"otro":NaN}', b'{"otro":Infinity}'):
+                          b'{"disco":[]}', b'{"otro":NaN}', b'{"otro":Infinity}'):
             for orden in (["ajuste", "dias_proyecto", "45"], ["ajuste", "fabrica"],
                           ["carpeta", "quitar", "~/Developer"]):
                 with self.subTest(contenido=contenido, orden=orden):
@@ -3407,7 +3686,7 @@ class DiscoRaicesYAjustes(CasoDeDisco):
                         codigo = dk.principal(orden + ["--json"], self.cfg(), anotado.append, self.d)
                     self.assertEqual((codigo, anotado, ruta.read_bytes()), (1, [], contenido))
                     self.assertEqual(json.loads(salida.getvalue())["error"],
-                                     "Tu config.json tiene un error y no lo toco. Arréglalo o vuelve a los ajustes de fábrica.")
+                                     v.mensaje_de_config(v.cargar_config(ruta)["_error_config"]))
 
     def test_informe_config_y_progreso_usan_temporales_distintos_en_su_carpeta(self):
         from unittest.mock import patch
@@ -3673,6 +3952,128 @@ class DiscoAccionesSeguras(CasoDeDisco):
         self.d.compilando = False
         self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "ok")
         self.assertEqual(self.d.simuladores_borrados, [UDID])
+
+
+class PrivacidadDelRepositorio(unittest.TestCase):
+    @unittest.skipUnless((Path(__file__).resolve().parent / ".git").exists(), "requiere la copia de desarrollo")
+    def test_git_ignora_la_clave_la_compilacion_y_los_temporales(self):
+        with tempfile.TemporaryDirectory() as carpeta:
+            git_de_prueba(carpeta, "init", "-q")
+            shutil.copyfile(Path(__file__).with_name(".gitignore"), Path(carpeta) / ".gitignore")
+            nombres = [".clave-abcdef", ".build/Aligera", ".disco.json.abc.tmp", ".config.json.abc.tmp",
+                       "config.json.abc.tmp", "estado.json.abc.tmp", ".disco-progreso.json.abc.tmp"]
+            ignorados = git_de_prueba(carpeta, "-c", "core.excludesFile=" + os.devnull, "check-ignore", *nombres)
+            self.assertCountEqual(ignorados.splitlines(), nombres)
+
+
+class AppDeLaBarra(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        icono = Path(__file__).resolve().parent / "icono"
+        fuentes = [icono / n for n in ("main.swift", "disco.swift", "pruebas.swift")]
+        for fuente in fuentes:
+            if not fuente.is_file():
+                raise unittest.SkipTest("falta icono/%s para compilar la app" % fuente.name)
+        try:
+            subprocess.run(["/usr/bin/xcrun", "--find", "swiftc"], check=True, capture_output=True)
+        except (OSError, subprocess.CalledProcessError):
+            raise unittest.SkipTest("no se encuentra el compilador de Swift (swiftc)")
+
+        temporal = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temporal.cleanup)
+        raiz = Path(temporal.name)
+        cls.binario = raiz / "AligeraDePrueba"
+        subprocess.run(["/usr/bin/xcrun", "swiftc", "-D", "PRUEBAS", "-module-cache-path", str(raiz / "modulos"),
+                        "-target", os.uname().machine + "-apple-macos14.0", "-o", str(cls.binario),
+                        *map(str, fuentes)],
+                       check=True)
+
+    def setUp(self):
+        temporal = tempfile.TemporaryDirectory()
+        self.addCleanup(temporal.cleanup)
+        self.casa = Path(temporal.name)
+        self.motor = self.casa / "motor"
+        python = self.motor / "venv/bin/python"
+        python.parent.mkdir(parents=True)
+        python.symlink_to(sys.executable)
+        # El modelo llama a este doble. No se abre la app ni se consulta el servicio de macOS.
+        (self.motor / "vigilante.py").write_text(
+            'import json, os, sys\n'
+            'if sys.argv[1] == "panel":\n'
+            '    print(json.dumps(dict(total_gb=16, credencial=False, consulta=False, cierre=True,\n'
+            '                          avisos=True, ocupan=[], hechos=[])))\n'
+            '    sys.exit(0)\n'
+            'if sys.argv[1] == "interruptor" and os.environ["CASO"] == "guardado":\n'
+            '    sys.exit(0)\n'
+            'if sys.argv[1] == "disco":\n'
+            '    print(json.dumps({"error": "Mensaje del motor"}))\n'
+            'else:\n'
+            '    print("Mensaje del motor")\n'
+            'sys.exit(1)\n')
+
+    def ejecutar_modelo(self, caso, hogar_fijo=None):
+        entorno = dict(os.environ, HOME=str(self.casa), CASO=caso)
+        if hogar_fijo is None:
+            entorno.pop("CFFIXED_USER_HOME", None)
+        else:
+            entorno["CFFIXED_USER_HOME"] = str(hogar_fijo)
+        r = subprocess.run([str(self.binario), "--carpeta", str(self.motor), "--guion", "de-prueba", caso],
+                           env=entorno, capture_output=True, text=True, timeout=15)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def test_guion_usa_la_casa_indicada_o_hereda_la_del_proceso(self):
+        fijo = self.casa / "otra"
+        fijo.mkdir()
+        for indicado, esperado in ((None, self.casa), (fijo, fijo), (self.casa / "ausente", self.casa)):
+            with self.subTest(indicado=indicado):
+                self.assertEqual(self.ejecutar_modelo("hogar", indicado), str(esperado))
+
+    def test_interruptor_inmediato_bloqueo_y_respuesta_del_motor(self):
+        for caso in ("interruptor", "guardado", "disco"):
+            with self.subTest(caso=caso):
+                self.ejecutar_modelo(caso, self.casa)
+
+    def test_recargar_el_panel_quita_el_aviso_tras_reparar_los_ajustes(self):
+        self.ejecutar_modelo("recarga", self.casa)
+
+
+class PreparacionDeLaApp(unittest.TestCase):
+    def test_salta_si_falta_una_fuente_o_el_compilador(self):
+        class Copia(AppDeLaBarra):
+            pass
+
+        self.addCleanup(Copia.doClassCleanups)
+        with tempfile.TemporaryDirectory() as temporal, \
+                patch.object(sys.modules[__name__], "__file__", str(Path(temporal) / "pruebas.py")), \
+                patch.object(subprocess, "run") as ejecutar:
+            icono = Path(temporal) / "icono"
+            with self.assertRaisesRegex(unittest.SkipTest, "main.swift"):
+                Copia.setUpClass()
+            icono.mkdir()
+            fuentes = [icono / n for n in ("main.swift", "disco.swift", "pruebas.swift")]
+            for fuente in fuentes:
+                fuente.touch()
+            for fuente in fuentes:
+                with self.subTest(falta=fuente.name):
+                    fuente.unlink()
+                    with self.assertRaisesRegex(unittest.SkipTest, fuente.name):
+                        Copia.setUpClass()
+                    fuente.touch()
+            ejecutar.assert_not_called()
+
+            buscar = ["/usr/bin/xcrun", "--find", "swiftc"]
+            for fallo in (FileNotFoundError(), subprocess.CalledProcessError(1, buscar)):
+                with self.subTest(fallo=fallo):
+                    ejecutar.side_effect = fallo
+                    with self.assertRaisesRegex(unittest.SkipTest, "swiftc"):
+                        Copia.setUpClass()
+                    self.assertEqual(ejecutar.call_args.args[0], buscar)
+            # Encontrado el compilador, un fallo en las fuentes sí debe fallar la prueba.
+            ejecutar.side_effect = [subprocess.CompletedProcess(buscar, 0),
+                                    subprocess.CalledProcessError(1, "swiftc")]
+            with self.assertRaises(subprocess.CalledProcessError):
+                Copia.setUpClass()
 
 
 if __name__ == "__main__":

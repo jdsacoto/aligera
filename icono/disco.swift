@@ -226,13 +226,19 @@ extension Modelo {
         ordenDeAjustes(["ajuste", clave, valor])
     }
 
+    func cambiarComprobacionEnLinea(_ valor: Bool) {
+        guard comprobacionPendiente == nil else { return }
+        ordenDeAjustes(["ajuste", "comprobar_en_linea", valor ? "si" : "no"], comprobacion: valor)
+    }
+
     func restaurarAjustesDeDisco() { ordenDeAjustes(["ajuste", "fabrica"]) }
 
     func cambiarCarpetaDeDisco(_ orden: String, _ ruta: String) { ordenDeAjustes(["carpeta", orden, ruta]) }
 
-    private func ordenDeAjustes(_ orden: [String]) {
+    private func ordenDeAjustes(_ orden: [String], comprobacion: Bool? = nil) {
         let consulta = orden == ["ajustes"]
         guard let cuando = informeDisco?.cuando, consulta || ajustesDisco != nil else { return }
+        if let valor = comprobacion { comprobacionPendiente = valor }
         // Un vigilante antiguo puede interpretar «disco ajustes» como una limpieza de simuladores.
         // disco.py solo muestra el uso si no conoce la orden. Los cambios sí pasan por el registro del vigilante.
         let argumentos = consulta ? [carpeta.appendingPathComponent("disco.py").path] : [programa, "disco"]
@@ -251,6 +257,7 @@ extension Modelo {
                 aviso = r.codigo != 0 && !r.mensaje.isEmpty ? r.mensaje : "No pude guardar los ajustes del disco."
             }
             DispatchQueue.main.async {
+                if comprobacion != nil { self.comprobacionPendiente = nil }
                 guard self.informeDisco?.cuando == cuando else { return }
                 if let datos = datos, aviso == nil { self.ajustesDisco = datos }
                 self.avisoAjustesDisco = aviso
@@ -285,6 +292,7 @@ extension Modelo {
 
 // ----------------------------------------------------------------- ventana
 
+#if !PRUEBAS
 struct VentanaDisco: View {
     @ObservedObject var m: Modelo
 
@@ -883,14 +891,15 @@ struct VentanaDisco: View {
                         filaDeNumero("min_mb", "No listar lo que ocupe menos de", "MB", a)
                     }
                     Tarjeta(titulo: "Proyectos") {
-                        Toggle(isOn: Binding(get: { a.comprobar_en_linea },
-                                             set: { m.cambiarAjusteDeDisco("comprobar_en_linea", $0 ? "si" : "no") })) {
+                        Toggle(isOn: Binding(get: { m.comprobacionPendiente ?? a.comprobar_en_linea },
+                                             set: m.cambiarComprobacionEnLinea)) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Preguntar a GitHub (o donde esté subido) si cada proyecto está entero")
                                 Text("Solo lee: no sube nada. Apagado, se fía de lo que git recuerda de la última vez.")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                         }
+                        .disabled(m.comprobacionPendiente != nil)
                         .accessibilityLabel("Preguntar al repositorio en internet")
                         Divider()
                         Text("Carpetas donde busco proyectos").font(.callout.weight(.medium))
@@ -953,3 +962,4 @@ struct VentanaDisco: View {
         if panel.runModal() == .OK, let url = panel.url { m.cambiarCarpetaDeDisco("agregar", url.path) }
     }
 }
+#endif

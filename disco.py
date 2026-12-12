@@ -42,6 +42,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from vigilante import avisar_config_danada, leer_ajustes_propios
+
 DIR = Path(__file__).resolve().parent
 
 # Ajustes del análisis. Se cambian en config.json, dentro de "disco": {...}.
@@ -771,9 +773,14 @@ def estado_de_proyecto(d, ruta):
         else:
             cambios.append(camino)
             saltar = marca[0] in "RC"
-    cabeza = leer_git("rev-parse", "--verify", "-q", "HEAD")
+    codigo, cabeza = d.git(ruta, "rev-parse", "--verify", "-q", "HEAD")
+    # En un repositorio recién creado HEAD aún no existe. Comprueba también las demás ramas.
+    sin_commits = codigo == 1 and not leer_git("rev-list", "-1", "--all").strip()
+    if codigo != 0 and not sin_commits:
+        sin_leer = True
     puntas = {cabeza.strip()} if cabeza.strip() else set()
-    rama = leer_git("rev-parse", "--abbrev-ref", "HEAD").strip()
+    rama = (leer_git("symbolic-ref", "--short", "HEAD") if sin_commits
+            else leer_git("rev-parse", "--abbrev-ref", "HEAD")).strip()
     ramas = leer_git("for-each-ref", "--format=%(objectname) %(refname)", "refs/heads").splitlines()
     stash = leer_git("stash", "list", "--format=%H").splitlines()
     otros_arboles = 0
@@ -795,7 +802,7 @@ def estado_de_proyecto(d, ruta):
     url = leer_git("remote", "get-url", remoto).strip() if remoto else ""
 
     # Cuándo se tocó por última vez: el último commit, el índice, lo que hay a primer nivel y lo que está a medio cambiar.
-    fecha = leer_git("log", "-1", "--format=%ct", "HEAD")
+    fecha = "" if sin_commits else leer_git("log", "-1", "--format=%ct", "HEAD")
     tocado = [float(fecha.strip())] if fecha.strip().isdigit() else []
     indice = leer_git("rev-parse", "--git-path", "index").strip()
     if indice:
@@ -804,7 +811,7 @@ def estado_de_proyecto(d, ruta):
     tocado += [d.mtime(ruta / c) for c in cambios[:200]]
     return {"ruta": str(ruta), "es_arbol": es_arbol, "rama": rama, "principal": str(principal),
             "cambios": len(cambios), "sin_subir": sin_subir, "guardados": len(stash), "otros_arboles": otros_arboles, "suelto": suelto,
-            "sin_leer": sin_leer, "submodulos_o_lfs": submodulos_o_lfs, "ramas": ramas, "stash": stash,
+            "sin_leer": sin_leer, "sin_commits": sin_commits, "submodulos_o_lfs": submodulos_o_lfs, "ramas": ramas, "stash": stash,
             "remoto": remoto, "url": url, "en_internet": d.remoto_en_internet(url), "puntas": sorted(puntas),
             "ignorados": ignorados, "locales": [i for i in ignorados if not sin_valor(i)],
             "tocado": max(tocado) if tocado else 0.0, "en_linea": None}
@@ -868,6 +875,8 @@ def juzgar_proyecto(d, a, estado, en_linea=True):
     """(clase, consejo) de un proyecto. Pregunta al remoto solo si todo lo demás ya dice que se puede borrar."""
     dias = dias_desde(d, estado["tocado"])
     donde = remoto_legible(estado["url"]) or "su remoto"
+    if estado["sin_commits"] and not estado["sin_leer"]:
+        return "cuidado", "No lo borres: no tiene ningún commit todavía."
     if dias < a["dias_proyecto"] and not estado["sin_leer"]:
         return "activo", "En uso: se tocó %s." % hace(dias)
     faltas = faltas_de_proyecto(estado)
@@ -1511,26 +1520,9 @@ def aplicar(d, cfg, informe, pedidos, anotar=None):
 ERROR_CONFIG = "Tu config.json tiene un error y no lo toco. Arréglalo o vuelve a los ajustes de fábrica."
 
 
-def leer_config_ajustes(d):
-    """Un objeto para los ajustes, vacío si todavía no hay archivo, o None si está dañado."""
-    def constante_invalida(nombre):
-        raise ValueError(nombre)         # NaN e Infinity no son números de JSON
-
-    ruta = d.carpeta / "config.json"
-    try:
-        datos = json.loads(ruta.read_text(encoding="utf-8"), parse_constant=constante_invalida)
-    except FileNotFoundError:
-        return None if os.path.lexists(ruta) else {}
-    except (OSError, ValueError, RecursionError):
-        return None
-    if isinstance(datos, dict) and isinstance(datos.get("disco", {}), dict):
-        return datos
-    return None
-
-
 def ajustes_para_la_app(d):
     """Lo que enseña «Ajustes» en la ventana «Disco»: los valores de ahora y los de fábrica."""
-    a = ajustes(leer_config_ajustes(d))
+    a = ajustes(leer_ajustes_propios(d.carpeta / "config.json"))
     carpetas = [str(c) for c in a["carpetas_proyectos"]]
     return {"numeros": {clave: a[clave] for clave in AJUSTABLES},
             "de_fabrica": {clave: CONFIG_DISCO[clave] for clave in AJUSTABLES},
@@ -1543,9 +1535,7 @@ def ajustes_para_la_app(d):
 def guardar_ajuste(d, clave, valor, mensaje=""):
     """Guarda un ajuste del disco en config.json («disco»). El de fábrica no se guarda: se quita la línea."""
     ruta = d.carpeta / "config.json"
-    propio = leer_config_ajustes(d)
-    if propio is None:
-        return False, ERROR_CONFIG
+    propio = leer_ajustes_propios(ruta)
     seccion = dict(propio.get("disco") or {})
     if clave is None:        # volver a los ajustes de fábrica en una sola escritura
         for nombre in list(AJUSTABLES) + ["comprobar_en_linea", "carpetas_proyectos"]:
@@ -1596,10 +1586,7 @@ def cambiar_carpeta(d, resto):
     if len(resto) != 2 or resto[0] not in ("agregar", "quitar"):
         return False, "Uso: disco carpeta agregar <carpeta> | disco carpeta quitar <carpeta>"
     orden, texto = resto
-    config = leer_config_ajustes(d)
-    if config is None:
-        return False, ERROR_CONFIG
-    a = ajustes(config)
+    a = ajustes(leer_ajustes_propios(d.carpeta / "config.json"))
     lista = [str(c) for c in a["carpetas_proyectos"]]
     if orden == "quitar":
         if texto not in lista:
@@ -1704,22 +1691,25 @@ def principal(args, cfg=None, anotar=None, d=None):
             not re.match(r"^[a-z]+:.+", x, re.DOTALL) for x in resto):
         return uso()
     d = d or Disco()
-    if cfg is None and orden in ("analizar", "aplicar"):
-        cfg = cargar_json(d.carpeta / "config.json", {})
-    if orden in ("ajustes", "ajuste", "carpeta"):
-        bien, texto = True, ""
-        if orden != "ajustes":
-            bien, texto = (cambiar_ajuste if orden == "ajuste" else cambiar_carpeta)(d, resto)
-            if bien and texto and anotar:
-                anotar("Ajuste cambiado por el usuario: %s" % texto)
-        datos = ajustes_para_la_app(d)
-        if en_json:
-            print(json.dumps(dict(datos, error=None if bien else texto), ensure_ascii=False))
-        elif not bien:
-            print(texto)
-        else:
-            imprimir_ajustes(datos)
-        return 0 if bien else 1
+    try:
+        if cfg is None and orden in ("analizar", "aplicar"):
+            cfg = leer_ajustes_propios(d.carpeta / "config.json")
+        if orden in ("ajustes", "ajuste", "carpeta"):
+            bien, texto = True, ""
+            if orden != "ajustes":
+                bien, texto = (cambiar_ajuste if orden == "ajuste" else cambiar_carpeta)(d, resto)
+                if bien and texto and anotar:
+                    anotar("Ajuste cambiado por el usuario: %s" % texto)
+            datos = ajustes_para_la_app(d)
+            if en_json:
+                print(json.dumps(dict(datos, error=None if bien else texto), ensure_ascii=False))
+            elif not bien:
+                print(texto)
+            else:
+                imprimir_ajustes(datos)
+            return 0 if bien else 1
+    except ValueError as error:
+        return avisar_config_danada("disco", args, error)
     if orden == "analizar":
         previo = cargar_json(d.ruta_progreso, {})
         if previo.get("pid") and previo.get("pid") != os.getpid() and d.ahora() - previo.get("cuando", 0) < 1800:

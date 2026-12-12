@@ -1,5 +1,6 @@
 # Nunca al repositorio: la clave de API y lo que cambia en cada Mac.
 clave-api
+.clave-*
 estado.json
 pausa.json
 # El análisis del disco lleva nombres de carpetas y proyectos de cada Mac.
@@ -8,5 +9,6 @@ disco-progreso.json
 *.tmp
 venv/
 __pycache__/
+.build/
 .DS_Store
 dist/

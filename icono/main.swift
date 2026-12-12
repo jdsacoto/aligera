@@ -168,11 +168,11 @@ func correr(_ ruta: String, _ argumentos: [String]) -> SalidaDeOrden {
     let proceso = Process()
     proceso.executableURL = URL(fileURLWithPath: ruta)
     proceso.arguments = argumentos
-    if ruta == python, CommandLine.arguments.contains("--guion") {
+    var esCarpeta: ObjCBool = false
+    if ruta == python, CommandLine.arguments.contains("--guion"),
+       let hogar = ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"], hogar.hasPrefix("/"),
+       FileManager.default.fileExists(atPath: hogar, isDirectory: &esCarpeta), esCarpeta.boolValue {
         var entorno = ProcessInfo.processInfo.environment
-        guard let hogar = entorno["CFFIXED_USER_HOME"], !hogar.isEmpty else {
-            return SalidaDeOrden(codigo: -1, salida: "", errores: "Falta la carpeta personal de prueba.")
-        }
         entorno["HOME"] = hogar
         proceso.environment = entorno
     }
@@ -384,6 +384,11 @@ func esMasNueva(_ a: String, que b: String) -> Bool {
 
 final class Modelo: ObservableObject {
     private let colaDelPanel = DispatchQueue(label: "aligera.panel", qos: .userInitiated)
+    private let servicio: () -> Bool
+
+    init(servicio: @escaping () -> Bool = servicioEncendido) {
+        self.servicio = servicio
+    }
     @Published var memoria = leerMemoria()
     @Published var presion = false
     @Published var pausa: Date? = nil
@@ -397,6 +402,7 @@ final class Modelo: ObservableObject {
     @Published var minutosSimuladores = 30
     @Published var disco = false
     @Published var hayDisco = false   // el vigilante instalado sabe limpiar el disco de los simuladores
+    @Published private(set) var guardandoInterruptor = false
     @Published var avisoAjuste: String? = nil
     @Published var hayClave = false
     // Disco
@@ -413,6 +419,7 @@ final class Modelo: ObservableObject {
     @Published var elegidosDisco: Set<String> = []     // lo marcado para borrar de una vez
     @Published var confirmacionDisco: ConfirmacionDeDisco? = nil
     @Published var ajustesDisco: AjustesDeDisco? = nil
+    @Published var comprobacionPendiente: Bool? = nil
     @Published var avisoAjustesDisco: String? = nil
     @Published var historialDisco: [HechoDeDisco] = []
     @Published var trabajando: String? = nil
@@ -543,23 +550,28 @@ final class Modelo: ObservableObject {
         hayClave = hayClaveGuardada()
         ultimaRevision = (try? FileManager.default.attributesOfItem(atPath: rutaEstado.path))?[.modificationDate] as? Date
         colaDelPanel.async {
-            let encendido = servicioEncendido()
+            let encendido = self.servicio()
             let salida = correr(python, [programa, "panel"]).salida
             let datos = try? JSONDecoder().decode(DatosPanel.self, from: Data(salida.utf8))
             DispatchQueue.main.async {
                 self.encendido = encendido
-                if let datos = datos {
-                    self.datos = datos
-                    self.consulta = datos.consulta
-                    self.cierre = datos.cierre
-                    self.avisos = datos.avisos
-                    self.simuladores = datos.simuladores ?? true
-                    self.minutosSimuladores = datos.minutos_simuladores ?? 30
-                    self.disco = datos.disco ?? false
-                    self.hayDisco = datos.disco != nil
-                }
+                if let datos = datos { self.mostrarPanel(datos) }
             }
         }
+    }
+
+    func mostrarPanel(_ datos: DatosPanel) {
+        self.datos = datos
+        if datos.error_config == nil { avisoAjuste = nil }
+        minutosSimuladores = datos.minutos_simuladores ?? 30
+        hayDisco = datos.disco != nil
+        // Un panel pedido antes del clic todavía puede traer el valor anterior.
+        guard !guardandoInterruptor else { return }
+        consulta = datos.consulta
+        cierre = datos.cierre
+        avisos = datos.avisos
+        simuladores = datos.simuladores ?? true
+        disco = datos.disco ?? false
     }
 
     func liberar(simular: Bool) {
@@ -654,20 +666,32 @@ final class Modelo: ObservableObject {
     }
 
     func cambiar(_ nombre: String, _ valor: Bool) {
-        ejecutarAjuste(python, [programa, "interruptor", nombre, valor ? "si" : "no"])
+        let interruptores: [String: ReferenceWritableKeyPath<Modelo, Bool>] = [
+            "claude": \.consulta, "cierre": \.cierre, "avisos": \.avisos,
+            "simuladores": \.simuladores, "disco": \.disco
+        ]
+        guard !guardandoInterruptor, let propiedad = interruptores[nombre] else { return }
+        let anterior = self[keyPath: propiedad]
+        guardandoInterruptor = true
+        self[keyPath: propiedad] = valor
+        ejecutarAjuste(python, [programa, "interruptor", nombre, valor ? "si" : "no"]) { bien in
+            if !bien { self[keyPath: propiedad] = anterior }
+            self.guardandoInterruptor = false
+        }
     }
 
     func cambiarServicio() {
         ejecutarAjuste(comando, [encendido ? "parar" : "iniciar"])
     }
 
-    /// El panel muestra el valor guardado. Al terminar la orden se lo vuelve a pedir al vigilante.
-    private func ejecutarAjuste(_ ruta: String, _ argumentos: [String]) {
+    private func ejecutarAjuste(_ ruta: String, _ argumentos: [String], alTerminar: @escaping (Bool) -> Void = { _ in }) {
         colaDelPanel.async {
             let r = correr(ruta, argumentos)
             DispatchQueue.main.async {
-                self.avisoAjuste = r.codigo == 0 ? nil : (r.mensaje.isEmpty ? "No se pudo cambiar el ajuste." : r.mensaje)
-                self.cargar()
+                let bien = r.codigo == 0
+                alTerminar(bien)
+                self.avisoAjuste = bien ? nil : (r.mensaje.isEmpty ? "No se pudo cambiar el ajuste." : r.mensaje)
+                if bien { self.cargar() }
             }
         }
     }
@@ -694,6 +718,9 @@ final class Modelo: ObservableObject {
     }
 }
 
+#if PRUEBAS
+probarModelo()
+#else
 // -------------------------------------------------------------------- panel
 
 struct Tarjeta<Contenido: View>: View {
@@ -1350,6 +1377,7 @@ struct Panel: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .disabled(m.guardandoInterruptor)
             if m.hayDisco {
                 Toggle(isOn: Binding(get: { m.disco }, set: { m.cambiar("disco", $0) })) {
                     VStack(alignment: .leading, spacing: 1) {
@@ -1361,6 +1389,7 @@ struct Panel: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .disabled(m.guardandoInterruptor)
             }
         }
         .toggleStyle(.switch)
@@ -1376,6 +1405,7 @@ struct Panel: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .disabled(m.guardandoInterruptor)
             Toggle(isOn: Binding(get: { m.cierre && m.consulta }, set: { m.cambiar("cierre", $0) })) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Dejarle cerrar apps sin uso").font(.system(size: 12.5))
@@ -1385,7 +1415,7 @@ struct Panel: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .disabled(!m.consulta)
+            .disabled(!m.consulta || m.guardandoInterruptor)
 
             Divider()
             HStack(spacing: 6) {
@@ -1462,6 +1492,7 @@ struct Panel: View {
             Spacer()
             Menu {
                 Toggle("Mostrar notificaciones", isOn: Binding(get: { m.avisos }, set: { m.cambiar("avisos", $0) }))
+                    .disabled(m.guardandoInterruptor)
                 Divider()
                 Button("Buscar versiones nuevas ahora") { m.buscarVersion(manual: true) }
                 Toggle("Buscar versiones nuevas cada mes", isOn: Binding(get: { m.buscarCadaMes }, set: { m.buscarCadaMes = $0 }))
@@ -1790,3 +1821,4 @@ let icono = Icono()
 app.delegate = icono
 app.setActivationPolicy(.accessory)
 app.run()
+#endif

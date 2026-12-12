@@ -26,17 +26,18 @@ Todo queda en ~/Library/Logs/vigilante-ram.log y avisa con una notificación.
 Ajustes: config.json, en la misma carpeta que este archivo. Comando: vigilante-ram.
 """
 
+import ctypes
 import json
 import os
 import plistlib
 import re
-import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
+from functools import lru_cache
 from pathlib import Path
 
 # La carpeta donde está este archivo: ~/.claude/vigilante-ram en la copia de desarrollo,
@@ -121,8 +122,8 @@ CLASES_DE_DAEMON = {
     "org.gradle.launcher.daemon.bootstrap.GradleDaemon": "Ayudante de Gradle",
     "org.jetbrains.kotlin.daemon.KotlinCompileDaemon": "Ayudante de Kotlin",
 }
-INTERPRETE = re.compile(r"node|python(?:3(?:\.\d+)?)?|ruby|perl|bun|deno")
-EXTENSIONES_DE_GUION = (".js", ".mjs", ".cjs", ".ts", ".py", ".rb", ".pl")
+INTERPRETE = re.compile(r"node|python(?:3(?:\.\d+)?)?|ruby|perl|bun|deno", re.IGNORECASE | re.ASCII)
+NOMBRE_DE_GUION = re.compile(r"[A-Za-z0-9._-]+\.(?:js|mjs|cjs|ts|py|rb|pl)")
 RUTA_APP = re.compile(r"^(/.+?\.app)/Contents/")
 ES_SIMULADOR = re.compile(r"^(\S*/)?launchd_sim\s")   # el proceso raíz de cada simulador encendido
 # Dónde corren unas pruebas: la ruta del simulador (…/Devices/<UDID>/…) o el destino de xcodebuild (id=<UDID>).
@@ -188,8 +189,13 @@ def leer_ajustes_propios(ruta):
         raise ValueError("«%s» no es un número válido" % texto)
 
     try:
-        datos = json.loads(Path(ruta).read_text(encoding="utf-8"), parse_constant=constante_invalida)
+        texto = Path(ruta).read_text(encoding="utf-8-sig")
+        if not texto.strip():
+            raise ValueError("está vacío")
+        datos = json.loads(texto, parse_constant=constante_invalida)
     except FileNotFoundError:
+        if os.path.lexists(ruta):
+            raise ValueError("no se pudo leer el archivo al que apunta el enlace")
         return {}
     except json.JSONDecodeError as e:
         motivo = {
@@ -204,22 +210,35 @@ def leer_ajustes_propios(ruta):
         signo = e.doc[pos:pos + 1]
         previo = e.doc[:pos].rstrip(" \t\r\n")
         cierre = {"Expecting property name enclosed in double quotes": "}", "Expecting value": "]"}.get(e.msg)
-        if cierre == signo and previo.endswith(","):
+        cierre_tras_coma = cierre == signo and previo.endswith(",")
+        if cierre_tras_coma:
             # Hasta Python 3.12 el lector señala el cierre que sigue a la coma.
             pos = len(previo) - 1
+        if cierre_tras_coma or e.msg.startswith("Illegal trailing comma"):
+            linea = e.doc.count("\n", 0, pos) + 1
+            if not e.doc[pos + 1:].partition("\n")[0].strip():
+                raise ValueError("sobra una coma al final de la línea %d" % linea) from e
+            motivo = "sobra una coma"
+        elif signo == "," and cierre and previo.endswith(","):
             motivo = "sobra la coma"
-        elif signo == "," and (e.msg.startswith("Illegal trailing comma") or (cierre and previo.endswith(","))):
-            # El lector señala la coma en Python 3.13, y también la segunda de dos comas.
-            motivo = "sobra la coma"
+        elif e.msg == "Expecting value":
+            literal = re.match(r"(True|False|None)\b", e.doc[pos:])
+            if literal:
+                correcto = {"True": "true", "False": "false", "None": "null"}[literal.group()]
+                motivo = "escribe %s en minúsculas" % correcto
         linea = e.doc.count("\n", 0, pos) + 1
         columna = pos - e.doc.rfind("\n", 0, pos)
         raise ValueError("línea %d, columna %d: %s" % (linea, columna, motivo)) from e
     except UnicodeError as e:
         raise ValueError("el texto debe estar guardado en UTF-8") from e
+    except RecursionError as e:
+        raise ValueError("hay demasiadas listas o llaves unas dentro de otras") from e
     except OSError as e:
         raise ValueError("no se pudo leer el archivo") from e
     if not isinstance(datos, dict):
         raise ValueError("los ajustes deben estar dentro de llaves")
+    if not isinstance(datos.get("disco", {}), dict):
+        raise ValueError("los ajustes de disco deben estar dentro de llaves")
     return datos
 
 
@@ -259,9 +278,10 @@ def avisar_config_danada(orden, args, error):
             datos = {"error": mensaje}
     else:
         print(mensaje)
-        return 1
-    print(json.dumps(datos, ensure_ascii=False))
-    return 1
+        datos = None
+    if datos is not None:
+        print(json.dumps(datos, ensure_ascii=False))
+    return 0 if orden == "disco" and args and args[0] == "ajustes" else 1
 
 
 def mem_a_mb(texto):
@@ -432,45 +452,123 @@ def argumentos_de(comando, ejecutable):
         if resto[:1].isspace():
             return resto.lstrip()
     palabras = comando.split(None, 1)
-    if len(palabras) == 2 and os.path.basename(palabras[0]) == os.path.basename(ejecutable):
+    if len(palabras) == 2 and palabras[0] == os.path.basename(ejecutable):
         return palabras[1]
     return ""
 
 
-def nombre_corto(comando, ejecutable=None):
-    """Nombre que se puede enviar a la API. ps entrega el ejecutable separado de sus argumentos."""
-    nombre = os.path.basename(ejecutable or "")
-    if not nombre:
-        return "?"
-    if nombre.startswith("qemu-system-") and "-avd" in comando.split():
+def es_interprete(ejecutable):
+    return INTERPRETE.fullmatch(os.path.basename(ejecutable or "")) is not None
+
+
+def es_emulador_android(ejecutable, comando):
+    ejecutable = os.fspath(ejecutable or "")
+    if os.path.isabs(ejecutable):
+        return "/emulator/qemu/" in ejecutable
+    # Solo con el nombre corto del núcleo hace falta distinguir Android por la opción -avd.
+    return ejecutable.startswith("qemu-system-") and "-avd" in comando.split()
+
+
+def nombre_corto(ejecutable, argumento="", comando=""):
+    """Nombre para la API. Del comando solo se comprueba la opción -avd."""
+    if es_emulador_android(ejecutable, comando):
         return "Emulador de Android"
-    if not INTERPRETE.fullmatch(nombre):
-        return nombre
+    nombre = os.path.basename(ejecutable or "")
+    if es_interprete(ejecutable):
+        nombre = nombre.lower()
+        guion = os.path.basename(argumento)
+        if NOMBRE_DE_GUION.fullmatch(guion):
+            return nombre + " " + guion
+    return nombre or "?"
+
+
+@lru_cache(maxsize=1)
+def lector_de_rutas():
     try:
-        partes = shlex.split(argumentos_de(comando, ejecutable))
-    except ValueError:
-        return nombre
-    for i, parte in enumerate(partes):
-        if parte.startswith("-") or not parte.endswith(EXTENSIONES_DE_GUION):
-            continue
-        guion = os.path.basename(parte)
-        if any(c.isspace() for c in guion):
-            return nombre
-        # ps puede juntar dos palabras de un nombre de archivo con espacios. Si
-        # no sabemos dónde empieza su nombre, evitamos enviar solo el trozo final.
-        if (i and "/" not in parte and not partes[i - 1].startswith("-")
-                and not (nombre in ("bun", "deno") and partes[i - 1] == "run")):
-            return nombre
-        return nombre + " " + guion
-    return nombre
+        leer = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath
+    except (OSError, AttributeError):
+        return None
+    leer.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+    leer.restype = ctypes.c_int
+    return leer
 
 
-def nombre_del_daemon(comando, ejecutable):
+def ruta_del_pid(pid):
+    leer = lector_de_rutas()
+    ruta = ctypes.create_string_buffer(4096)  # PROC_PIDPATHINFO_MAXSIZE en macOS
+    return os.fsdecode(ruta.value) if leer and leer(pid, ruta, len(ruta)) > 0 else ""
+
+
+def argumentos_del_proceso(datos, ejecutable, admitir_enlace=False):
+    """KERN_PROCARGS2: argc, ruta, relleno, argv y entorno. Solo mira dentro de argv."""
+    inicio = ctypes.sizeof(ctypes.c_int)
+    argc = int.from_bytes(datos[:inicio], sys.byteorder, signed=True)
+    fin = datos.find(b"\0", inicio)
+    if argc < 2 or fin < 0:
+        return
+    ruta = os.fsdecode(datos[inicio:fin])
+    if os.path.isabs(ejecutable):
+        if ruta != ejecutable and (not os.path.isabs(ruta) or os.path.realpath(ruta) != ejecutable):
+            return
+    elif os.path.basename(ruta) != ejecutable:
+        return
+    # XNU alinea el principio de argv al tamaño de un puntero tras la ruta.
+    # Saltar todos los ceros confundiría argv[0] vacío con ese relleno.
+    relleno = -(fin + 1 - inicio) % ctypes.sizeof(ctypes.c_void_p)
+    inicio = fin + 1 + relleno
+    if any(datos[fin + 1:inicio]):
+        return
+    for i in range(argc):
+        fin = datos.find(b"\0", inicio)
+        if fin < 0:
+            break
+        palabra = os.fsdecode(datos[inicio:fin])
+        if i == 0:
+            if palabra not in (ruta, os.path.basename(ruta), ejecutable, os.path.basename(ejecutable)):
+                if not (admitir_enlace and os.path.isabs(palabra) and os.path.realpath(palabra) == ejecutable):
+                    return  # el proceso cambió su título; no tomamos nada de él
+        else:
+            yield palabra
+        inicio = fin + 1
+
+
+def argumento_del_guion(datos, ejecutable):
+    for palabra in argumentos_del_proceso(datos, ejecutable):
+        if not palabra.startswith("-"):
+            # También descartamos una asignación si el proceso alteró los separadores.
+            return "" if "=" in palabra else palabra
+    return ""
+
+
+def datos_de_argumentos_del_pid(pid):
+    # La columna command de ps pierde los límites entre argumentos con espacios.
+    try:
+        sysctl = ctypes.CDLL(None).sysctl
+        espacio = ctypes.create_string_buffer(os.sysconf("SC_ARG_MAX"))
+    except (AttributeError, OSError, ValueError):
+        return b""
+    consulta = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
+    largo = ctypes.c_size_t(len(espacio))
+    if sysctl(consulta, len(consulta), espacio, ctypes.byref(largo), None, ctypes.c_size_t(0)) != 0:
+        return b""
+    return espacio[:largo.value]
+
+
+def argumento_del_pid(pid, ejecutable):
+    return argumento_del_guion(datos_de_argumentos_del_pid(pid), ejecutable)
+
+
+def nombre_del_daemon(comando, ejecutable, pid=None):
     if os.path.basename(ejecutable) != "java":
         return None
     # La primera palabra tras las opciones de Java es la clase que se ejecuta.
     # Las palabras siguientes pueden ser archivos o argumentos de otra aplicación.
-    palabras = iter(argumentos_de(comando, ejecutable).split())
+    argumentos = argumentos_de(comando, ejecutable)
+    if not argumentos and pid is not None:
+        # Una ruta enlazada con espacios pierde su límite en ps. El núcleo conserva cada argumento.
+        palabras = argumentos_del_proceso(datos_de_argumentos_del_pid(pid), ejecutable, admitir_enlace=True)
+    else:
+        palabras = iter(argumentos.split())
     for palabra in palabras:
         if palabra in ("-jar", "-m", "--module", "--source"):
             return None
@@ -481,6 +579,12 @@ def nombre_del_daemon(comando, ejecutable):
         elif not palabra.startswith("-"):
             return CLASES_DE_DAEMON.get(palabra)
     return None
+
+
+def daemon_del_proceso(p):
+    if "daemon_java" in p:
+        return p["daemon_java"]
+    return nombre_del_daemon(p["comando"], p.get("ejecutable", ""))
 
 
 def descendientes(procesos, raiz):
@@ -527,7 +631,7 @@ def regla_gradle(procesos, cfg, estado=None, ahora=0):
         return []  # hay una compilación en curso
     acciones = []
     for p in procesos.values():
-        nombre = nombre_del_daemon(p["comando"], p.get("ejecutable", ""))
+        nombre = daemon_del_proceso(p)
         if not nombre:
             continue
         hijos = descendientes(procesos, p["pid"])
@@ -784,8 +888,9 @@ def armar_candidatos(procesos, apps, estado, cfg, ahora, ya_atendidos=()):
             continue  # ya está contado dentro de su app
         if p["comando"].startswith(RUTAS_DEL_SISTEMA) or DE_CLAUDE.search(p["comando"]):
             continue
+        nombre = nombre_corto(p.get("ejecutable"), p.get("guion", ""), p["comando"])
         candidatos.append({
-            "tipo": "proceso", "nombre": nombre_corto(p["comando"], p.get("ejecutable", "")), "bundle": None, "pid": p["pid"],
+            "tipo": "proceso", "nombre": nombre, "bundle": None, "pid": p["pid"],
             "memoria_mb": round(p["mem_mb"]), "cpu_pct": round(p["cpu"], 1),
             "minutos_sin_usar": None, "minutos_abierta": int(p["minutos"]),
         })
@@ -1028,10 +1133,22 @@ class Sistema:
     def procesos(self, con_cpu=True):
         """Con `con_cpu` toma dos muestras (la CPU sale bien); sin él, una sola y rápida."""
         procesos = interpretar_ps(self.correr(["/bin/ps", "-axo", "pid=,ppid=,etime=,command="]))
-        for linea in self.correr(["/bin/ps", "-axo", "pid=,comm="]).splitlines():
-            partes = linea.split(None, 1)
-            if len(partes) == 2 and partes[0].isdigit() and int(partes[0]) in procesos:
-                procesos[int(partes[0])]["ejecutable"] = partes[1]
+        sin_ruta = set()
+        for pid, p in procesos.items():
+            p["ejecutable"] = ruta_del_pid(pid)
+            if not p["ejecutable"]:
+                sin_ruta.add(pid)
+        if sin_ruta:
+            # Algunas rutas están protegidas. ucomm es el nombre corto del núcleo.
+            for linea in self.correr(["/bin/ps", "-axo", "pid=,ucomm="]).splitlines():
+                partes = linea.split(None, 1)
+                if len(partes) == 2 and partes[0].isdigit() and int(partes[0]) in sin_ruta:
+                    procesos[int(partes[0])]["ejecutable"] = partes[1].strip()
+        for pid, p in procesos.items():
+            if es_interprete(p["ejecutable"]):
+                p["guion"] = os.path.basename(argumento_del_pid(pid, p["ejecutable"]))
+            elif os.path.basename(p["ejecutable"]) == "java":
+                p["daemon_java"] = nombre_del_daemon(p["comando"], p["ejecutable"], pid)
         muestras = ["-l", "2", "-s", "2"] if con_cpu else ["-l", "1"]
         medidas = interpretar_top(self.correr(
             ["/usr/bin/top"] + muestras + ["-stats", "pid,mem,cpu"], timeout=40))
@@ -1076,8 +1193,8 @@ class Sistema:
     def terminar_pid(self, pid):
         # Vuelve a mirar qué es ese proceso justo antes de detenerlo.
         comando = self.correr(["/bin/ps", "-p", str(pid), "-o", "command="])
-        ejecutable = self.correr(["/bin/ps", "-p", str(pid), "-o", "comm="]).strip()
-        if not nombre_del_daemon(comando, ejecutable):
+        ejecutable = ruta_del_pid(pid) or self.correr(["/bin/ps", "-p", str(pid), "-o", "ucomm="]).strip()
+        if not nombre_del_daemon(comando, ejecutable, pid):
             return False
         try:
             os.kill(pid, signal.SIGTERM)
@@ -1357,10 +1474,10 @@ def ciclo(sis, cfg, estado, simular=False, forzar=False, permitir_consulta=True,
             informe["avisos"].append(accion)
         else:
             if not simular:
-                actual = next((a for a in sis.apps() if a["pid"] == accion["pid"]
-                               and a["bundle"] == accion["bundle"]), None)
+                instancias = [a for a in sis.apps() if a["bundle"] == accion["bundle"]]
+                actual = next((a for a in instancias if a["pid"] == accion["pid"]), None)
                 if not actual or actual["al_frente"]:
-                    motivo = "la estabas usando" if actual else "se cerró o se volvió a abrir mientras tanto"
+                    motivo = "la volviste a abrir o la estás usando" if instancias else "ya estaba cerrada"
                     nota = "No cerré %s: %s." % (accion["nombre"], motivo)
                     informe["notas"].append(nota)
                     sis.anotar("[claude] " + nota)
@@ -1541,18 +1658,18 @@ def lo_que_ocupa(procesos, apps, estado, cfg, ahora, cuantos=6):
             continue
         if p["pid"] in del_simulador:
             grupo, nota = "sim:" + del_simulador[p["pid"]], ""
+        elif es_emulador_android(p.get("ejecutable"), c):
+            grupo, nota = "Emulador de Android", "encendido"
         elif CHAT_DE_CLAUDE.search(c):
             grupo, nota = "Chats de Claude Code", "abiertos"
-        elif "qemu-system" in c and "-avd" in c:
-            grupo, nota = "Emulador de Android", "encendido"
-        elif nombre_del_daemon(c, p.get("ejecutable", "")):
+        elif daemon_del_proceso(p):
             grupo, nota = "Ayudantes de Gradle", "en segundo plano"
         elif PRUEBAS_EN_CURSO.search(c):
             grupo, nota = "Pruebas de Xcode", "en curso"
         elif c.startswith(RUTAS_DEL_SISTEMA) or DE_CLAUDE.search(c) or p["mem_mb"] < 300:
             continue
         else:
-            grupo, nota = nombre_corto(c, p.get("ejecutable", "")), "en segundo plano"
+            grupo, nota = nombre_corto(p.get("ejecutable"), p.get("guion", "")), "en segundo plano"
         g = grupos.setdefault(grupo, {"nombre": grupo, "mb": 0.0, "nota": nota, "n": 0})
         g["mb"] += p["mem_mb"]
         g["n"] += 1 if (grupo != "Chats de Claude Code" or p["mem_mb"] >= 100) else 0
@@ -1726,7 +1843,7 @@ def principal(argv):
     cfg = cargar_config()
     error = cfg.get("_error_config")
     if error and (orden in ("liberar", "estado", "revisar", "interruptor")
-                  or (orden == "disco" and argv[2:3] != ["informe"])):
+                  or (orden == "disco" and argv[2:3] not in (["informe"], ["ajustes"]))):
         return avisar_config_danada(orden, argv[2:], error)
     estado = cargar_json(RUTA_ESTADO, {})
     estado["pausado_hasta"] = cargar_json(RUTA_PAUSA, {}).get("hasta", 0)
