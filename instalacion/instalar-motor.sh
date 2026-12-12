@@ -6,7 +6,7 @@
 #
 # --sin-arranque: no toca launchd (para pruebas).
 # Códigos de salida: 0 bien · 3 falta Python de Apple · 4 la app no está en una carpeta fija · 1 otro error.
-set -u
+set -eu
 MOTOR="${0:A:h:h}"          # Aligera.app/Contents/Resources/motor
 DESTINO="${1:?falta la carpeta de destino}"
 APP="${2:?falta la ruta de la app}"
@@ -27,7 +27,7 @@ fi
 
 echo "1/4  Archivos del vigilante"
 mkdir -p "$DESTINO/instalacion" || exit 1
-cp -f "$MOTOR/vigilante.py" "$MOTOR/disco.py" "$MOTOR/pruebas.py" "$MOTOR/VERSION" "$DESTINO/" || exit 1
+cp -f "$MOTOR/vigilante.py" "$MOTOR/disco.py" "$MOTOR/pruebas.py" "$DESTINO/" || exit 1
 cp -f "$MOTOR/instalacion/"* "$DESTINO/instalacion/" || exit 1
 chmod +x "$DESTINO/instalacion/vigilante-ram" "$DESTINO/instalacion/instalar-motor.sh"
 # Los ajustes del usuario no se pisan nunca.
@@ -63,4 +63,5 @@ if (( ARRANQUE )); then
   launchctl bootout "gui/$(id -u)/local.vigilante-ram" 2>/dev/null && sleep 1
   launchctl bootstrap "gui/$(id -u)" "$AGENTES/local.vigilante-ram.plist" || exit 1
 fi
+cp -f "$MOTOR/VERSION" "$DESTINO/VERSION" || exit 1
 echo "Listo."
