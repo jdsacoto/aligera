@@ -15,8 +15,11 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 import vigilante as v
@@ -31,8 +34,20 @@ OTRO_UDID = "5B1E2C3D-4F50-4A6B-8C7D-9E0F1A2B3C4D"
 LAUNCHD_SIM = "launchd_sim /Users/x/Library/Developer/CoreSimulator/Devices/%s/data/var/run/launchd_bootstrap.plist" % UDID
 
 
-def proc(pid, comando, mem=0.0, cpu=0.0, minutos=120.0, ppid=1):
-    return {"pid": pid, "ppid": ppid, "minutos": minutos, "comando": comando, "mem_mb": mem, "cpu": cpu}
+def setUpModule():
+    # La limpieza relee la pausa antes de cada borrado, incluso en los simuladores de prueba.
+    temporal = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(temporal.cleanup)
+    pausa = patch.object(v, "RUTA_PAUSA", Path(temporal.name) / "pausa.json")
+    pausa.start()
+    unittest.addModuleCleanup(pausa.stop)
+
+
+def proc(pid, comando, mem=0.0, cpu=0.0, minutos=120.0, ppid=0, ejecutable=None):
+    if ejecutable is None:
+        ejecutable = JBR if comando == JBR or comando.startswith(JBR + " ") else comando.split()[0]
+    return {"pid": pid, "ppid": ppid, "minutos": minutos, "comando": comando,
+            "ejecutable": ejecutable, "mem_mb": mem, "cpu": cpu}
 
 
 def tabla(*procesos):
@@ -207,11 +222,13 @@ class Lectores(unittest.TestCase):
         self.assertEqual(v.interpretar_simuladores("no es json"), [])
 
     def test_nombres_sin_rutas(self):
-        self.assertEqual(v.nombre_corto("/opt/homebrew/bin/node --max-old-space-size=4096 /Users/x/secreto/a.js"), "node")
-        self.assertEqual(v.nombre_corto("node /Users/x/Documents/Finanzas/server.js --port 3000"), "node server.js")
-        self.assertEqual(v.nombre_corto("/Users/x/Library/Application Support/Cosa/bin/motor"), "motor")
-        self.assertEqual(v.nombre_corto("/Users/x/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless"
-                                        " -avd ProyectoPrivado_temp -no-window"), "Emulador de Android")
+        node = "/opt/homebrew/bin/node"
+        motor = "/Users/x/Library/Application Support/Cosa/bin/motor"
+        emulador = "/Users/x/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless"
+        self.assertEqual(v.nombre_corto(node + " --max-old-space-size=4096 /Users/x/secreto/a.js", node), "node a.js")
+        self.assertEqual(v.nombre_corto("node /Users/x/Documents/Finanzas/server.js --port 3000", node), "node server.js")
+        self.assertEqual(v.nombre_corto(motor, motor), "motor")
+        self.assertEqual(v.nombre_corto(emulador + " -avd ProyectoPrivado_temp -no-window", emulador), "Emulador de Android")
         self.assertEqual(v.ruta_de_app("/Applications/Google Chrome.app/Contents/Frameworks/X.framework/Helpers/"
                                        "Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper --type=renderer"),
                          "/Applications/Google Chrome.app")
@@ -797,6 +814,637 @@ class Panel(unittest.TestCase):
         self.assertEqual([l["tipo"] for l in r["lineas"]], ["info", "error"])
         r = v.resumen_amigable(dict(base, acciones=[], consulta={"resumen": "Todo está en uso", "uso": {}}))
         self.assertEqual(r["lineas"][-1], {"tipo": "claude", "texto": "Claude: Todo está en uso"})
+
+
+class OrdenDiscoDelMotor(unittest.TestCase):
+    def test_distingue_limpieza_simulacion_y_subordenes(self):
+        self.assertEqual(v.modo_de_disco([]), "limpiar")
+        self.assertEqual(v.modo_de_disco(["--simular"]), "simular")
+        for orden in ("analizar", "informe", "aplicar", "ajustes", "ajuste", "carpeta"):
+            self.assertEqual(v.modo_de_disco([orden, "--json"]), "suborden")
+
+    def test_uso_incorrecto_devuelve_dos_antes_de_leer_archivos_o_limpiar(self):
+        for argumentos in (["--help"], ["analziar"], ["--simular", "--x"], ["--simular", "--simular"]):
+            with self.subTest(argumentos=argumentos), redirect_stdout(StringIO()) as salida:
+                with patch.object(v, "cargar_config", side_effect=AssertionError("leyó la configuración")) as config, \
+                        patch.object(v, "cargar_json") as leer, \
+                        patch.object(v, "Sistema") as sistema, patch.object(v, "revision_de_disco") as limpieza:
+                    self.assertEqual(v.principal(["vigilante.py", "disco"] + argumentos), 2)
+                self.assertIn("Uso: disco", salida.getvalue())
+                for colaborador in (config, leer, sistema, limpieza):
+                    colaborador.assert_not_called()
+
+
+class CierreTrasLaConsulta(unittest.TestCase):
+    def test_liberar_explica_el_unico_cierre_omitido(self):
+        fotos = app("Fotos", "fotos.id", 20)
+        procesos = tabla(proc(20, fotos["ruta"] + "/Contents/MacOS/Fotos", 800))
+        sis = SistemaFalso([MEM_MAL], procesos, [fotos])
+        cliente = ClienteFalso({"decisiones": [decision("c1", "cerrar")], "resumen": "Cerrar Fotos"})
+        estado = {"ultimo_frente": {"fotos.id": AHORA - 90 * 60}}
+        with patch.object(sis, "apps", side_effect=[[fotos], [dict(fotos, al_frente=True)]]):
+            informe = v.ciclo(sis, cfg(), estado, forzar=True, crear=lambda: cliente)
+        resumen = v.resumen_amigable(informe)
+        textos = [linea["texto"] for linea in resumen["lineas"]]
+        self.assertIn("No cerré Fotos: la estabas usando.", textos)
+        self.assertFalse(any("No encontré nada seguro" in texto for texto in textos))
+        self.assertEqual(resumen["liberado_mb"], 0)
+        self.assertEqual(sis.hizo("cerrar_app"), [])
+
+    def test_relee_antes_de_cada_cierre_y_recuerda_el_ultimo_uso(self):
+        apps = [app("Notas", "notas.id", 10), app("Fotos", "fotos.id", 20)]
+        procesos = tabla(proc(10, apps[0]["ruta"] + "/Contents/MacOS/Notas", 900),
+                         proc(20, apps[1]["ruta"] + "/Contents/MacOS/Fotos", 800))
+        cliente = ClienteFalso({"decisiones": [decision("c1", "cerrar"), decision("c2", "cerrar")],
+                                "resumen": "Cerrar dos apps"})
+        for cambio in ([dict(apps[1], al_frente=True)], [dict(apps[1], pid=21)],
+                       [dict(apps[1], bundle="otra.id")], []):
+            with self.subTest(cambio=cambio):
+                sis = SistemaFalso([MEM_MAL], procesos, apps)
+                estado = {"ultimo_frente": {a["bundle"]: AHORA - 90 * 60 for a in apps}}
+                with patch.object(sis, "apps", side_effect=[apps, apps, cambio]):
+                    informe = v.ciclo(sis, cfg(), estado, crear=lambda: cliente)
+                self.assertEqual(sis.hizo("cerrar_app"), [("cerrar_app", 10)])
+                self.assertEqual([a["pid"] for a in informe["acciones"]], [10])
+                self.assertEqual(estado["ultimo_frente"]["fotos.id"], AHORA)
+                if cambio and cambio[0]["al_frente"]:
+                    nota = "No cerré Fotos: la estabas usando."
+                else:
+                    nota = "No cerré Fotos: se cerró o se volvió a abrir mientras tanto."
+                self.assertEqual(sis.notas[-1], "[claude] " + nota)
+                self.assertIn({"tipo": "info", "texto": nota}, v.resumen_amigable(informe)["lineas"])
+
+
+class EdadDeAppReabierta(unittest.TestCase):
+    def test_el_tiempo_sin_uso_no_puede_venir_de_la_sesion_anterior(self):
+        notas = app("Notas", "notas.id", 70)
+        principal = proc(70, notas["ruta"] + "/Contents/MacOS/Notas", 20, minutos=2.8)
+        ayudante = proc(71, notas["ruta"] + "/Contents/MacOS/Ayudante", 600, minutos=90)
+        for procesos, esperado in ((tabla(principal, ayudante), 2), (tabla(ayudante), None)):
+            with self.subTest(edad=esperado):
+                candidatos = v.armar_candidatos(procesos, [notas], {"ultimo_frente": {"notas.id": AHORA - 7200}},
+                                                cfg(), AHORA)
+                self.assertEqual(candidatos[0]["minutos_sin_usar"], esperado)
+                acciones = v.filtrar_decisiones([decision("c1", "cerrar")], candidatos, cfg())
+                self.assertEqual(acciones[0]["tipo"], "avisar")
+
+
+class MedidaDeMemoria(unittest.TestCase):
+    def test_vm_stat_incompleto_o_fallido_solo_deja_decidir_al_nivel_de_macos(self):
+        for codigo, texto in ((0, ""), (0, "Pages active: 100."), (1, "Pages free: 3.")):
+            with self.subTest(codigo=codigo, texto=texto):
+                def respuesta(args, **opciones):
+                    if args == ["/usr/bin/vm_stat"]:
+                        return SimpleNamespace(returncode=codigo, stdout=texto)
+                    datos = {"hw.memsize": "17179869184", "kern.memorystatus_vm_pressure_level": "1",
+                             "vm.swapusage": "used = 6000M"}
+                    return SimpleNamespace(returncode=0, stdout=datos[args[-1]])
+
+                with patch.object(v.subprocess, "run", side_effect=respuesta):
+                    mem = v.Sistema().memoria()
+                self.assertFalse(mem["medida_ok"])
+                self.assertIsInstance(mem["libre_pct"], int)
+                self.assertFalse(v.hay_presion(mem, cfg()))
+                sis = SistemaFalso([mem], tabla(proc(501, "editor", 700)))
+                self.assertFalse(v.ciclo(sis, cfg(), {}, crear=lambda: self.fail("consulta inesperada"))["revisado"])
+                mem["nivel_presion"] = 2
+                self.assertTrue(v.hay_presion(mem, cfg()))
+                self.assertIsNone(v.contexto_para_claude({}, [], mem)["memoria_disponible_pct"])
+        bien = v.interpretar_vm_stat("Pages free: 0.", 17179869184)
+        self.assertTrue(bien["medida_ok"])  # cero páginas medidas sí es una lectura válida
+
+
+class NombresPrivados(unittest.TestCase):
+    def test_solo_el_ejecutable_o_el_nombre_del_primer_guion(self):
+        for comando, nombre in (
+            ("convertidor contrato.pdf", "convertidor"),
+            ("python3 informe.py ClientePrivado", "python3 informe.py"),
+            ("node --inspect /equipo/lector.mjs ClientePrivado.js", "node lector.mjs"),
+            ("node --trace-warnings ./lector.cjs", "node lector.cjs"),
+            ("bun run ./cliente.ts", "bun cliente.ts"),
+            ("deno run archivo.ts", "deno archivo.ts"),
+            ("ruby --verbose registro.rb ClientePrivado", "ruby registro.rb"),
+            ("perl -w ./equipo/lector.pl", "perl lector.pl"),
+            ("python3.11 /equipo/lector.py contrato.pdf", "python3.11 lector.py"),
+            ("python tarea.py /privado/segunda.py", "python tarea.py"),
+            ('node "/equipo/Cliente Privado.js" --port 3000', "node"),
+            ("node /equipo/Cliente Privado.js --port 3000", "node"),
+            ("python3 --archivo=ClientePrivado.py contrato.pdf", "python3"),
+            ("nodejs contrato.js", "nodejs"),
+        ):
+            with self.subTest(comando=comando):
+                self.assertEqual(v.nombre_corto(comando, comando.split()[0]), nombre)
+
+    def test_sin_ejecutable_confirmado_oculta_el_nombre_y_los_argumentos(self):
+        for ejecutable, argumentos, esperado in (
+            ("/Clientes Privados/herramientas/convertidor", " contrato.pdf", "convertidor"),
+            (JBR, " ClientePrivado --informe contrato.pdf", "java"),
+            ("/opt/Equipo Privado/bin/python3.12", " -u /Clientes Privados/informe.py ClientePrivado", "python3.12 informe.py"),
+            ("/opt/homebrew/bin/node", " --inspect /equipo/servidor.js ClientePrivado.js", "node servidor.js"),
+        ):
+            with self.subTest(ejecutable=ejecutable):
+                comando = ejecutable + argumentos
+                self.assertEqual(v.nombre_corto(comando), "?")
+                self.assertEqual(v.nombre_corto(comando, ""), "?")
+                self.assertEqual(v.nombre_corto(comando, ejecutable), esperado)
+
+    def test_el_ejecutable_se_une_por_pid_y_sus_argumentos_no_llegan_a_la_api(self):
+        ruta = "/opt/Mis Programas/Motor local"
+        sis = v.Sistema()
+        salidas = {
+            "pid=,ppid=,etime=,command=": "88 1 30:00 %s contrato.pdf\n89 1 40:00 python3 informe.py ClientePrivado\n"
+                                        "90 1 40:00 %s diario.docx\n91 1 40:00 dato.conf argumento\n" % (ruta, JBR),
+            "pid=,comm=": "  90 %s\n  89 /opt/bin/python3\n  88 %s\n" % (JBR, ruta),
+            "pid,mem,cpu": "PID MEM %CPU\n88 800M 1.0\n89 750M 0.0\n90 700M 0.0\n91 650M 1.0\n",
+        }
+        sis.correr = lambda args, **kw: salidas[args[-1]]
+        procesos = sis.procesos()
+        candidatos = v.armar_candidatos(procesos, [], {}, cfg(), AHORA)
+        cliente = ClienteFalso()
+        v.consultar_claude(cliente, cfg(), candidatos, v.contexto_para_claude(procesos, [], MEM_MAL))
+        cuerpo = json.loads(cliente.pedidos[0][1]["messages"][0]["content"])
+        self.assertEqual([c["nombre"] for c in cuerpo["candidatos"]], ["Motor local", "python3 informe.py", "java", "?"])
+        for privado in ("contrato.pdf", "ClientePrivado", "diario.docx", "dato.conf", "/opt/", "/Applications/"):
+            self.assertNotIn(privado, str(cuerpo))
+
+
+class CompilacionDeAndroid(unittest.TestCase):
+    def test_la_suma_de_cpu_o_un_trabajador_renuevan_el_margen(self):
+        trabajador = "java worker.org.gradle.process.internal.worker.GradleWorkerMain"
+        persistente = trabajador + " Gradle Worker Daemon 3"
+        for cpu, comando in ((1.0, "proceso hijo"), (1.0, persistente), (0.0, trabajador + " Gradle Test Executor 2")):
+            with self.subTest(comando=comando):
+                procesos = tabla(proc(22, KOTLIN), proc(23, GRADLE, cpu=0.8),
+                                 proc(24, "java", cpu=0.7, ppid=23), proc(25, comando, cpu=cpu, ppid=24))
+                estado = {}
+                self.assertEqual(v.regla_gradle(procesos, cfg(), estado, AHORA - 60), [])
+                self.assertEqual(v.regla_gradle(procesos, cfg(), estado, AHORA), [])
+                self.assertEqual(estado["ultima_compilacion_gradle"], AHORA)
+                # Termina el trabajo, pero queda el ayudante a la espera de otra compilación.
+                procesos[25].update(comando=persistente, cpu=0.0)
+                self.assertEqual(v.regla_gradle(procesos, cfg(), estado, AHORA + 9 * 60), [])
+                acciones = v.regla_gradle(procesos, cfg(), estado, AHORA + 10 * 60)
+                self.assertEqual([a["pid"] for a in acciones], [22, 23])
+                self.assertEqual(estado["ultima_compilacion_gradle"], AHORA)
+                procesos[25]["medido"] = False
+                acciones = v.regla_gradle(procesos, cfg(), estado, AHORA + 11 * 60)
+                self.assertEqual([a["pid"] for a in acciones], [22])
+
+    def test_pide_java_y_la_clase_completa_como_palabra(self):
+        clase = "org.gradle.launcher.daemon.bootstrap.GradleDaemon"
+        procesos = tabla(proc(20, GRADLE), proc(21, KOTLIN),
+                         proc(22, "editor /docs/GradleDaemon.java"),
+                         proc(23, "editor java " + clase),
+                         proc(24, JBR + " -Darchivo=" + clase),
+                         proc(25, JBR + " " + clase + ".java"),
+                         proc(26, JBR + " KotlinCompileDaemon"),
+                         proc(27, JBR + " editor.Main " + clase),
+                         proc(28, JBR + " -jar editor.jar " + clase),
+                         proc(29, JBR + " -cp " + clase + " editor.Main"))
+        acciones = v.regla_gradle(procesos, cfg())
+        self.assertEqual([(a["pid"], a["nombre"]) for a in acciones],
+                         [(20, "Ayudante de Gradle"), (21, "Ayudante de Kotlin")])
+
+    def test_se_comprueba_de_nuevo_antes_de_pararlo(self):
+        sis = v.Sistema()
+        for ruta, comando, esperado in (("/opt/editor", "editor java " + GRADLE, False),
+                                        (JBR, JBR + " -Darchivo=GradleDaemon.java", False),
+                                        (JBR, KOTLIN, True)):
+            with self.subTest(comando=comando), patch.object(v.os, "kill") as detener:
+                salidas = {"comm=": ruta, "command=": comando}
+                sis.correr = lambda args, **kw: salidas[args[-1]]
+                self.assertEqual(sis.terminar_pid(20), esperado)
+                if esperado:
+                    detener.assert_called_once_with(20, v.signal.SIGTERM)
+                else:
+                    detener.assert_not_called()
+
+
+class ProcesosSinMedir(unittest.TestCase):
+    def test_una_muestra_parcial_protege_solo_al_arbol_con_cpu_desconocida(self):
+        sims = [{"udid": UDID, "nombre": "iPad"}]
+        for padre, daemons, simuladores in ((22, [], [UDID]), (23, [22], [])):
+            with self.subTest(padre=padre):
+                procesos = tabla(proc(22, GRADLE), proc(23, LAUNCHD_SIM),
+                                 dict(proc(24, "ayudante", ppid=padre), medido=False))
+                self.assertEqual([a["pid"] for a in v.regla_gradle(procesos, cfg())], daemons)
+                self.assertEqual([a["udid"] for a in v.regla_simulador(procesos, sims, {}, cfg(), AHORA)],
+                                 simuladores)
+
+    def test_sin_muestra_de_cpu_no_detiene_gradle_ni_apaga_simuladores(self):
+        sis = v.Sistema()
+        salidas = {
+            "pid=,ppid=,etime=,command=": "22 1 01:30:00 %s\n23 1 01:30:00 %s\n" % (GRADLE, LAUNCHD_SIM),
+            "pid=,comm=": "22 %s\n23 launchd_sim\n" % JBR,
+            "pid,mem,cpu": "",
+        }
+        sis.correr = lambda args, **kw: salidas[args[-1]]
+        sims = [{"udid": UDID, "nombre": "iPad"}]
+        procesos = sis.procesos()
+        self.assertEqual(v.regla_gradle(procesos, cfg()), [])
+        self.assertEqual(v.regla_simulador(procesos, sims, {}, cfg(), AHORA), [])
+        self.assertFalse(any(p["medido"] for p in procesos.values()))
+        salidas["pid,mem,cpu"] = "PID MEM %CPU\n22 500M 0.0\n23 200M 0.0\n"
+        procesos = sis.procesos()
+        self.assertEqual([a["pid"] for a in v.regla_gradle(procesos, cfg())], [22])
+        self.assertEqual([a["udid"] for a in v.regla_simulador(procesos, sims, {}, cfg(), AHORA)], [UDID])
+
+
+class ConfigConError(unittest.TestCase):
+    def setUp(self):
+        carpeta = tempfile.TemporaryDirectory()
+        self.addCleanup(carpeta.cleanup)
+        raiz = Path(carpeta.name)
+        self.config = raiz / "config.json"
+        self.estado = raiz / "estado.json"
+        self.pausa = raiz / "pausa.json"
+        self.sis = SistemaFalso([MEM_BIEN], apps=[app("Notas", "notas.id", 7, al_frente=True)])
+        cambios = patch.multiple(v, RUTA_CONFIG=self.config, RUTA_ESTADO=self.estado,
+                                 RUTA_PAUSA=self.pausa, RUTA_LOG=raiz / "registro",
+                                 Sistema=lambda: self.sis, hay_credencial=lambda: False)
+        cambios.start()
+        self.addCleanup(cambios.stop)
+
+    def orden(self, *args):
+        salida = StringIO()
+        with redirect_stdout(salida):
+            codigo = v.principal(["vigilante.py"] + list(args))
+        return codigo, salida.getvalue().strip()
+
+    def test_tras_reparar_la_config_los_simuladores_recuperan_el_margen_de_uso(self):
+        prueba = "xcodebuild test -scheme Musica -destination id=" + UDID
+        raiz = proc(100, LAUNCHD_SIM, minutos=200)
+        otra_raiz = proc(101, LAUNCHD_SIM.replace(UDID, OTRO_UDID), minutos=200)
+        self.sis._sims = [{"udid": UDID, "nombre": "iPad"}, {"udid": OTRO_UDID, "nombre": "iPhone"}]
+        self.sis._procesos = tabla(raiz, otra_raiz, proc(200, prueba))
+        self.sis.actividad = {"pruebas_ios": True, "comandos_pruebas": [prueba], "gradle": False}
+        self.estado.write_text(json.dumps({"sim_ultimo_uso": {u: AHORA - 90 * 60 for u in (UDID, OTRO_UDID)}}))
+        self.config.write_text("{")
+        self.assertEqual(self.orden("tick")[0], 0)
+        self.sis._procesos = tabla(raiz, otra_raiz)
+        self.sis.actividad = {"pruebas_ios": False, "gradle": False}
+        self.config.write_text("{}")
+        recuperado = AHORA + 60
+        with patch.object(self.sis, "ahora", return_value=recuperado) as reloj:
+            self.assertEqual(self.orden("tick")[0], 0)
+            self.assertEqual(self.sis.hizo("apagar_simulador"), [])
+            reloj.return_value = recuperado + 29 * 60
+            self.assertEqual(self.orden("tick")[0], 0)
+            self.assertEqual(self.sis.hizo("apagar_simulador"), [])
+            reloj.return_value = recuperado + 30 * 60
+            self.assertEqual(self.orden("tick")[0], 0)
+            self.assertCountEqual([u for _, u in self.sis.hizo("apagar_simulador")], [UDID, OTRO_UDID])
+
+    def test_tras_reparar_la_config_se_respetan_los_margenes_de_gradle_y_pruebas_sin_destino(self):
+        self.sis.memorias = [MEM_MAL]
+        self.sis._procesos = tabla(proc(40, GRADLE, minutos=90))
+        self.sis.actividad = {"pruebas_ios": True, "comandos_pruebas": ["xcodebuild test"], "gradle": True}
+        self.config.write_text("{")
+        self.assertEqual(self.orden("tick")[0], 0)
+        self.sis.actividad = {"pruebas_ios": False, "gradle": False}
+        self.config.write_text('{"claude": {"activo": false}, "minutos_entre_revisiones": 0}')
+        recuperado = AHORA + 60
+        with patch.object(self.sis, "ahora", return_value=recuperado) as reloj:
+            self.assertEqual(self.orden("tick")[0], 0)
+            reloj.return_value = recuperado + 9 * 60
+            self.assertEqual(self.orden("tick")[0], 0)
+            self.assertEqual(self.sis.hizo("terminar_pid"), [])
+            reloj.return_value = recuperado + 10 * 60
+            self.assertEqual(self.orden("tick")[0], 0)
+            self.assertEqual(self.sis.hizo("terminar_pid"), [("terminar_pid", 40)])
+            reloj.return_value = recuperado + 14 * 60
+            self.sis._procesos = {}
+            self.assertEqual(self.orden("tick")[0], 0)
+            self.assertEqual(self.sis.mediciones_de_disco, 0)
+            reloj.return_value = recuperado + 15 * 60
+            self.assertEqual(self.orden("tick")[0], 0)
+            self.assertEqual(self.sis.mediciones_de_disco, 1)
+
+    def test_solo_el_archivo_ausente_usa_los_ajustes_de_fabrica(self):
+        self.assertEqual(v.cargar_config(self.config), v.CONFIG_BASE)
+        for contenido in ('{\n"claude": {},\n}', '{"claude": {"activo": NaN}}', "[]", "null", '""'):
+            with self.subTest(contenido=contenido):
+                self.config.write_text(contenido)
+                ajustes = v.cargar_config(self.config)
+                self.assertTrue(ajustes["_error_config"])
+                if "\n" in contenido:
+                    self.assertIn("línea 2, columna 13", ajustes["_error_config"])
+                self.assertFalse(ajustes["claude"]["activo"])
+                self.assertFalse(ajustes["claude"]["puede_cerrar_apps"])
+                self.assertFalse(any(ajustes["reglas"].values()))
+                self.assertFalse(ajustes["simulador_sin_presion"])
+        self.config.write_text("{}")
+        self.assertTrue(v.cargar_config(self.config)["claude"]["activo"])
+
+    def test_tick_anota_una_vez_cada_error_y_se_recupera(self):
+        with patch.object(v, "ciclo", side_effect=AssertionError("revisó con ajustes dañados")):
+            for contenido in ("{", "{", "[]", "[]"):
+                self.config.write_text(contenido)
+                self.assertEqual(self.orden("tick")[0], 0)
+        self.assertEqual(len(self.sis.notas), 2)
+        self.assertNotEqual(self.sis.notas[0], self.sis.notas[1])
+        for nota in self.sis.notas:
+            self.assertIn("Tu config.json tiene un error", nota)
+            self.assertIn("No hago nada hasta que lo arregles.", nota)
+        self.assertEqual(json.loads(self.estado.read_text())["ultimo_frente"]["notas.id"], AHORA)
+        self.config.write_text("{}")
+        with patch.object(v, "ciclo", wraps=v.ciclo) as revision:
+            self.assertEqual(self.orden("tick")[0], 0)
+            revision.assert_called_once()
+        self.config.write_text("[]")
+        self.assertEqual(self.orden("tick")[0], 0)
+        self.assertEqual(self.sis.notas[-1], self.sis.notas[-2])
+        self.assertEqual(len(self.sis.notas), 3)
+
+    def test_ninguna_orden_de_ajustes_pisa_el_archivo_danado(self):
+        contenido = '{\n  "mi_ajuste": true,\n}'
+        self.config.write_text(contenido)
+        with patch.object(dk, "principal", side_effect=AssertionError("intentó cambiar el disco")):
+            for args in (("interruptor", "claude"), ("interruptor", "claude", "si"),
+                         ("disco", "ajuste", "dias_proyecto", "45", "--json"),
+                         ("disco", "carpeta", "agregar", "/prueba", "--json")):
+                with self.subTest(args=args):
+                    codigo, salida = self.orden(*args)
+                    self.assertEqual(codigo, 1)
+                    mensaje = json.loads(salida)["error"] if "--json" in args else salida
+                    self.assertIn("config.json", mensaje)
+                    self.assertIn("línea 2, columna 20", mensaje)
+                    self.assertEqual(self.config.read_text(), contenido)
+
+    def test_panel_informa_el_error_y_lo_quita_al_corregirlo(self):
+        self.sis.total_gb = lambda: 16
+        self.sis.procesos = lambda con_cpu=False: {}
+        self.config.write_text("[1]")
+        codigo, salida = self.orden("panel")
+        self.assertEqual(codigo, 0)
+        panel = json.loads(salida)
+        self.assertEqual(panel["error_config"], v.cargar_config(self.config)["_error_config"])
+        self.assertFalse(panel["consulta"])
+        self.assertFalse(panel["cierre"])
+        self.config.write_text("{}")
+        self.assertIsNone(json.loads(self.orden("panel")[1])["error_config"])
+
+    def test_cargar_json_respeta_el_tipo_y_reanudar_admite_archivos_de_otro_tipo(self):
+        self.pausa.write_text('["hasta"]')
+        self.estado.write_text("null")
+        self.assertEqual(v.cargar_json(self.pausa, {}), {})
+        self.assertEqual(v.cargar_json(self.pausa, []), ["hasta"])
+        self.assertEqual(v.cargar_json(self.estado, {}), {})
+        self.assertEqual(self.orden("reanudar")[0], 0)
+        self.assertFalse(self.pausa.exists())
+
+    def test_la_coma_sobrante_se_identifica_en_objetos_y_listas(self):
+        for texto, lugar, tipo in (('{\n "claude": {},\n}', "línea 2, columna 14", "object"),
+                                   ('{\n "lista": [\n  1,\n ]\n}', "línea 3, columna 4", "array")):
+            with self.subTest(texto=texto):
+                self.config.write_text(texto)
+                error = v.cargar_config(self.config)["_error_config"]
+                self.assertIn(lugar, error)
+                self.assertIn("sobra la coma", error)
+                # En Python 3.13 el lector apunta directamente a la coma.
+                en_la_coma = json.JSONDecodeError("Illegal trailing comma before end of " + tipo, texto, texto.index(","))
+                with patch.object(v.json, "loads", side_effect=en_la_coma):
+                    self.assertEqual(v.cargar_config(self.config)["_error_config"], error)
+
+    def test_doble_coma_y_errores_junto_a_comas_validas(self):
+        for texto, lugar, motivo in (
+            ('{"a":1,\n  ,"b":2}', "línea 2, columna 3", "sobra la coma"),
+            ('{"lista":[1,\n  ,2]}', "línea 2, columna 3", "sobra la coma"),
+            ('{"nombre":"a,b", sin_comillas:1}', "línea 1, columna 18", "se esperaba un nombre entre comillas"),
+            ('{"a":1 "b":2}', "línea 1, columna 8", "falta una coma entre los valores"),
+            ('{"lista":[1, }', "línea 1, columna 14", "falta un valor"),
+        ):
+            with self.subTest(texto=texto):
+                self.config.write_text(texto)
+                error = v.cargar_config(self.config)["_error_config"]
+                self.assertIn(lugar, error)
+                self.assertIn(motivo, error)
+
+    def test_liberar_estado_y_revisar_explican_por_que_no_actuan(self):
+        self.config.write_text("{")
+        with patch.object(v, "ciclo", side_effect=AssertionError("hizo una revisión")):
+            for args in (("estado",), ("revisar", "--consultar"), ("liberar",), ("liberar", "--simular")):
+                with self.subTest(args=args):
+                    codigo, salida = self.orden(*args)
+                    self.assertEqual(codigo, 1)
+                    if args[0] == "liberar":
+                        datos = json.loads(salida)
+                        self.assertEqual((datos["liberado_mb"], datos["disco_mb"]), (0, 0))
+                        self.assertEqual([l["tipo"] for l in datos["lineas"]], ["error"])
+                        salida = datos["lineas"][0]["texto"]
+                    self.assertIn("config.json", salida)
+                    self.assertIn("línea", salida)
+
+    def test_disco_con_config_danada_no_analiza_no_borra_y_permite_leer_el_informe(self):
+        self.config.write_text("{")
+        with patch.object(dk, "principal", return_value=0) as delegado, \
+                patch.object(v, "revision_de_disco", side_effect=AssertionError("inició una limpieza")):
+            for args in ((), ("--simular",), ("analizar",), ("analizar", "--json"),
+                         ("aplicar", "seguro"), ("aplicar", "seguro", "--json")):
+                with self.subTest(args=args):
+                    codigo, salida = self.orden("disco", *args)
+                    self.assertEqual(codigo, 1)
+                    if "--json" in args:
+                        datos = json.loads(salida)
+                        if args[0] == "analizar":
+                            salida = datos["error"]
+                        else:
+                            self.assertEqual((datos["liberado_mb"], datos["papelera_mb"]), (0, 0))
+                            self.assertEqual([l["tipo"] for l in datos["lineas"]], ["error"])
+                            salida = datos["lineas"][0]["texto"]
+                    self.assertIn("config.json", salida)
+                    delegado.assert_not_called()
+            self.assertEqual(self.orden("disco", "informe", "--json")[0], 0)
+            delegado.assert_called_once()
+            self.assertEqual(delegado.call_args.args[0], ["informe", "--json"])
+
+    def test_ajustes_de_disco_entregan_el_error_con_el_formato_de_la_ventana(self):
+        self.config.write_text("[42]")
+        with patch.object(dk, "principal", side_effect=AssertionError("leyó ajustes dañados")):
+            for args in (("ajustes",), ("ajuste", "dias_proyecto", "45"), ("carpeta", "quitar", "~/Documents")):
+                with self.subTest(args=args):
+                    codigo, salida = self.orden("disco", *args, "--json")
+                    self.assertEqual(codigo, 1)
+                    datos = json.loads(salida)
+                    self.assertIn("config.json", datos["error"])
+                    self.assertEqual(datos["numeros"], {})
+                    self.assertEqual(datos["de_fabrica"], {k: dk.CONFIG_DISCO[k] for k in dk.AJUSTABLES})
+                    self.assertIs(datos["comprobar_en_linea"], False)
+                    self.assertIs(datos["cambiado"], False)
+                    self.assertEqual(datos["carpetas"], [])
+            codigo, salida = self.orden("disco", "ajustes")
+            self.assertEqual(codigo, 1)
+            self.assertIn("config.json", salida)
+
+
+class EscrituraAtomica(unittest.TestCase):
+    def test_dos_escrituras_solapadas_tienen_temporales_independientes(self):
+        with tempfile.TemporaryDirectory() as carpeta:
+            ruta = Path(carpeta) / "estado.json"
+            reemplazar = os.replace
+            temporales = []
+
+            def solapar(temporal, destino):
+                temporales.append(Path(temporal))
+                if len(temporales) == 1:
+                    v.guardar_json(ruta, {"turno": 2})
+                    self.assertEqual(json.loads(ruta.read_text()), {"turno": 2})
+                reemplazar(temporal, destino)
+
+            with patch.object(os, "replace", side_effect=solapar), \
+                    patch.object(Path, "replace", autospec=True, side_effect=solapar):
+                v.guardar_json(ruta, {"turno": 1})
+            self.assertEqual(len(set(temporales)), 2)
+            self.assertTrue(all(t.parent == ruta.parent for t in temporales))
+            self.assertEqual(json.loads(ruta.read_text()), {"turno": 1})
+            self.assertEqual(list(ruta.parent.iterdir()), [ruta])
+
+    def test_un_fallo_conserva_el_original_y_quita_el_temporal(self):
+        with tempfile.TemporaryDirectory() as carpeta:
+            ruta = Path(carpeta) / "estado.json"
+            ruta.write_text('{"original": true}')
+            with patch.object(os, "replace", side_effect=OSError("sin espacio")), \
+                    patch.object(Path, "replace", side_effect=OSError("sin espacio")):
+                with self.assertRaises(OSError):
+                    v.guardar_json(ruta, {"nuevo": True})
+            with self.assertRaises(TypeError):
+                v.guardar_json(ruta, {"no_serializable": object()})
+            self.assertEqual(ruta.read_text(), '{"original": true}')
+            self.assertEqual(list(ruta.parent.iterdir()), [ruta])
+
+
+class DestinosDePruebas(unittest.TestCase):
+    def test_todos_los_destinos_y_rutas_quedan_protegidos_y_tienen_proyecto(self):
+        for comando in (
+            "xcodebuild test -scheme Musica -destination id=%s -destination=id=%s -destination-timeout 60",
+            "/Devices/%s/Musica-Runner.app/XCTRunner -scheme Musica /Devices/%s/data/",
+            "/Devices/%s/Musica-Runner.app/XCTRunner -scheme Musica -destination id=%s",
+        ):
+            comando = comando % (UDID.lower(), OTRO_UDID)
+            with self.subTest(comando=comando):
+                self.assertEqual(v.simuladores_con_pruebas([comando]), ({UDID, OTRO_UDID}, False))
+                procesos = tabla(proc(10, comando))
+                for identificador in (UDID, OTRO_UDID):
+                    self.assertEqual(v.proyecto_de_simulador(procesos, identificador), "Musica")
+
+    def test_un_destino_sin_id_protege_a_todos(self):
+        comando = ("xcodebuild test -destination platform=iOS,id=%s -destination platform=iOS,name=iPhone "
+                   "-resultBundlePath /Devices/%s/Resultados") % (UDID, UDID)
+        self.assertEqual(v.simuladores_con_pruebas([comando]), ({UDID}, True))
+
+
+class ApagadoComprobado(unittest.TestCase):
+    def test_solo_confirma_el_udid_pedido_en_estado_apagado(self):
+        def lista(identificador, estado):
+            return json.dumps({"devices": {"iOS": [{"udid": identificador, "state": estado}]}})
+
+        for salida, esperado in (
+            ("", False), ("error", False), ("{}", False), ('{"devices": {}}', False),
+            (lista(OTRO_UDID, "Shutdown"), False), (lista(UDID, "Booted"), False),
+            (lista(UDID, "Shutting Down"), False), (lista(UDID.lower(), "Shutdown"), True),
+        ):
+            with self.subTest(salida=salida):
+                sis = v.Sistema()
+                llamadas = []
+
+                def correr(args, timeout):
+                    llamadas.append(args[2])
+                    return salida if args[2] == "list" else ""
+
+                sis.correr = correr
+                self.assertEqual(sis.apagar_simulador(UDID), esperado)
+                self.assertEqual(llamadas, ["shutdown", "list"])
+
+    def test_registro_aviso_y_panel_explican_que_falta_confirmacion(self):
+        sis = SistemaFalso([MEM_BIEN], tabla(proc(100, LAUNCHD_SIM, mem=500)),
+                           sims=[{"udid": UDID, "nombre": "iPad"}])
+        sis.apagar_simulador = lambda udid: False
+        estado = {"sim_ultimo_uso": {UDID: AHORA - 90 * 60}}
+        informe = v.ciclo(sis, cfg(), estado)
+        v.informar(sis, cfg(), informe, estado)
+        resumen = v.resumen_amigable(informe)
+        self.assertFalse(informe["acciones"][0]["hecho"])
+        self.assertEqual(resumen["liberado_mb"], 0)
+        mensaje = "No pude confirmar que se apagara el simulador «iPad»."
+        self.assertEqual(sis.notas[0], "[regla] " + mensaje)
+        self.assertEqual(sis.avisos[0], ("Aligera", mensaje))
+        self.assertEqual(resumen["lineas"][0], {"tipo": "aviso", "texto": mensaje})
+
+
+class LimpiezaDeSimuladoresDisco(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        raiz = Path(tmp.name)
+        for clave, ruta in (("CARPETA_SIMULADORES", raiz / "Devices"), ("RUTA_PAUSA", raiz / "pausa.json")):
+            self.addCleanup(setattr, v, clave, getattr(v, clave))
+            setattr(v, clave, ruta)
+        self.carpeta = v.CARPETA_SIMULADORES / UDID
+        self.fondos, self.registros = [self.carpeta.joinpath("data", *partes) for partes in v.BASURA_DE_SIMULADOR]
+        for ruta in (self.fondos, self.registros):
+            ruta.mkdir(parents=True)
+            (ruta / "archivo").write_bytes(b"datos")
+        self.sis = SistemaConDisco()
+        self.sis.tam_carpeta_mb = lambda ruta: 1.0
+        self.escribir_estado(v.SIMULADOR_APAGADO)
+
+    def escribir_estado(self, estado):
+        (self.carpeta / "device.plist").write_bytes(plistlib.dumps({"UDID": UDID, "state": estado}))
+
+    def test_salta_el_enlace_en_devices_tanto_al_medir_como_al_limpiar(self):
+        fuera = self.carpeta.parent.parent / "ajeno"
+        self.carpeta.rename(fuera)
+        self.carpeta.symlink_to(fuera, target_is_directory=True)
+        lista = self.sis.simuladores_apagados()
+        liberado = self.sis.limpiar_simulador(UDID)
+        self.assertEqual((lista, liberado), ([], 0))
+        self.assertTrue((self.fondos / "archivo").exists())
+        self.assertTrue((self.registros / "archivo").exists())
+
+    def comprobar_cambio_durante_medicion(self, ruta_del_cambio, cambiar):
+        def medir(ruta):
+            if ruta == ruta_del_cambio:
+                cambiar()
+            return 1.0
+
+        self.sis.tam_carpeta_mb = medir
+        liberado = self.sis.limpiar_simulador(UDID)
+        self.assertEqual(liberado, 0 if ruta_del_cambio == self.fondos else 1)
+        self.assertEqual((self.fondos / "archivo").exists(), ruta_del_cambio == self.fondos)
+        self.assertTrue((self.registros / "archivo").exists())
+
+    def test_una_pausa_durante_la_primera_medicion_impide_ambos_borrados(self):
+        self.comprobar_cambio_durante_medicion(
+            self.fondos, lambda: v.RUTA_PAUSA.write_text(json.dumps({"hasta": AHORA + 60})))
+
+    def test_se_detiene_si_el_plist_cambia_antes_del_segundo_borrado(self):
+        self.comprobar_cambio_durante_medicion(self.registros, lambda: self.escribir_estado(3))
+
+    def test_se_detiene_si_aparece_el_proceso_antes_del_segundo_borrado(self):
+        self.comprobar_cambio_durante_medicion(self.registros, lambda: self.sis.encendidos.add(UDID))
+
+
+class MedicionParcialYPausaDisco(unittest.TestCase):
+    def test_du_con_una_carpeta_ilegible_conserva_el_tamano_que_si_pudo_medir(self):
+        parcial = SimpleNamespace(returncode=1, stdout="3072\t/carpeta\n")
+        with patch.object(v.subprocess, "run", return_value=parcial):
+            self.assertEqual(v.Sistema().tam_carpeta_mb("/carpeta"), 3.0)
+
+    def test_la_orden_en_pausa_avisa_antes_de_medir_o_limpiar(self):
+        with tempfile.TemporaryDirectory() as base:
+            base = Path(base)
+            pausa = base / "pausa.json"
+            pausa.write_text(json.dumps({"hasta": AHORA + 60}))
+            for opciones in ([], ["--simular"]):
+                with self.subTest(opciones=opciones):
+                    sis = SistemaFalso([MEM_BIEN], apagados=[apagado()])
+                    with patch.object(v, "Sistema", return_value=sis), patch.object(v, "cargar_config", return_value=cfg()), \
+                            patch.object(v, "RUTA_ESTADO", base / "estado.json"), patch.object(v, "RUTA_PAUSA", pausa), \
+                            patch.object(sis, "memoria", wraps=sis.memoria) as memoria, redirect_stdout(StringIO()) as salida:
+                        self.assertEqual(v.principal(["vigilante.py", "disco"] + opciones), 0)
+                    self.assertIn("en pausa", salida.getvalue())
+                    self.assertEqual((sis.mediciones_de_disco, sis.hizo("limpiar_simulador")), (0, []))
+                    memoria.assert_not_called()
 
 
 # ------------------------------------------------- disco de los simuladores
