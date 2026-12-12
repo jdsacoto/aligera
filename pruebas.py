@@ -3009,6 +3009,20 @@ class DiscoChatsDescargasAppsYCaches(CasoDeDisco):
 
 
 class DiscoAplicarConCuidado(CasoDeDisco):
+    def test_una_cache_activa_o_de_cuidado_no_se_borra_ni_pidiendola_por_id(self):
+        for clase in ("activo", "cuidado"):
+            with self.subTest(clase=clase):
+                ruta = self.casa / "Library" / "Caches" / clase
+                ruta.mkdir(parents=True)
+                archivo = ruta / "datos"
+                archivo.write_text("conservar")
+                h = dk.hallazgo("cache", str(ruta), "Caché de prueba", "", 1, clase, "", ruta=ruta)
+                h["accion"] = "borrar"   # el informe pide el borrado pese a la clase
+                r = dk.aplicar(self.d, self.cfg(), {"hallazgos": [h]}, [h["id"]])
+                self.assertTrue(archivo.is_file())
+                self.assertEqual(archivo.read_text(), "conservar")
+                self.assertEqual(r["lineas"], [{"tipo": "aviso", "texto": "Caché de prueba: esto no lo borra Aligera; decide tú."}])
+
     def test_el_proyecto_va_a_la_papelera_entero(self):
         ruta = self.proyecto()
         informe = dk.analizar(self.d, self.cfg())
@@ -3157,6 +3171,22 @@ class DiscoAplicarConCuidado(CasoDeDisco):
         self.assertEqual(r["lineas"][0]["tipo"], "error")
         self.assertTrue(ruta.exists())
         self.assertEqual(dk.aplicar(self.d, self.cfg(), {"hallazgos": []}, ["seguro"])["lineas"][0]["texto"], "No hay nada que limpiar.")
+
+    def test_descarga_solo_se_mueve_desde_el_primer_nivel_de_descargas(self):
+        for relativa in ("Documents/contrato.pdf", "Downloads/sub/x.dmg"):
+            with self.subTest(ruta=relativa):
+                ruta = self.casa / relativa
+                ruta.parent.mkdir(parents=True)
+                ruta.write_bytes(b"guardar")
+                envejecer(ruta, 120)
+                datos = ruta.stat()
+                titulo = "Descarga «%s»" % ruta.name
+                h = dk.hallazgo("descarga", ruta.name, titulo, "", self.d.tam_archivo_mb(ruta), "contigo", "",
+                                accion="papelera", ruta=ruta, inodo=datos.st_ino, tam_bytes=datos.st_size)
+                r = dk.aplicar(self.d, self.cfg(), {"hallazgos": [h]}, [h["id"]])
+                self.assertTrue(ruta.is_file())
+                self.assertEqual(ruta.read_bytes(), b"guardar")
+                self.assertEqual(r["lineas"][0], {"tipo": "aviso", "texto": titulo + ": la ruta no es la esperada; no la toco."})
 
 
 class DiscoInformeYOrdenes(CasoDeDisco):
