@@ -13,7 +13,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 # Universal (Apple Silicon e Intel), para macOS 14 o más nuevo.
 for arq in arm64 x86_64; do
-  xcrun swiftc -O -target "$arq-apple-macos14.0" -o "$TMP/Aligera-$arq" "$AQUI/main.swift" \
+  xcrun swiftc -O -target "$arq-apple-macos14.0" -o "$TMP/Aligera-$arq" "$AQUI/main.swift" "$AQUI/disco.swift" \
     -framework AppKit -framework SwiftUI
 done
 lipo -create "$TMP/Aligera-arm64" "$TMP/Aligera-x86_64" -output "$APP/Contents/MacOS/Aligera"
@@ -33,7 +33,13 @@ rm -rf "$TMP"
 MOTOR="$APP/Contents/Resources/motor"
 rm -rf "$MOTOR"
 mkdir -p "$MOTOR/instalacion"
-cp "$RAIZ/vigilante.py" "$RAIZ/pruebas.py" "$RAIZ/config.json" "$RAIZ/VERSION" "$MOTOR/"
+cp "$RAIZ/vigilante.py" "$RAIZ/disco.py" "$RAIZ/pruebas.py" "$RAIZ/VERSION" "$MOTOR/"
+if [[ -e "$RAIZ/.git" ]]; then
+  # La app lleva los ajustes de fábrica, aunque aquí se usen otros.
+  git -C "$RAIZ" show HEAD:config.json > "$MOTOR/config.json"
+else
+  cp "$RAIZ/config.json" "$MOTOR/config.json"
+fi
 cp "$RAIZ/instalacion/vigilante-ram" "$RAIZ/instalacion/instalar-motor.sh" \
    "$RAIZ/instalacion/local.vigilante-ram.plist" "$RAIZ/instalacion/local.vigilante-ram-icono.plist" "$MOTOR/instalacion/"
 chmod +x "$MOTOR/instalacion/vigilante-ram" "$MOTOR/instalacion/instalar-motor.sh"

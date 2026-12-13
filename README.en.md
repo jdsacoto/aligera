@@ -20,21 +20,61 @@ macOS runs `vigilante.py tick` every minute, whether the panel is open or not.
 
 Separately from memory, **it cleans the disk of shut-down simulators**. The system inside each iOS simulator piles up wallpaper data (`PRBPosterExtensionDataStore`) and logs (`diagnostics`) that can add up to tens of GB, and that it recreates by itself on the next boot. Every 6 hours Aligera measures those two folders in simulators that have been shut down for 30 minutes or more, and deletes them where they exceed 1 GB. Installed apps and their data are left as they are. You can turn this off under «Más detalle → Automático».
 
+### Disk analysis
+
+The «Disco» (Disk) card in the panel shows free space, has an «Analizar» (Analyze) button and opens the «Disco» window, where everything else is done with buttons. The analysis only looks (it takes a few minutes) and tells you **what is using the disk and what each thing is**: Xcode builds and device symbols, simulators, projects and their build folders, saved Claude Code chats, downloads, apps and caches. It then sorts what it found into four groups:
+
+| Group | What goes in | What Aligera does |
+|---|---|---|
+| **Aligera can clean it by itself** | Things that are recreated automatically: Xcode builds unused for 14 days or belonging to projects no longer on disk, and device symbols from earlier versions (the newest one of each device is kept) | Deletes them with the «Limpiar lo seguro» (Clean the safe ones) button |
+| **I recommend deleting it; you decide** | Old projects that are complete in their online repository, old worktrees with no changes, `build`, `node_modules` and similar folders of idle projects, chats older than 30 days, large unopened downloads, unused simulators, large caches, symbols of a device that has since been updated to a newer version, and large apps with no signs of use | Asks for a yes for each one. Anything that is not recreated goes to the Trash |
+| **It takes space, but do not delete it yet** | Old projects with unpushed commits, uncommitted or stashed changes, or no complete copy online. Also projects with submodules or Git LFS files, or whose status git could not read | Explains why you should keep them |
+| **In use** | Anything touched recently | Only shows it |
+
+For a project to count as «complete online», its repository must have an internet address (`https://`, `ssh://`, `git://` or `user@host:path`). A folder on the same disk does not count.
+
+Aligera checks that repository with `git ls-remote` and verifies that it has the commits from every local branch. If needed, it downloads just the commits, without the project files, into a temporary folder that it then deletes. When offline, it does not recommend deleting the project. It always checks the repository again before deleting the project.
+
+To know whether an iPhone or iPad has been updated, it asks Xcode which devices it knows and which version they run (`devicectl`). If it cannot tell, it leaves the symbols as they were.
+
+A large app with no signs of use can be moved to the Trash from Aligera, with your yes; its data and settings stay on the Mac. It only does this with a single app sitting directly in Applications. Never with Aligera itself, the apps on your protected list, an open app or a folder holding several apps: those are only pointed out. If macOS asks for your password to move it, Aligera says so and you drag it yourself from Finder.
+
+#### The «Disco» window
+
+It opens with «Abrir la ventana de Disco» (Open the Disk window), in the «Disco» card of the panel. It has:
+
+- **At the top**, free space, a bar with what each area takes and the «Analizar de nuevo» (Analyze again) button.
+- **Resumen** (Summary): the four groups, with the total of each, and the disk areas from largest to smallest.
+- **One list per group and one per area** (Projects, Apps, Simulators, Xcode, Claude, Downloads, Caches). Each item says what it is, how much it takes, the recommendation and where it is, with «Mostrar en el Finder» (Show in Finder) and, when it can be deleted, «Borrar…» (Delete…) or «A la Papelera…» (To the Trash…). The checkboxes let you pick several and delete them together, and long lists have a search box.
+- **Before deleting**, a dialog that separates what is deleted for good from what goes to the Trash and asks for your yes. Afterwards it says what it did with each item, what it left alone and why.
+- **Lo que se ha hecho** (What has been done): the analyses and deletions, taken from the log.
+- **Ajustes** (Settings): the days of each rule, the minimum size, whether it checks each project's online repository and the folders where it looks for projects (only inside your home folder: outside it Aligera deletes nothing), with «Volver a los de fábrica» (Back to defaults).
+
+The thresholds (days and sizes) and the folders where it looks for projects are changed there or with `vigilante-ram disco ajuste` and `disco carpeta`. They are kept in `config.json`, under `"disco"`; a value equal to the default is not stored. The defaults are at the top of `disco.py`.
+
 ### Safeguards
 
 These override whatever Claude says:
 
+- If `config.json` has an error, the panel tells you. Aligera keeps the file without overwriting it and pauses all automatic actions, including requests to Claude, until you fix it.
 - It never touches the apps in `nunca_tocar` (Claude, Finder, Terminal, Energiza, Activity Monitor, System Settings).
 - It only closes windowed apps that have gone unused for 30 minutes or more, and with the normal macOS quit: an app with unsaved changes asks first.
 - For Xcode, Android Studio, Simulator and background processes (such as the Android emulator) it only warns.
 - It does not touch a simulator while it has tests running, or right after; if some tests don't say which simulator they run on, it touches none. It also leaves Gradle daemons alone during a build and right after.
 - Disk cleaning only goes into shut-down simulators, never a booted one or one Xcode is about to boot, and it checks again right before deleting. It only deletes those two folders: it does not follow links or leave the simulator's folder.
+- The disk analysis deletes nothing. If the analysis has changed since you saw it, Aligera cancels the deletion. It also checks each item again just before deleting it. If the item has changed, it leaves it in place.
+- It never touches the chats' `memory` folder, a project with anything unpushed, a build while another build is running, an open or protected app, or anything outside the places the analysis itself reviews. It does not follow links.
+- For CocoaPods, Aligera only offers to delete the public index (`trunk` and `master`). It leaves private spec repositories alone.
 
 ### What leaves your Mac
 
-Only app and process names go to the Claude API, plus numbers: memory, CPU, minutes unused and minutes open. No paths, arguments or identifiers.
+The Claude API receives app names. For other processes, it receives the name of the executable. If that is an interpreter such as Node or Python, Aligera adds only the script name. It also sends memory and CPU usage, minutes unused and minutes open. No paths, arguments or identifiers are sent.
+
+Claude also receives the time, the app in front and the minutes since you last used the keyboard or mouse. It knows whether Xcode tests or builds are running, how many Claude Code chats are open and how much memory they use.
 
 Once a month, Aligera asks GitHub for the latest published version (you can turn this off; see below). That request carries no data about you.
+
+The disk report stays in `disco.json`, in the watcher's folder. It is never sent to Claude or to any service. To check old projects, Aligera connects only to their online repositories with your existing git credentials.
 
 ## Install
 
@@ -74,7 +114,7 @@ To build the .dmg: `icono/hacer-dmg.sh` (creates `dist/Aligera-<version>.dmg`). 
 
 ## Use
 
-From Aligera: «Liberar ahora» (Free up now), «Ver antes» (dry run), «Pausar» (Pause), the «Automático» switches (shut down unused simulators and clean their disk), the Claude switches and the API key box.
+From Aligera: «Liberar ahora» (Free up now), «Ver antes» (dry run), «Pausar» (Pause), the «Disco» card («Analizar», «Limpiar lo seguro» and one button per recommendation) and its «Disco» window (lists, deletion with confirmation, history and settings), the «Automático» switches (shut down unused simulators and clean their disk), the Claude switches and the API key box.
 
 From the terminal:
 
@@ -85,6 +125,13 @@ From the terminal:
 | `vigilante-ram revisar --consultar` | Dry run that also asks Claude |
 | `vigilante-ram disco --simular` | Dry run: which shut-down simulators it would clean and how much disk that would free |
 | `vigilante-ram disco` | Cleans the disk of shut-down simulators now, without waiting for the 6 hours |
+| `vigilante-ram disco analizar` | Analyzes the disk (it only looks) and saves the report |
+| `vigilante-ram disco informe [--todo]` | Shows the latest report; with `--todo`, also what is in use and each item's id |
+| `vigilante-ram disco aplicar seguro` | Deletes what Aligera can clean by itself |
+| `vigilante-ram disco aplicar <id>…` | Deletes or moves to the Trash the given items, after checking them again |
+| `vigilante-ram disco ajustes` | Shows the analysis settings and which ones you changed |
+| `vigilante-ram disco ajuste <key> <value>\|fabrica` | Changes a threshold (for example `dias_proyecto 60`) or puts it back to the default; `disco ajuste fabrica` resets them all |
+| `vigilante-ram disco carpeta agregar\|quitar <folder>` | Adds or removes a folder where it looks for projects |
 | `vigilante-ram pausar [min]` / `reanudar` | Pause (120 minutes by default) / resume |
 | `vigilante-ram registro [lines]` | What it did last |
 | `vigilante-ram interruptor claude\|cierre\|avisos\|simuladores\|disco [si\|no]` | Show or change: ask Claude, let it close apps, notifications, shut down unused simulators even with memory to spare, clean the disk of shut-down simulators |
@@ -98,9 +145,11 @@ From the terminal:
 | File | Purpose |
 |---|---|
 | `vigilante.py` | The program: rules, Claude requests, safeguards and commands |
+| `disco.py` | The disk analysis: what uses space, what each thing is and what can be deleted. Only loaded by the `disco analizar`, `informe`, `aplicar`, `ajustes`, `ajuste` and `carpeta` commands |
 | `pruebas.py` | Tests with fakes; they touch neither the Mac nor the API (the disk ones delete only inside a temporary folder) |
 | `config.json` | Settings |
 | `icono/main.swift` | The Aligera app (SwiftUI) |
+| `icono/disco.swift` | The app's «Disco» window |
 | `icono/logo.swift` | Draws the logo |
 | `icono/compilar.sh` | Builds the app (universal), its icon, and puts a copy of the watcher inside |
 | `icono/hacer-dmg.sh` | Builds the .dmg for release |
@@ -108,9 +157,9 @@ From the terminal:
 | `instalar.sh` | Installer for development |
 | `VERSION` | Version of the app and the watcher |
 
-Not committed: `clave-api`, `estado.json`, `pausa.json` and `venv/`. The log is in `~/Library/Logs/vigilante-ram.log`.
+Not committed: `clave-api`, `estado.json`, `pausa.json`, `disco.json` (the disk report, with your own paths) and `venv/`. The log is in `~/Library/Logs/vigilante-ram.log`.
 
-After changing `icono/main.swift`:
+After changing `icono/main.swift` or `icono/disco.swift`:
 
 ```bash
 ~/.claude/vigilante-ram/icono/compilar.sh && launchctl kickstart -k gui/$(id -u)/local.vigilante-ram-icono
@@ -123,6 +172,9 @@ After changing `icono/main.swift`:
 - The «Quién carga más la memoria» (What uses the most memory) list is a percentage of what all programs request. It is not in GB because each process's footprint counts compressed memory at full size, and the sum exceeds the RAM.
 - Each iOS simulator gets its own row, with its model, the project using it and what it is doing (for example, «Finanzas · pruebas en curso», tests running, or «sin usar hace 12 min», unused for 12 min). The project comes from the Xcode test command or from the app open inside the simulator. «Más detalle» says when Aligera would shut it down.
 - Disk cleaning does not delete the assets each simulator downloads (`MobileAsset`, a fixed 2 GB or so per simulator): they are downloaded again on boot, so deleting them saves nothing. To get that space back, delete the simulators you no longer use. A cleaned simulator piles up data again while it is booted, and is cleaned again once it exceeds 1 GB.
+- The disk analysis looks for projects in `~/Developer`, `~/Documents`, `~/Desktop` and other usual folders, up to three levels deep. It does not see anything elsewhere. It does not analyze photos, music, mail or other apps' data either.
+- macOS does not expose when each app was last opened. Aligera gathers hints (Spotlight, what it records itself and the dates of what the app leaves in `~/Library`), so for an app it only says «sin señales de uso» (no signs of use). It never deletes one by itself: it only moves it to the Trash if you ask. An app installed by the system or by an installer with administrator rights may refuse to move; drag that one by hand from Finder.
+- What goes to the Trash does not free space until you empty it. Sizes in the analysis are shown as in Finder (1 GB = 1000 MB).
 - The default model is `claude-opus-5-5` with «low» effort. Each request costs a few cents of API usage.
 
 ## Uninstall

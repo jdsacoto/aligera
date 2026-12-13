@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Pruebas del vigilante de RAM. No tocan la Mac ni la API: usan dobles.
-(Las de «DiscoDeVerdad» borran archivos de verdad, pero solo en una carpeta temporal.)
+(Las de «DiscoDeVerdad» y las del análisis del disco borran archivos de verdad, pero solo en una carpeta temporal.)
 
 Correr con:  ~/.claude/vigilante-ram/venv/bin/python ~/.claude/vigilante-ram/pruebas.py
 """
@@ -9,17 +9,25 @@ import copy
 import json
 import os
 import plistlib
+import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 import vigilante as v
+import disco as dk
 
 AHORA = 1_800_000_000.0
 JBR = "/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin/java"
+QEMU_ANDROID = "/Users/x/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless"
 GRADLE = JBR + " -Xmx2g -cp /Users/x/.gradle/lib/gradle-daemon-main-8.9.jar org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.9"
 CLIENTE_GRADLE_9 = (JBR + " -Xmx64m -Xms64m -Dorg.gradle.appname=gradlew -jar "
                    "/Users/x/Documents/Finanzas-android/android/gradle/wrapper/gradle-wrapper.jar :app:connectedDebugAndroidTest")
@@ -34,8 +42,28 @@ OTRO_UDID = "5B1E2C3D-4F50-4A6B-8C7D-9E0F1A2B3C4D"
 LAUNCHD_SIM = "launchd_sim /Users/x/Library/Developer/CoreSimulator/Devices/%s/data/var/run/launchd_bootstrap.plist" % UDID
 
 
-def proc(pid, comando, mem=0.0, cpu=0.0, minutos=120.0, ppid=1):
-    return {"pid": pid, "ppid": ppid, "minutos": minutos, "comando": comando, "mem_mb": mem, "cpu": cpu}
+def setUpModule():
+    # La limpieza relee la pausa antes de cada borrado, incluso en los simuladores de prueba.
+    temporal = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(temporal.cleanup)
+    pausa = patch.object(v, "RUTA_PAUSA", Path(temporal.name) / "pausa.json")
+    pausa.start()
+    unittest.addModuleCleanup(pausa.stop)
+
+
+def proc(pid, comando, mem=0.0, cpu=0.0, minutos=120.0, ppid=0, ejecutable=None):
+    if ejecutable is None:
+        ejecutable = JBR if comando == JBR or comando.startswith(JBR + " ") else comando.split()[0]
+    return {"pid": pid, "ppid": ppid, "minutos": minutos, "comando": comando,
+            "ejecutable": ejecutable, "mem_mb": mem, "cpu": cpu}
+
+
+def datos_de_argv(ruta, argv, entorno=()):
+    # KERN_PROCARGS2 añade argc al principio. La ruta y su relleno ocupan múltiplos de 8 bytes.
+    cabecera = os.fsencode(ruta) + b"\0"
+    cabecera += b"\0" * (-len(cabecera) % 8)
+    cadenas = b"".join(os.fsencode(palabra) + b"\0" for palabra in (*argv, *entorno))
+    return len(argv).to_bytes(4, sys.byteorder) + cabecera + cadenas
 
 
 def tabla(*procesos):
@@ -180,26 +208,6 @@ class Lectores(unittest.TestCase):
         self.assertEqual(datos[10], (1536.0, 3.5))
         self.assertAlmostEqual(datos[20][0], 6000 / 1024)
 
-    def test_pgrep_busca_el_jar_y_distingue_al_cliente_de_los_daemons(self):
-        sis = v.Sistema()
-        llamadas = []
-
-        def correr(args):
-            llamadas.append(args)
-            return "42 " + comando
-
-        sis.correr = correr
-        for comando, hay_cliente in (
-                (CLIENTE_GRADLE_9, True), (JBR + " -jar /p/gradle-wrapper.jar build", True),
-                (DAEMON_GRADLE_9, False), (DAEMON_GRADLE_9 + " -Dorg.gradle.appname=gradlew", False),
-                (DAEMON_GRADLE_9.replace(" -cp ", " -cp gradle-wrapper.jar:"), False),
-                (KOTLIN + " gradle-wrapper.jar", False)):
-            with self.subTest(comando=comando):
-                self.assertEqual(sis.actividad_de_desarrollo()["gradle"], hay_cliente)
-                args = llamadas.pop()
-                self.assertEqual(args[:2], ["/usr/bin/pgrep", "-fl"])
-                self.assertIn(r"gradle-wrapper\.jar", args[2])
-
     def test_lsappinfo(self):
         salida = ''' 8) "Finder" ASN:0x0-0x14014:
     bundleID="com.apple.finder"
@@ -230,11 +238,12 @@ class Lectores(unittest.TestCase):
         self.assertEqual(v.interpretar_simuladores("no es json"), [])
 
     def test_nombres_sin_rutas(self):
-        self.assertEqual(v.nombre_corto("/opt/homebrew/bin/node --max-old-space-size=4096 /Users/x/secreto/a.js"), "node")
-        self.assertEqual(v.nombre_corto("node /Users/x/Documents/Finanzas/server.js --port 3000"), "node server.js")
-        self.assertEqual(v.nombre_corto("/Users/x/Library/Application Support/Cosa/bin/motor"), "motor")
-        self.assertEqual(v.nombre_corto("/Users/x/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless"
-                                        " -avd ProyectoPrivado_temp -no-window"), "Emulador de Android")
+        node = "/opt/homebrew/bin/node"
+        motor = "/Users/x/Library/Application Support/Cosa/bin/motor"
+        self.assertEqual(v.nombre_corto(node, "/Users/x/secreto/a.js"), "node a.js")
+        self.assertEqual(v.nombre_corto(node, "/Users/x/Documents/Finanzas/server.js"), "node server.js")
+        self.assertEqual(v.nombre_corto(motor), "motor")
+        self.assertEqual(v.nombre_corto(QEMU_ANDROID), "Emulador de Android")
         self.assertEqual(v.ruta_de_app("/Applications/Google Chrome.app/Contents/Frameworks/X.framework/Helpers/"
                                        "Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper --type=renderer"),
                          "/Applications/Google Chrome.app")
@@ -290,9 +299,11 @@ class ReglaGradle(unittest.TestCase):
         self.assertEqual(v.regla_gradle(tabla(proc(1, GRADLE, 1800, 0.1, minutos=4)), cfg()), [])
         self.assertEqual(v.regla_gradle(tabla(proc(1, GRADLE, 1800, cpu=85.0, minutos=45)), cfg()), [])
 
-    def test_cliente_de_gradle_9_protege_el_daemon(self):
+    def test_cliente_de_gradle_9_protege_el_daemon_y_anota_la_compilacion(self):
         procesos = tabla(proc(1, DAEMON_GRADLE_9, 1800, 0.1, 45), proc(9, CLIENTE_GRADLE_9))
-        self.assertEqual(v.regla_gradle(procesos, cfg()), [])
+        estado = {}
+        self.assertEqual(v.regla_gradle(procesos, cfg(), estado, AHORA), [])
+        self.assertEqual(estado["ultima_compilacion_gradle"], AHORA)
 
     def test_variantes_del_cliente_protegen_el_daemon(self):
         for cliente in (JBR + " -jar /p/gradle/wrapper/gradle-wrapper.jar build",
@@ -317,8 +328,10 @@ class ReglaGradle(unittest.TestCase):
                                 (DAEMON_GRADLE_9.replace(" -cp ", " -cp gradle-wrapper.jar:"), "Ayudante de Gradle"),
                                 (KOTLIN.replace(" -Dkotlin", " -Dorg.gradle.appname=gradlew -Dkotlin"), "Ayudante de Kotlin")):
             with self.subTest(comando=comando):
-                acciones = v.regla_gradle(tabla(proc(1, comando, 1800, 0.1, 45)), cfg())
+                estado = {}
+                acciones = v.regla_gradle(tabla(proc(1, comando, 1800, 0.1, 45)), cfg(), estado, AHORA)
                 self.assertEqual([(a["tipo"], a["pid"], a["nombre"]) for a in acciones], [("terminar_pid", 1, nombre)])
+                self.assertNotIn("ultima_compilacion_gradle", estado)
 
     def test_nombres_parecidos_al_cliente_no_protegen_el_daemon(self):
         for comando in ("vim /p/gradle/wrapper/gradle-wrapper.properties", "cp gradle-wrapper.jar.bak /tmp",
@@ -447,7 +460,8 @@ class Candidatos(unittest.TestCase):
             proc(31, "/Users/x/Library/Application Support/Claude/claude-code/2.1/claude.app/Contents/MacOS/claude --resume", 340),
             proc(40, "/Applications/Xcode.app/Contents/MacOS/Xcode", 1200),
             proc(50, "/Applications/Notas.app/Contents/MacOS/Notas", 80),
-            proc(60, "node /Users/x/Documents/Proyecto Secreto/server.js --token abc123", 450, 1.0, 600),
+            dict(proc(60, "node /Users/x/Documents/Proyecto Secreto/server.js --token abc123", 450, 1.0, 600),
+                 guion="server.js"),
             proc(70, "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer -daemon", 900),
             proc(80, LAUNCHD_SIM, 20), proc(81, "/algo/RuntimeRoot/usr/libexec/backboardd", 800, ppid=80),
             proc(90, JBR + " -jar huerfano.jar", 700, 0.0, 50),
@@ -645,10 +659,10 @@ class Ciclo(unittest.TestCase):
 
     def test_con_presion_y_cliente_gradle_9_en_procesos_no_detiene_el_daemon(self):
         procesos = tabla(proc(1, DAEMON_GRADLE_9, 1800, 0.1, 45), proc(9, CLIENTE_GRADLE_9))
-        sis = SistemaFalso([MEM_MAL], procesos)
-        informe = v.ciclo(sis, cfg(claude={"activo": False}), {}, crear=self.nunca)
+        sis, estado = SistemaFalso([MEM_MAL], procesos), {}
+        informe = v.ciclo(sis, cfg(claude={"activo": False}), estado, crear=self.nunca)
         self.assertTrue(informe["revisado"])
-        self.assertFalse(any(a["tipo"] == "terminar_pid" for a in informe["acciones"]))
+        self.assertEqual(estado["ultima_compilacion_gradle"], AHORA)
         self.assertEqual(sis.hizo("terminar_pid"), [])
 
     def test_si_las_reglas_alcanzan_no_consulta(self):
@@ -771,7 +785,7 @@ class Panel(unittest.TestCase):
             proc(30, "/Applications/Claude.app/Contents/MacOS/Claude", 1500),
             proc(31, "/Users/x/Library/Application Support/Claude/claude-code/2.1/claude.app/Contents/MacOS/claude --resume", 340),
             proc(32, "/Users/x/Library/Application Support/Claude/claude-code/2.1/claude.app/Contents/MacOS/claude --resume", 300),
-            proc(60, "/Users/x/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless -avd Privado", 8387),
+            proc(60, "servidor ClientePrivado contrato.pdf", 8387, ejecutable=QEMU_ANDROID),
             proc(80, LAUNCHD_SIM, 20), proc(81, "/algo/RuntimeRoot/usr/libexec/backboardd", 800, ppid=80),
             proc(1, GRADLE, 1800), proc(2, KOTLIN, 900),
             proc(70, "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer -daemon", 900),
@@ -867,6 +881,850 @@ class Panel(unittest.TestCase):
         self.assertEqual([l["tipo"] for l in r["lineas"]], ["info", "error"])
         r = v.resumen_amigable(dict(base, acciones=[], consulta={"resumen": "Todo está en uso", "uso": {}}))
         self.assertEqual(r["lineas"][-1], {"tipo": "claude", "texto": "Claude: Todo está en uso"})
+
+
+class OrdenDiscoDelMotor(unittest.TestCase):
+    def test_distingue_limpieza_simulacion_y_subordenes(self):
+        self.assertEqual(v.modo_de_disco([]), "limpiar")
+        self.assertEqual(v.modo_de_disco(["--simular"]), "simular")
+        for orden in ("analizar", "informe", "aplicar", "ajustes", "ajuste", "carpeta"):
+            self.assertEqual(v.modo_de_disco([orden, "--json"]), "suborden")
+
+    def test_uso_incorrecto_devuelve_dos_antes_de_leer_archivos_o_limpiar(self):
+        for argumentos in (["--help"], ["analziar"], ["--simular", "--x"], ["--simular", "--simular"]):
+            with self.subTest(argumentos=argumentos), redirect_stdout(StringIO()) as salida:
+                with patch.object(v, "cargar_config", side_effect=AssertionError("leyó la configuración")) as config, \
+                        patch.object(v, "cargar_json") as leer, \
+                        patch.object(v, "Sistema") as sistema, patch.object(v, "revision_de_disco") as limpieza:
+                    self.assertEqual(v.principal(["vigilante.py", "disco"] + argumentos), 2)
+                self.assertIn("Uso: disco", salida.getvalue())
+                for colaborador in (config, leer, sistema, limpieza):
+                    colaborador.assert_not_called()
+
+
+class CierreTrasLaConsulta(unittest.TestCase):
+    def test_liberar_explica_el_unico_cierre_omitido(self):
+        fotos = app("Fotos", "fotos.id", 20)
+        procesos = tabla(proc(20, fotos["ruta"] + "/Contents/MacOS/Fotos", 800))
+        sis = SistemaFalso([MEM_MAL], procesos, [fotos])
+        cliente = ClienteFalso({"decisiones": [decision("c1", "cerrar")], "resumen": "Cerrar Fotos"})
+        estado = {"ultimo_frente": {"fotos.id": AHORA - 90 * 60}}
+        with patch.object(sis, "apps", side_effect=[[fotos], [dict(fotos, al_frente=True)]]):
+            informe = v.ciclo(sis, cfg(), estado, forzar=True, crear=lambda: cliente)
+        resumen = v.resumen_amigable(informe)
+        textos = [linea["texto"] for linea in resumen["lineas"]]
+        self.assertIn("No cerré Fotos: la volviste a abrir o la estás usando.", textos)
+        self.assertFalse(any("No encontré nada seguro" in texto for texto in textos))
+        self.assertEqual(resumen["liberado_mb"], 0)
+        self.assertEqual(sis.hizo("cerrar_app"), [])
+
+    def test_relee_antes_de_cada_cierre_y_recuerda_el_ultimo_uso(self):
+        apps = [app("Notas", "notas.id", 10), app("Fotos", "fotos.id", 20)]
+        procesos = tabla(proc(10, apps[0]["ruta"] + "/Contents/MacOS/Notas", 900),
+                         proc(20, apps[1]["ruta"] + "/Contents/MacOS/Fotos", 800))
+        cliente = ClienteFalso({"decisiones": [decision("c1", "cerrar"), decision("c2", "cerrar")],
+                                "resumen": "Cerrar dos apps"})
+        en_uso = "No cerré Fotos: la volviste a abrir o la estás usando."
+        cerrada = "No cerré Fotos: ya estaba cerrada."
+        for cambio, nota in (([dict(apps[1], al_frente=True)], en_uso),
+                             ([dict(apps[1], pid=21)], en_uso),
+                             ([dict(apps[1], bundle="otra.id")], cerrada),
+                             ([], cerrada)):
+            with self.subTest(cambio=cambio):
+                sis = SistemaFalso([MEM_MAL], procesos, apps)
+                estado = {"ultimo_frente": {a["bundle"]: AHORA - 90 * 60 for a in apps}}
+                with patch.object(sis, "apps", side_effect=[apps, apps, cambio]):
+                    informe = v.ciclo(sis, cfg(), estado, crear=lambda: cliente)
+                self.assertEqual(sis.hizo("cerrar_app"), [("cerrar_app", 10)])
+                self.assertEqual([a["pid"] for a in informe["acciones"]], [10])
+                self.assertEqual(estado["ultimo_frente"]["fotos.id"], AHORA)
+                self.assertEqual(sis.notas[-1], "[claude] " + nota)
+                self.assertIn({"tipo": "info", "texto": nota}, v.resumen_amigable(informe)["lineas"])
+
+
+class EdadDeAppReabierta(unittest.TestCase):
+    def test_el_tiempo_sin_uso_no_puede_venir_de_la_sesion_anterior(self):
+        notas = app("Notas", "notas.id", 70)
+        principal = proc(70, notas["ruta"] + "/Contents/MacOS/Notas", 20, minutos=2.8)
+        ayudante = proc(71, notas["ruta"] + "/Contents/MacOS/Ayudante", 600, minutos=90)
+        for procesos, esperado in ((tabla(principal, ayudante), 2), (tabla(ayudante), None)):
+            with self.subTest(edad=esperado):
+                candidatos = v.armar_candidatos(procesos, [notas], {"ultimo_frente": {"notas.id": AHORA - 7200}},
+                                                cfg(), AHORA)
+                self.assertEqual(candidatos[0]["minutos_sin_usar"], esperado)
+                acciones = v.filtrar_decisiones([decision("c1", "cerrar")], candidatos, cfg())
+                self.assertEqual(acciones[0]["tipo"], "avisar")
+
+
+class MedidaDeMemoria(unittest.TestCase):
+    def test_vm_stat_incompleto_o_fallido_solo_deja_decidir_al_nivel_de_macos(self):
+        for codigo, texto in ((0, ""), (0, "Pages active: 100."), (1, "Pages free: 3.")):
+            with self.subTest(codigo=codigo, texto=texto):
+                def respuesta(args, **opciones):
+                    if args == ["/usr/bin/vm_stat"]:
+                        return SimpleNamespace(returncode=codigo, stdout=texto)
+                    datos = {"hw.memsize": "17179869184", "kern.memorystatus_vm_pressure_level": "1",
+                             "vm.swapusage": "used = 6000M"}
+                    return SimpleNamespace(returncode=0, stdout=datos[args[-1]])
+
+                with patch.object(v.subprocess, "run", side_effect=respuesta):
+                    mem = v.Sistema().memoria()
+                self.assertFalse(mem["medida_ok"])
+                self.assertIsInstance(mem["libre_pct"], int)
+                self.assertFalse(v.hay_presion(mem, cfg()))
+                sis = SistemaFalso([mem], tabla(proc(501, "editor", 700)))
+                self.assertFalse(v.ciclo(sis, cfg(), {}, crear=lambda: self.fail("consulta inesperada"))["revisado"])
+                mem["nivel_presion"] = 2
+                self.assertTrue(v.hay_presion(mem, cfg()))
+                self.assertIsNone(v.contexto_para_claude({}, [], mem)["memoria_disponible_pct"])
+        bien = v.interpretar_vm_stat("Pages free: 0.", 17179869184)
+        self.assertTrue(bien["medida_ok"])  # cero páginas medidas sí es una lectura válida
+
+
+class NombresPrivados(unittest.TestCase):
+    def test_el_aviso_del_emulador_android_con_titulo_cambiado(self):
+        procesos = tabla(proc(60, "servidor ClientePrivado contrato.pdf", 800, ejecutable=QEMU_ANDROID))
+        sis, estado = SistemaFalso([MEM_MAL], procesos), {}
+        cliente = ClienteFalso({"decisiones": [decision("c1", "avisar", "Ocupa memoria")]})
+        with patch.dict(sys.modules, {"anthropic": SimpleNamespace()}):
+            informe = v.ciclo(sis, cfg(), estado, crear=lambda: cliente)
+        v.informar(sis, cfg(), informe, estado)
+        enviado = cliente.pedidos[0][1]["messages"][0]["content"]
+        self.assertEqual(json.loads(enviado)["candidatos"][0]["nombre"], "Emulador de Android")
+        self.assertNotIn("ClientePrivado", enviado)
+        self.assertNotIn("contrato.pdf", enviado)
+        self.assertEqual(sis.avisos, [("Aligera: Emulador de Android ocupa 800 MB", "Ocupa memoria")])
+        registro = "\n".join("2026-12-12 10:00:00  " + nota for nota in sis.notas)
+        self.assertIn("Aviso: Emulador de Android (800 MB): Ocupa memoria",
+                      [hecho["texto"] for hecho in v.hechos_del_registro(registro)])
+
+    def test_el_respaldo_del_emulador_android_distingue_otras_maquinas(self):
+        corto = "qemu-system-aar"  # ucomm puede estar recortado
+        titulo = "qemu-system-aarch64 -avd ClientePrivado"
+        for ejecutable, comando, nombre in (
+            (corto, titulo, "Emulador de Android"),
+            (corto, "qemu-system-aarch64 -avd-otro", corto),
+            ("/Applications/UTM.app/Contents/MacOS/qemu-system-aarch64", titulo, "qemu-system-aarch64"),
+            ("/opt/homebrew/bin/qemu-system-x86_64", QEMU_ANDROID + " -avd ClientePrivado", "qemu-system-x86_64"),
+            ("editor", titulo, "editor"),
+        ):
+            with self.subTest(ejecutable=ejecutable, comando=comando):
+                procesos = tabla(proc(60, comando, 800, ejecutable=ejecutable))
+                pedido = json.loads(self.pedido_de_prueba(procesos))
+                self.assertEqual(pedido["candidatos"][0]["nombre"], nombre)
+                fila = v.lo_que_ocupa(procesos, [], {}, cfg(), AHORA)[0]
+                self.assertEqual(fila["nombre"], nombre)
+                self.assertEqual(fila["nota"], "encendido" if nombre == "Emulador de Android" else "en segundo plano")
+
+    def pedido_de_prueba(self, procesos):
+        cliente = ClienteFalso()
+        candidatos = v.armar_candidatos(procesos, [], {}, cfg(), AHORA)
+        with patch.dict(sys.modules, {"anthropic": SimpleNamespace()}):
+            v.consultar_claude(cliente, cfg(), candidatos, v.contexto_para_claude(procesos, [], MEM_MAL))
+        return cliente.pedidos[0][1]["messages"][0]["content"]
+
+    def nombre(self, ejecutable, argv, entorno=()):
+        datos = datos_de_argv(ejecutable, argv, entorno)
+        return v.nombre_corto(ejecutable, v.argumento_del_guion(datos, ejecutable))
+
+    def test_libproc_lee_la_ruta_en_su_buffer_y_admite_pid_inaccesible(self):
+        def leer(pid, memoria, largo):
+            self.assertEqual(largo, len(memoria))
+            if pid == 42:
+                memoria.value = b"/opt/bin/node"
+                return len(memoria.value)
+            return 0
+
+        v.lector_de_rutas.cache_clear()
+        self.addCleanup(v.lector_de_rutas.cache_clear)
+        with patch.object(v.ctypes, "CDLL") as cargar:
+            cargar.return_value.proc_pidpath.side_effect = leer
+            self.assertEqual(v.ruta_del_pid(42), "/opt/bin/node")
+            self.assertEqual(v.ruta_del_pid(55), "")
+            cargar.assert_called_once_with("/usr/lib/libproc.dylib")
+
+    def test_un_titulo_borrado_no_convierte_el_entorno_en_argumentos(self):
+        ruta = "/opt/bin/node"
+        entorno = ["EDITOR=/opt/bin/node", "RUTA=/privado/ClientePrivado.js"]
+        for argumentos in (["", "node"], ["", ""], ["node", "-v"]):
+            with self.subTest(argumentos=argumentos):
+                self.assertEqual(self.nombre(ruta, argumentos, entorno), "node")
+        # Si cambió el PID entre las dos lecturas, los argumentos pertenecen a otro ejecutable.
+        datos = datos_de_argv("/opt/bin/editor", ["node", "ClientePrivado.js"])
+        self.assertEqual(v.argumento_del_guion(datos, ruta), "")
+
+    def test_un_enlace_al_interprete_conserva_el_nombre_del_guion(self):
+        with tempfile.TemporaryDirectory() as carpeta:
+            for destino in ("python3.12", "Python.app/Contents/MacOS/Python"):
+                with self.subTest(destino=destino):
+                    real = Path(carpeta).resolve() / destino
+                    real.parent.mkdir(parents=True, exist_ok=True)
+                    real.touch()
+                    enlace = Path(carpeta) / ("entorno-" + real.name) / "bin" / "python3"
+                    enlace.parent.mkdir(parents=True)
+                    enlace.symlink_to(real)
+                    datos = datos_de_argv(enlace, ["python3", "-u", "/equipo/lector.py"])
+                    guion = v.argumento_del_guion(datos, str(real))
+                    self.assertEqual(guion, "/equipo/lector.py")
+                    self.assertEqual(v.nombre_corto(str(real), guion), real.name.lower() + " lector.py")
+
+    def test_python_app_aparece_como_python_y_protege_el_guion(self):
+        app = "/opt/Python.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python"
+        otra = "/opt/Otra.app/Contents/MacOS/Python"
+        guion = "/equipo/lector.py"
+        sis = v.Sistema()
+        salidas = {"pid=,ppid=,etime=,command=": "88 1 30:00 python3 ClientePrivado.py",
+                   "pid=,ucomm=": "88 Python", "pid,mem,cpu": "PID MEM %CPU\n88 800M 0.0"}
+        sis.correr = lambda args, **kw: salidas[args[-1]]
+        for real, titulo, archivo, esperado in (
+            (app, app, guion, "python lector.py"),
+            (app, "Python ClientePrivado", guion, "python"),
+            (app, app, "/equipo/ClientePrivado!.py", "python"),
+            (otra, otra, guion, "python lector.py"),
+            ("", "Python", guion, "python lector.py"),
+        ):
+            with self.subTest(real=real, titulo=titulo, archivo=archivo):
+                datos = datos_de_argv(real or app, [titulo, "-u", archivo, "ClientePrivado"])
+                with patch.object(v, "ruta_del_pid", return_value=real), \
+                        patch.object(v, "argumento_del_pid", side_effect=lambda pid, ej: v.argumento_del_guion(datos, ej)):
+                    enviado = self.pedido_de_prueba(sis.procesos())
+                self.assertEqual(json.loads(enviado)["candidatos"][0]["nombre"], esperado)
+                self.assertNotIn("ClientePrivado", enviado)
+
+    def test_solo_el_ejecutable_o_el_nombre_del_primer_guion(self):
+        for ejecutable, argumentos, nombre in (
+            ("convertidor", ["contrato.pdf"], "convertidor"),
+            ("python3", ["informe.py", "ClientePrivado"], "python3 informe.py"),
+            ("PyThOn3.12", ["informe.py"], "python3.12 informe.py"),
+            ("NoDe", ["lector.js"], "node lector.js"),
+            ("MiEditor", ["lector.js"], "MiEditor"),
+            ("node", ["--inspect", "/equipo/lector.mjs", "ClientePrivado.js"], "node lector.mjs"),
+            ("node", ["--trace-warnings", "./lector.cjs"], "node lector.cjs"),
+            ("bun", ["run", "./cliente.ts"], "bun"),
+            ("deno", ["run", "archivo.ts"], "deno"),
+            ("ruby", ["--verbose", "registro.rb", "ClientePrivado"], "ruby registro.rb"),
+            ("perl", ["-w", "./equipo/lector.pl"], "perl lector.pl"),
+            ("python3.11", ["/equipo/lector.py", "contrato.pdf"], "python3.11 lector.py"),
+            ("python", ["tarea.py", "/privado/segunda.py"], "python tarea.py"),
+            ("node", ["/equipo/Cliente Privado.js", "--port", "3000"], "node"),
+            ("node", ["parte.js privada", "secreto.js"], "node"),
+            ("node", ["lector🙂.js"], "node"),
+            ("node", ["lector'privado'.js"], "node"),
+            ("node", ["datos", "/privado/otro.js"], "node"),
+            ("node", ["-v"], "node"),
+            ("python3", ["--archivo=ClientePrivado.py", "contrato.pdf"], "python3"),
+            ("nodejs", ["contrato.js"], "nodejs"),
+        ):
+            with self.subTest(argumentos=argumentos):
+                self.assertEqual(self.nombre(ejecutable, [ejecutable] + argumentos,
+                                             entorno=["AUTOR=/privado/ClientePrivado.js"]), nombre)
+
+    def test_sin_ejecutable_confirmado_oculta_el_nombre_y_los_argumentos(self):
+        for ejecutable, argumentos, esperado in (
+            ("/Clientes Privados/herramientas/convertidor", ["contrato.pdf"], "convertidor"),
+            (JBR, ["ClientePrivado", "--informe", "contrato.pdf"], "java"),
+            ("/opt/Equipo Privado/bin/python3.12", ["-u", "/Clientes Privados/informe.py"], "python3.12 informe.py"),
+            ("/opt/homebrew/bin/node", ["--inspect", "/equipo/servidor.js", "ClientePrivado.js"], "node servidor.js"),
+        ):
+            with self.subTest(ejecutable=ejecutable):
+                self.assertEqual(v.nombre_corto(None, "ClientePrivado.js"), "?")
+                self.assertEqual(v.nombre_corto("", "ClientePrivado.js"), "?")
+                self.assertEqual(self.nombre(ejecutable, [ejecutable] + argumentos), esperado)
+
+    def test_un_titulo_reescrito_no_llega_a_la_api(self):
+        for titulo in ("servidor ClientePrivado contrato.pdf", "node ClientePrivado", "node ClientePrivado.js"):
+            for ruta in ("/opt/bin/node", ""):
+                with self.subTest(titulo=titulo, ruta=ruta):
+                    sis = v.Sistema()
+                    salidas = {"pid=,ppid=,etime=,command=": "80 1 30:00 " + titulo,
+                               "pid=,comm=": "80 " + titulo, "pid=,ucomm=": "80 node" + " " * 12,
+                               "pid,mem,cpu": "PID MEM %CPU\n80 800M 1.0"}
+                    sis.correr = lambda args, **kw: salidas[args[-1]]
+                    # El título entero ocupa argv[0], incluso cuando contiene espacios.
+                    datos = datos_de_argv("/opt/bin/node", [titulo, "secreto.js"])
+                    with patch.object(v, "ruta_del_pid", return_value=ruta, create=True), \
+                            patch.object(v, "argumento_del_pid", create=True,
+                                         side_effect=lambda pid, ejecutable: v.argumento_del_guion(datos, ejecutable)):
+                        procesos = sis.procesos()
+                    self.assertEqual(procesos[80]["ejecutable"], ruta or "node")
+                    enviado = self.pedido_de_prueba(procesos)
+                    self.assertEqual(json.loads(enviado)["candidatos"][0]["nombre"], "node")
+                    for privado in ("ClientePrivado", "contrato.pdf", "secreto.js"):
+                        self.assertNotIn(privado, enviado)
+
+    def test_el_ejecutable_se_une_por_pid_y_sus_argumentos_no_llegan_a_la_api(self):
+        ruta = "/opt/Mis Programas/Motor local"
+        sis = v.Sistema()
+        salidas = {
+            "pid=,ppid=,etime=,command=": "88 1 30:00 %s contrato.pdf\n89 1 40:00 python3 informe.py ClientePrivado\n"
+                                        "90 1 40:00 %s diario.docx\n91 1 40:00 dato.conf argumento\n" % (ruta, JBR),
+            "pid=,ucomm=": "90 java\n 89 python3\n",
+            "pid,mem,cpu": "PID MEM %CPU\n88 800M 1.0\n89 750M 0.0\n90 700M 0.0\n91 650M 1.0\n",
+        }
+        sis.correr = lambda args, **kw: salidas[args[-1]]
+        with patch.object(v, "ruta_del_pid", side_effect=lambda pid: {88: ruta, 90: JBR}.get(pid, "")), \
+                patch.object(v, "argumento_del_pid", return_value="informe.py"):
+            procesos = sis.procesos()
+        cuerpo = json.loads(self.pedido_de_prueba(procesos))
+        self.assertEqual([c["nombre"] for c in cuerpo["candidatos"]], ["Motor local", "python3 informe.py", "java", "?"])
+        for privado in ("contrato.pdf", "ClientePrivado", "diario.docx", "dato.conf", "/opt/", "/Applications/"):
+            self.assertNotIn(privado, str(cuerpo))
+
+
+class CompilacionDeAndroid(unittest.TestCase):
+    def test_pgrep_busca_el_jar_y_distingue_al_cliente_de_los_daemons(self):
+        sis = v.Sistema()
+        for comando, hay_cliente in ((CLIENTE_GRADLE_9, True), (JBR + " -jar /p/gradle-wrapper.jar build", True),
+                                    (DAEMON_GRADLE_9, False), (DAEMON_GRADLE_9 + " -Dorg.gradle.appname=gradlew", False),
+                                    (DAEMON_GRADLE_9.replace(" -cp ", " -cp gradle-wrapper.jar:"), False),
+                                    (KOTLIN + " gradle-wrapper.jar", False)):
+            with self.subTest(comando=comando), patch.object(sis, "correr", return_value="42 " + comando) as correr:
+                self.assertEqual(sis.actividad_de_desarrollo()["gradle"], hay_cliente)
+                args = correr.call_args.args[0]
+                self.assertEqual(args[:2], ["/usr/bin/pgrep", "-fl"])
+                self.assertIn(r"gradle-wrapper\.jar", args[2])
+
+    def test_java_enlazado_con_espacios_reconoce_y_revalida_la_clase_principal(self):
+        with tempfile.TemporaryDirectory() as carpeta:
+            real = Path(carpeta).resolve() / "JDK real/bin/java"
+            real.parent.mkdir(parents=True)
+            real.touch()
+            enlace = real.parents[2] / "java de prueba"
+            enlace.symlink_to(real.parents[1])
+            java = str(enlace / "bin/java")
+            gradle = "org.gradle.launcher.daemon.bootstrap.GradleDaemon"
+            kotlin = "org.jetbrains.kotlin.daemon.KotlinCompileDaemon"
+            for clase, esperado in ((gradle, "Ayudante de Gradle"), (kotlin, "Ayudante de Kotlin"),
+                                    ("Editor", None)):
+                with self.subTest(clase=clase):
+                    # El nombre de la clase también puede aparecer en el classpath o después de la clase real.
+                    argv = [java, "-cp", "/Mi proyecto/" + gradle, clase, gradle]
+                    datos = datos_de_argv(real, argv)
+                    comando = " ".join(argv)
+                    salidas = {"pid=,ppid=,etime=,command=": "42 1 02:00:00 " + comando,
+                               "pid,mem,cpu": "PID MEM %CPU\n42 400M 0.0", "command=": comando}
+                    sis = v.Sistema()
+                    sis.correr = lambda args, **kw: salidas[args[-1]]
+                    with patch.object(v, "ruta_del_pid", return_value=str(real)), \
+                            patch.object(v, "datos_de_argumentos_del_pid", create=True, return_value=datos) as leer, \
+                            patch.object(v.os, "kill") as detener:
+                        acciones = v.regla_gradle(sis.procesos(), cfg())
+                        self.assertEqual([a["nombre"] for a in acciones], [esperado] if esperado else [])
+                        self.assertEqual(sis.terminar_pid(42), bool(esperado))
+                        if esperado:
+                            detener.assert_called_once_with(42, v.signal.SIGTERM)
+                        else:
+                            detener.assert_not_called()
+                        detener.reset_mock()
+                        leer.return_value = b""  # Si ya no se puede verificar, descarta la identificación anterior.
+                        self.assertFalse(sis.terminar_pid(42))
+                        detener.assert_not_called()
+
+    def test_la_suma_de_cpu_o_un_ejecutor_de_pruebas_renuevan_el_margen(self):
+        trabajador = "java worker.org.gradle.process.internal.worker.GradleWorkerMain"
+        persistente = trabajador + " Gradle Worker Daemon 3"
+        for cpu, comando in ((1.0, "proceso hijo"), (1.0, persistente), (0.0, trabajador + " Gradle Test Executor 2")):
+            with self.subTest(comando=comando):
+                procesos = tabla(proc(22, KOTLIN), proc(23, GRADLE, cpu=0.8),
+                                 proc(24, "java", cpu=0.7, ppid=23), proc(25, comando, cpu=cpu, ppid=24))
+                estado = {}
+                self.assertEqual(v.regla_gradle(procesos, cfg(), estado, AHORA - 60), [])
+                self.assertEqual(v.regla_gradle(procesos, cfg(), estado, AHORA), [])
+                self.assertEqual(estado["ultima_compilacion_gradle"], AHORA)
+                # Termina el trabajo, pero queda el ayudante a la espera de otra compilación.
+                procesos[25].update(comando=persistente, cpu=0.0)
+                self.assertEqual(v.regla_gradle(procesos, cfg(), estado, AHORA + 9 * 60), [])
+                acciones = v.regla_gradle(procesos, cfg(), estado, AHORA + 10 * 60)
+                self.assertEqual([a["pid"] for a in acciones], [22, 23])
+                self.assertEqual(estado["ultima_compilacion_gradle"], AHORA)
+                procesos[25]["medido"] = False
+                acciones = v.regla_gradle(procesos, cfg(), estado, AHORA + 11 * 60)
+                self.assertEqual([a["pid"] for a in acciones], [22])
+
+    def test_trabajador_persistente_en_el_umbral_no_prolonga_la_espera(self):
+        procesos = tabla(proc(23, GRADLE, cpu=0.7),
+                         proc(24, "java worker.org.gradle.process.internal.worker.GradleWorkerMain Gradle Worker Daemon",
+                              cpu=1.0, ppid=23),
+                         proc(25, "proceso hijo", cpu=0.3, ppid=24))
+        estado = {}
+        acciones = v.regla_gradle(procesos, cfg(), estado, AHORA)
+        self.assertEqual([a["pid"] for a in acciones], [23])
+        self.assertNotIn("ultima_compilacion_gradle", estado)
+        procesos[25]["cpu"] += 0.1
+        self.assertEqual(v.regla_gradle(procesos, cfg(), estado, AHORA), [])
+        self.assertEqual(estado["ultima_compilacion_gradle"], AHORA)
+
+    def test_pide_java_y_la_clase_completa_como_palabra(self):
+        clase = "org.gradle.launcher.daemon.bootstrap.GradleDaemon"
+        procesos = tabla(proc(20, GRADLE), proc(21, KOTLIN),
+                         proc(22, "editor /docs/GradleDaemon.java"),
+                         proc(23, "editor java " + clase),
+                         proc(24, JBR + " -Darchivo=" + clase),
+                         proc(25, JBR + " " + clase + ".java"),
+                         proc(26, JBR + " KotlinCompileDaemon"),
+                         proc(27, JBR + " editor.Main " + clase),
+                         proc(28, JBR + " -jar editor.jar " + clase),
+                         proc(29, JBR + " -cp " + clase + " editor.Main"))
+        acciones = v.regla_gradle(procesos, cfg())
+        self.assertEqual([(a["pid"], a["nombre"]) for a in acciones],
+                         [(20, "Ayudante de Gradle"), (21, "Ayudante de Kotlin")])
+
+    def test_se_comprueba_de_nuevo_antes_de_pararlo(self):
+        sis = v.Sistema()
+        for ruta, comando, esperado in (("/opt/editor", "editor java " + GRADLE, False),
+                                        (JBR, JBR + " -Darchivo=GradleDaemon.java", False),
+                                        (JBR, KOTLIN, True)):
+            with self.subTest(comando=comando), patch.object(v.os, "kill") as detener:
+                salidas = {"ucomm=": os.path.basename(ruta), "command=": comando}
+                sis.correr = lambda args, **kw: salidas[args[-1]]
+                with patch.object(v, "ruta_del_pid", return_value=ruta):
+                    self.assertEqual(sis.terminar_pid(20), esperado)
+                if esperado:
+                    detener.assert_called_once_with(20, v.signal.SIGTERM)
+                else:
+                    detener.assert_not_called()
+
+
+class ProcesosSinMedir(unittest.TestCase):
+    def test_una_muestra_parcial_protege_solo_al_arbol_con_cpu_desconocida(self):
+        sims = [{"udid": UDID, "nombre": "iPad"}]
+        for padre, daemons, simuladores in ((22, [], [UDID]), (23, [22], [])):
+            with self.subTest(padre=padre):
+                procesos = tabla(proc(22, GRADLE), proc(23, LAUNCHD_SIM),
+                                 dict(proc(24, "ayudante", ppid=padre), medido=False))
+                self.assertEqual([a["pid"] for a in v.regla_gradle(procesos, cfg())], daemons)
+                self.assertEqual([a["udid"] for a in v.regla_simulador(procesos, sims, {}, cfg(), AHORA)],
+                                 simuladores)
+
+    def test_sin_muestra_de_cpu_no_detiene_gradle_ni_apaga_simuladores(self):
+        sis = v.Sistema()
+        salidas = {
+            "pid=,ppid=,etime=,command=": "22 1 01:30:00 %s\n23 1 01:30:00 %s\n" % (GRADLE, LAUNCHD_SIM),
+            "pid=,ucomm=": "",
+            "pid,mem,cpu": "",
+        }
+        sis.correr = lambda args, **kw: salidas[args[-1]]
+        rutas = patch.object(v, "ruta_del_pid", side_effect={22: JBR, 23: "launchd_sim"}.__getitem__)
+        rutas.start()
+        self.addCleanup(rutas.stop)
+        sims = [{"udid": UDID, "nombre": "iPad"}]
+        procesos = sis.procesos()
+        self.assertEqual(v.regla_gradle(procesos, cfg()), [])
+        self.assertEqual(v.regla_simulador(procesos, sims, {}, cfg(), AHORA), [])
+        self.assertFalse(any(p["medido"] for p in procesos.values()))
+        salidas["pid,mem,cpu"] = "PID MEM %CPU\n22 500M 0.0\n23 200M 0.0\n"
+        procesos = sis.procesos()
+        self.assertEqual([a["pid"] for a in v.regla_gradle(procesos, cfg())], [22])
+        self.assertEqual([a["udid"] for a in v.regla_simulador(procesos, sims, {}, cfg(), AHORA)], [UDID])
+
+
+class ConfigConError(unittest.TestCase):
+    def setUp(self):
+        carpeta = tempfile.TemporaryDirectory()
+        self.addCleanup(carpeta.cleanup)
+        raiz = Path(carpeta.name)
+        self.config = raiz / "config.json"
+        self.estado = raiz / "estado.json"
+        self.pausa = raiz / "pausa.json"
+        self.sis = SistemaFalso([MEM_BIEN], apps=[app("Notas", "notas.id", 7, al_frente=True)])
+        cambios = patch.multiple(v, RUTA_CONFIG=self.config, RUTA_ESTADO=self.estado,
+                                 RUTA_PAUSA=self.pausa, RUTA_LOG=raiz / "registro",
+                                 Sistema=lambda: self.sis, hay_credencial=lambda: False)
+        cambios.start()
+        self.addCleanup(cambios.stop)
+
+    def orden(self, *args):
+        salida = StringIO()
+        with redirect_stdout(salida):
+            codigo = v.principal(["vigilante.py"] + list(args))
+        return codigo, salida.getvalue().strip()
+
+    def test_tras_reparar_la_config_los_simuladores_recuperan_el_margen_de_uso(self):
+        prueba = "xcodebuild test -scheme Musica -destination id=" + UDID
+        raiz = proc(100, LAUNCHD_SIM, minutos=200)
+        otra_raiz = proc(101, LAUNCHD_SIM.replace(UDID, OTRO_UDID), minutos=200)
+        self.sis._sims = [{"udid": UDID, "nombre": "iPad"}, {"udid": OTRO_UDID, "nombre": "iPhone"}]
+        self.sis._procesos = tabla(raiz, otra_raiz, proc(200, prueba))
+        self.sis.actividad = {"pruebas_ios": True, "comandos_pruebas": [prueba], "gradle": False}
+        self.estado.write_text(json.dumps({"sim_ultimo_uso": {u: AHORA - 90 * 60 for u in (UDID, OTRO_UDID)}}))
+        self.config.write_text("{")
+        self.assertEqual(self.orden("tick")[0], 0)
+        self.sis._procesos = tabla(raiz, otra_raiz)
+        self.sis.actividad = {"pruebas_ios": False, "gradle": False}
+        self.config.write_text("{}")
+        recuperado = AHORA + 60
+        with patch.object(self.sis, "ahora", return_value=recuperado) as reloj:
+            self.assertEqual(self.orden("tick")[0], 0)
+            self.assertEqual(self.sis.hizo("apagar_simulador"), [])
+            reloj.return_value = recuperado + 29 * 60
+            self.assertEqual(self.orden("tick")[0], 0)
+            self.assertEqual(self.sis.hizo("apagar_simulador"), [])
+            reloj.return_value = recuperado + 30 * 60
+            self.assertEqual(self.orden("tick")[0], 0)
+            self.assertCountEqual([u for _, u in self.sis.hizo("apagar_simulador")], [UDID, OTRO_UDID])
+
+    def test_tras_reparar_la_config_se_respetan_los_margenes_de_gradle_y_pruebas_sin_destino(self):
+        self.sis.memorias = [MEM_MAL]
+        self.sis._procesos = tabla(proc(40, GRADLE, minutos=90))
+        self.sis.actividad = {"pruebas_ios": True, "comandos_pruebas": ["xcodebuild test"], "gradle": True}
+        self.config.write_text("{")
+        self.assertEqual(self.orden("tick")[0], 0)
+        self.sis.actividad = {"pruebas_ios": False, "gradle": False}
+        self.config.write_text('{"claude": {"activo": false}, "minutos_entre_revisiones": 0}')
+        recuperado = AHORA + 60
+        with patch.object(self.sis, "ahora", return_value=recuperado) as reloj:
+            self.assertEqual(self.orden("tick")[0], 0)
+            reloj.return_value = recuperado + 9 * 60
+            self.assertEqual(self.orden("tick")[0], 0)
+            self.assertEqual(self.sis.hizo("terminar_pid"), [])
+            reloj.return_value = recuperado + 10 * 60
+            self.assertEqual(self.orden("tick")[0], 0)
+            self.assertEqual(self.sis.hizo("terminar_pid"), [("terminar_pid", 40)])
+            reloj.return_value = recuperado + 14 * 60
+            self.sis._procesos = {}
+            self.assertEqual(self.orden("tick")[0], 0)
+            self.assertEqual(self.sis.mediciones_de_disco, 0)
+            reloj.return_value = recuperado + 15 * 60
+            self.assertEqual(self.orden("tick")[0], 0)
+            self.assertEqual(self.sis.mediciones_de_disco, 1)
+
+    def test_solo_el_archivo_ausente_usa_los_ajustes_de_fabrica(self):
+        self.assertEqual(v.cargar_config(self.config), v.CONFIG_BASE)
+        for contenido in ('{\n"claude": {},\n}', '{"claude": {"activo": NaN}}', "[]", "null", '""'):
+            with self.subTest(contenido=contenido):
+                self.config.write_text(contenido)
+                ajustes = v.cargar_config(self.config)
+                self.assertTrue(ajustes["_error_config"])
+                if "\n" in contenido:
+                    self.assertIn("sobra una coma al final de la línea 2", ajustes["_error_config"])
+                self.assertFalse(ajustes["claude"]["activo"])
+                self.assertFalse(ajustes["claude"]["puede_cerrar_apps"])
+                self.assertFalse(any(ajustes["reglas"].values()))
+                self.assertFalse(ajustes["simulador_sin_presion"])
+        self.config.write_text("{}")
+        self.assertTrue(v.cargar_config(self.config)["claude"]["activo"])
+
+    def test_tick_anota_una_vez_cada_error_y_se_recupera(self):
+        with patch.object(v, "ciclo", side_effect=AssertionError("revisó con ajustes dañados")):
+            for contenido in ("{", "{", "[]", "[]"):
+                self.config.write_text(contenido)
+                self.assertEqual(self.orden("tick")[0], 0)
+        self.assertEqual(len(self.sis.notas), 2)
+        self.assertNotEqual(self.sis.notas[0], self.sis.notas[1])
+        for nota in self.sis.notas:
+            self.assertIn("Tu config.json tiene un error", nota)
+            self.assertIn("No hago nada hasta que lo arregles.", nota)
+        self.assertEqual(json.loads(self.estado.read_text())["ultimo_frente"]["notas.id"], AHORA)
+        self.config.write_text("{}")
+        with patch.object(v, "ciclo", wraps=v.ciclo) as revision:
+            self.assertEqual(self.orden("tick")[0], 0)
+            revision.assert_called_once()
+        self.config.write_text("[]")
+        self.assertEqual(self.orden("tick")[0], 0)
+        self.assertEqual(self.sis.notas[-1], self.sis.notas[-2])
+        self.assertEqual(len(self.sis.notas), 3)
+
+    def test_ninguna_orden_de_ajustes_pisa_el_archivo_danado(self):
+        contenido = '{\n  "mi_ajuste": true,\n}'
+        self.config.write_text(contenido)
+        with patch.object(dk, "principal", side_effect=AssertionError("intentó cambiar el disco")):
+            for args in (("interruptor", "claude"), ("interruptor", "claude", "si"),
+                         ("disco", "ajuste", "dias_proyecto", "45", "--json"),
+                         ("disco", "carpeta", "agregar", "/prueba", "--json")):
+                with self.subTest(args=args):
+                    codigo, salida = self.orden(*args)
+                    self.assertEqual(codigo, 1)
+                    mensaje = json.loads(salida)["error"] if "--json" in args else salida
+                    self.assertIn("config.json", mensaje)
+                    self.assertIn("sobra una coma al final de la línea 2", mensaje)
+                    self.assertEqual(self.config.read_text(), contenido)
+
+    def test_panel_informa_el_error_y_lo_quita_al_corregirlo(self):
+        self.sis.total_gb = lambda: 16
+        self.sis.procesos = lambda con_cpu=False: {}
+        self.config.write_text("[1]")
+        codigo, salida = self.orden("panel")
+        self.assertEqual(codigo, 0)
+        panel = json.loads(salida)
+        self.assertEqual(panel["error_config"], v.cargar_config(self.config)["_error_config"])
+        self.assertFalse(panel["consulta"])
+        self.assertFalse(panel["cierre"])
+        self.config.write_text("{}")
+        self.assertIsNone(json.loads(self.orden("panel")[1])["error_config"])
+
+    def test_cargar_json_respeta_el_tipo_y_reanudar_admite_archivos_de_otro_tipo(self):
+        self.pausa.write_text('["hasta"]')
+        self.estado.write_text("null")
+        self.assertEqual(v.cargar_json(self.pausa, {}), {})
+        self.assertEqual(v.cargar_json(self.pausa, []), ["hasta"])
+        self.assertEqual(v.cargar_json(self.estado, {}), {})
+        self.assertEqual(self.orden("reanudar")[0], 0)
+        self.assertFalse(self.pausa.exists())
+
+    def test_la_coma_sobrante_se_identifica_en_objetos_y_listas(self):
+        for texto, linea, tipo in (('{\n "claude": {},\n}', 2, "object"),
+                                   ('{\n "lista": [\n  1,\n ]\n}', 3, "array")):
+            with self.subTest(texto=texto):
+                self.config.write_text(texto)
+                error = v.cargar_config(self.config)["_error_config"]
+                self.assertEqual(error, "sobra una coma al final de la línea %d" % linea)
+                # En Python 3.13 el lector apunta directamente a la coma.
+                en_la_coma = json.JSONDecodeError("Illegal trailing comma before end of " + tipo, texto, texto.index(","))
+                with patch.object(v.json, "loads", side_effect=en_la_coma):
+                    self.assertEqual(v.cargar_config(self.config)["_error_config"], error)
+
+    def test_lee_config_con_bom_y_explica_vacios_y_mayusculas(self):
+        self.config.write_text('{"notificaciones": false}', encoding="utf-8-sig")
+        self.assertIs(v.cargar_config(self.config)["notificaciones"], False)
+        for texto, motivo in (("", "está vacío"), (" \n ", "está vacío"),
+                              ('{"x": True}', "escribe true en minúsculas"),
+                              ('{"x": [False]}', "escribe false en minúsculas"),
+                              ('{"x": None}', "escribe null en minúsculas")):
+            with self.subTest(texto=texto):
+                self.config.write_text(texto)
+                self.assertIn(motivo, v.cargar_config(self.config)["_error_config"])
+        self.config.write_text('{"ejemplo": "True o None"}')
+        self.assertEqual(v.leer_ajustes_propios(self.config)["ejemplo"], "True o None")
+
+    def test_doble_coma_y_errores_junto_a_comas_validas(self):
+        for texto, lugar, motivo in (
+            ('{"a":1,\n  ,"b":2}', "línea 2, columna 3", "sobra la coma"),
+            ('{"lista":[1,\n  ,2]}', "línea 2, columna 3", "sobra la coma"),
+            ('{"nombre":"a,b", sin_comillas:1}', "línea 1, columna 18", "se esperaba un nombre entre comillas"),
+            ('{"a":1 "b":2}', "línea 1, columna 8", "falta una coma entre los valores"),
+            ('{"lista":[1, }', "línea 1, columna 14", "falta un valor"),
+        ):
+            with self.subTest(texto=texto):
+                self.config.write_text(texto)
+                error = v.cargar_config(self.config)["_error_config"]
+                self.assertIn(lugar, error)
+                self.assertIn(motivo, error)
+
+    def test_liberar_estado_y_revisar_explican_por_que_no_actuan(self):
+        self.config.write_text("{")
+        with patch.object(v, "ciclo", side_effect=AssertionError("hizo una revisión")):
+            for args in (("estado",), ("revisar", "--consultar"), ("liberar",), ("liberar", "--simular")):
+                with self.subTest(args=args):
+                    codigo, salida = self.orden(*args)
+                    self.assertEqual(codigo, 1)
+                    if args[0] == "liberar":
+                        datos = json.loads(salida)
+                        self.assertEqual((datos["liberado_mb"], datos["disco_mb"]), (0, 0))
+                        self.assertEqual([l["tipo"] for l in datos["lineas"]], ["error"])
+                        salida = datos["lineas"][0]["texto"]
+                    self.assertIn("config.json", salida)
+                    self.assertIn("línea", salida)
+
+    def test_disco_con_config_danada_no_analiza_no_borra_y_permite_leer_el_informe(self):
+        self.config.write_text("{")
+        with patch.object(dk, "principal", return_value=0) as delegado, \
+                patch.object(v, "revision_de_disco", side_effect=AssertionError("inició una limpieza")):
+            for args in ((), ("--simular",), ("analizar",), ("analizar", "--json"),
+                         ("aplicar", "seguro"), ("aplicar", "seguro", "--json")):
+                with self.subTest(args=args):
+                    codigo, salida = self.orden("disco", *args)
+                    self.assertEqual(codigo, 1)
+                    if "--json" in args:
+                        datos = json.loads(salida)
+                        if args[0] == "analizar":
+                            salida = datos["error"]
+                        else:
+                            self.assertEqual((datos["liberado_mb"], datos["papelera_mb"]), (0, 0))
+                            self.assertEqual([l["tipo"] for l in datos["lineas"]], ["error"])
+                            salida = datos["lineas"][0]["texto"]
+                    self.assertIn("config.json", salida)
+                    delegado.assert_not_called()
+            self.assertEqual(self.orden("disco", "informe", "--json")[0], 0)
+            delegado.assert_called_once()
+            self.assertEqual(delegado.call_args.args[0], ["informe", "--json"])
+
+    def test_ajustes_de_disco_entregan_el_error_con_el_formato_de_la_ventana(self):
+        self.config.write_text("[42]")
+        with patch.object(dk, "Disco", return_value=SimpleNamespace(carpeta=self.config.parent)):
+            for args in (("ajustes",), ("ajuste", "dias_proyecto", "45"), ("carpeta", "quitar", "~/Documents")):
+                with self.subTest(args=args):
+                    codigo, salida = self.orden("disco", *args, "--json")
+                    self.assertEqual(codigo, 0 if args[0] == "ajustes" else 1)
+                    datos = json.loads(salida)
+                    self.assertIn("config.json", datos["error"])
+                    self.assertEqual(datos["numeros"], {})
+                    self.assertEqual(datos["de_fabrica"], {k: dk.CONFIG_DISCO[k] for k in dk.AJUSTABLES})
+                    self.assertIs(datos["comprobar_en_linea"], False)
+                    self.assertIs(datos["cambiado"], False)
+                    self.assertEqual(datos["carpetas"], [])
+            codigo, salida = self.orden("disco", "ajustes")
+            self.assertEqual(codigo, 0)
+            self.assertIn("config.json", salida)
+
+
+class EscrituraAtomica(unittest.TestCase):
+    def test_dos_escrituras_solapadas_tienen_temporales_independientes(self):
+        with tempfile.TemporaryDirectory() as carpeta:
+            ruta = Path(carpeta) / "estado.json"
+            reemplazar = os.replace
+            temporales = []
+
+            def solapar(temporal, destino):
+                temporales.append(Path(temporal))
+                if len(temporales) == 1:
+                    v.guardar_json(ruta, {"turno": 2})
+                    self.assertEqual(json.loads(ruta.read_text()), {"turno": 2})
+                reemplazar(temporal, destino)
+
+            with patch.object(os, "replace", side_effect=solapar), \
+                    patch.object(Path, "replace", autospec=True, side_effect=solapar):
+                v.guardar_json(ruta, {"turno": 1})
+            self.assertEqual(len(set(temporales)), 2)
+            self.assertTrue(all(t.parent == ruta.parent for t in temporales))
+            self.assertEqual(json.loads(ruta.read_text()), {"turno": 1})
+            self.assertEqual(list(ruta.parent.iterdir()), [ruta])
+
+    def test_un_fallo_conserva_el_original_y_quita_el_temporal(self):
+        with tempfile.TemporaryDirectory() as carpeta:
+            ruta = Path(carpeta) / "estado.json"
+            ruta.write_text('{"original": true}')
+            with patch.object(os, "replace", side_effect=OSError("sin espacio")), \
+                    patch.object(Path, "replace", side_effect=OSError("sin espacio")):
+                with self.assertRaises(OSError):
+                    v.guardar_json(ruta, {"nuevo": True})
+            with self.assertRaises(TypeError):
+                v.guardar_json(ruta, {"no_serializable": object()})
+            self.assertEqual(ruta.read_text(), '{"original": true}')
+            self.assertEqual(list(ruta.parent.iterdir()), [ruta])
+
+
+class DestinosDePruebas(unittest.TestCase):
+    def test_todos_los_destinos_y_rutas_quedan_protegidos_y_tienen_proyecto(self):
+        for comando in (
+            "xcodebuild test -scheme Musica -destination id=%s -destination=id=%s -destination-timeout 60",
+            "/Devices/%s/Musica-Runner.app/XCTRunner -scheme Musica /Devices/%s/data/",
+            "/Devices/%s/Musica-Runner.app/XCTRunner -scheme Musica -destination id=%s",
+        ):
+            comando = comando % (UDID.lower(), OTRO_UDID)
+            with self.subTest(comando=comando):
+                self.assertEqual(v.simuladores_con_pruebas([comando]), ({UDID, OTRO_UDID}, False))
+                procesos = tabla(proc(10, comando))
+                for identificador in (UDID, OTRO_UDID):
+                    self.assertEqual(v.proyecto_de_simulador(procesos, identificador), "Musica")
+
+    def test_un_destino_sin_id_protege_a_todos(self):
+        comando = ("xcodebuild test -destination platform=iOS,id=%s -destination platform=iOS,name=iPhone "
+                   "-resultBundlePath /Devices/%s/Resultados") % (UDID, UDID)
+        self.assertEqual(v.simuladores_con_pruebas([comando]), ({UDID}, True))
+
+
+class ApagadoComprobado(unittest.TestCase):
+    def test_solo_confirma_el_udid_pedido_en_estado_apagado(self):
+        def lista(identificador, estado):
+            return json.dumps({"devices": {"iOS": [{"udid": identificador, "state": estado}]}})
+
+        for salida, esperado in (
+            ("", False), ("error", False), ("{}", False), ('{"devices": {}}', False),
+            (lista(OTRO_UDID, "Shutdown"), False), (lista(UDID, "Booted"), False),
+            (lista(UDID, "Shutting Down"), False), (lista(UDID.lower(), "Shutdown"), True),
+        ):
+            with self.subTest(salida=salida):
+                sis = v.Sistema()
+                llamadas = []
+
+                def correr(args, timeout):
+                    llamadas.append(args[2])
+                    return salida if args[2] == "list" else ""
+
+                sis.correr = correr
+                self.assertEqual(sis.apagar_simulador(UDID), esperado)
+                self.assertEqual(llamadas, ["shutdown", "list"])
+
+    def test_registro_aviso_y_panel_explican_que_falta_confirmacion(self):
+        sis = SistemaFalso([MEM_BIEN], tabla(proc(100, LAUNCHD_SIM, mem=500)),
+                           sims=[{"udid": UDID, "nombre": "iPad"}])
+        sis.apagar_simulador = lambda udid: False
+        estado = {"sim_ultimo_uso": {UDID: AHORA - 90 * 60}}
+        informe = v.ciclo(sis, cfg(), estado)
+        v.informar(sis, cfg(), informe, estado)
+        resumen = v.resumen_amigable(informe)
+        self.assertFalse(informe["acciones"][0]["hecho"])
+        self.assertEqual(resumen["liberado_mb"], 0)
+        mensaje = "No pude confirmar que se apagara el simulador «iPad»."
+        self.assertEqual(sis.notas[0], "[regla] " + mensaje)
+        self.assertEqual(sis.avisos[0], ("Aligera", mensaje))
+        self.assertEqual(resumen["lineas"][0], {"tipo": "aviso", "texto": mensaje})
+
+
+class LimpiezaDeSimuladoresDisco(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        raiz = Path(tmp.name)
+        for clave, ruta in (("CARPETA_SIMULADORES", raiz / "Devices"), ("RUTA_PAUSA", raiz / "pausa.json")):
+            self.addCleanup(setattr, v, clave, getattr(v, clave))
+            setattr(v, clave, ruta)
+        self.carpeta = v.CARPETA_SIMULADORES / UDID
+        self.fondos, self.registros = [self.carpeta.joinpath("data", *partes) for partes in v.BASURA_DE_SIMULADOR]
+        for ruta in (self.fondos, self.registros):
+            ruta.mkdir(parents=True)
+            (ruta / "archivo").write_bytes(b"datos")
+        self.sis = SistemaConDisco()
+        self.sis.tam_carpeta_mb = lambda ruta: 1.0
+        self.escribir_estado(v.SIMULADOR_APAGADO)
+
+    def escribir_estado(self, estado):
+        (self.carpeta / "device.plist").write_bytes(plistlib.dumps({"UDID": UDID, "state": estado}))
+
+    def test_salta_el_enlace_en_devices_tanto_al_medir_como_al_limpiar(self):
+        fuera = self.carpeta.parent.parent / "ajeno"
+        self.carpeta.rename(fuera)
+        self.carpeta.symlink_to(fuera, target_is_directory=True)
+        lista = self.sis.simuladores_apagados()
+        liberado = self.sis.limpiar_simulador(UDID)
+        self.assertEqual((lista, liberado), ([], 0))
+        self.assertTrue((self.fondos / "archivo").exists())
+        self.assertTrue((self.registros / "archivo").exists())
+
+    def comprobar_cambio_durante_medicion(self, ruta_del_cambio, cambiar):
+        def medir(ruta):
+            if ruta == ruta_del_cambio:
+                cambiar()
+            return 1.0
+
+        self.sis.tam_carpeta_mb = medir
+        liberado = self.sis.limpiar_simulador(UDID)
+        self.assertEqual(liberado, 0 if ruta_del_cambio == self.fondos else 1)
+        self.assertEqual((self.fondos / "archivo").exists(), ruta_del_cambio == self.fondos)
+        self.assertTrue((self.registros / "archivo").exists())
+
+    def test_una_pausa_durante_la_primera_medicion_impide_ambos_borrados(self):
+        self.comprobar_cambio_durante_medicion(
+            self.fondos, lambda: v.RUTA_PAUSA.write_text(json.dumps({"hasta": AHORA + 60})))
+
+    def test_se_detiene_si_el_plist_cambia_antes_del_segundo_borrado(self):
+        self.comprobar_cambio_durante_medicion(self.registros, lambda: self.escribir_estado(3))
+
+    def test_se_detiene_si_aparece_el_proceso_antes_del_segundo_borrado(self):
+        self.comprobar_cambio_durante_medicion(self.registros, lambda: self.sis.encendidos.add(UDID))
+
+
+class MedicionParcialYPausaDisco(unittest.TestCase):
+    def test_du_con_una_carpeta_ilegible_conserva_el_tamano_que_si_pudo_medir(self):
+        parcial = SimpleNamespace(returncode=1, stdout="3072\t/carpeta\n")
+        with patch.object(v.subprocess, "run", return_value=parcial):
+            self.assertEqual(v.Sistema().tam_carpeta_mb("/carpeta"), 3.0)
+
+    def test_la_orden_en_pausa_avisa_antes_de_medir_o_limpiar(self):
+        with tempfile.TemporaryDirectory() as base:
+            base = Path(base)
+            pausa = base / "pausa.json"
+            pausa.write_text(json.dumps({"hasta": AHORA + 60}))
+            for opciones in ([], ["--simular"]):
+                with self.subTest(opciones=opciones):
+                    sis = SistemaFalso([MEM_BIEN], apagados=[apagado()])
+                    with patch.object(v, "Sistema", return_value=sis), patch.object(v, "cargar_config", return_value=cfg()), \
+                            patch.object(v, "RUTA_ESTADO", base / "estado.json"), patch.object(v, "RUTA_PAUSA", pausa), \
+                            patch.object(sis, "memoria", wraps=sis.memoria) as memoria, redirect_stdout(StringIO()) as salida:
+                        self.assertEqual(v.principal(["vigilante.py", "disco"] + opciones), 0)
+                    self.assertIn("en pausa", salida.getvalue())
+                    self.assertEqual((sis.mediciones_de_disco, sis.hizo("limpiar_simulador")), (0, []))
+                    memoria.assert_not_called()
 
 
 # ------------------------------------------------- disco de los simuladores
@@ -1297,6 +2155,2025 @@ class Ajustes(unittest.TestCase):
     def test_protegidos_de_fabrica(self):
         for bundle in ("com.anthropic.claudefordesktop", "de.appgineers.energiza", "com.apple.finder"):
             self.assertIn(bundle, v.CONFIG_BASE["nunca_tocar"])
+
+
+# ------------------------------------------------------- análisis del disco
+# Sobre una carpeta personal de mentira, en una carpeta temporal: git, du y los borrados son de verdad,
+# pero nada sale de ahí. Los «remotos» son repositorios de git en otra carpeta temporal.
+
+DIA = 86400.0
+
+
+def git_de_prueba(carpeta, *args, dias=None):
+    """git para armar los casos: sin los ajustes de quien corre las pruebas y con fecha a elección."""
+    entorno = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    entorno.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                   GIT_AUTHOR_NAME="Prueba", GIT_AUTHOR_EMAIL="prueba@example.com",
+                   GIT_COMMITTER_NAME="Prueba", GIT_COMMITTER_EMAIL="prueba@example.com")
+    if dias is not None:
+        fecha = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - dias * DIA))
+        entorno.update(GIT_AUTHOR_DATE=fecha, GIT_COMMITTER_DATE=fecha)
+    r = subprocess.run(["/usr/bin/git", "-C", str(carpeta)] + list(args), env=entorno,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert r.returncode == 0, r.stderr.decode("utf-8", "replace")
+    return r.stdout.decode("utf-8", "replace")
+
+
+def envejecer(ruta, dias):
+    """Deja una carpeta entera (o un archivo) como si nadie la tocara desde hace `dias`."""
+    cuando = time.time() - dias * DIA
+    ruta = Path(ruta)
+    if ruta.is_dir() and not ruta.is_symlink():
+        for carpeta, subcarpetas, archivos in os.walk(ruta, topdown=False):
+            for nombre in archivos + subcarpetas:
+                os.utime(os.path.join(carpeta, nombre), (cuando, cuando), follow_symlinks=False)
+    os.utime(ruta, (cuando, cuando), follow_symlinks=False)
+
+
+class DiscoDePrueba(dk.Disco):
+    """El Disco de verdad sobre una carpeta temporal; solo se finge lo que no se puede tener ahí."""
+
+    def __init__(self, casa):
+        super().__init__(casa=casa, carpeta=Path(casa) / "aligera")
+        self.tamanos = {}            # ruta -> MB, para fingir que algo pesa
+        self.compilando = False
+        self.depurando = False
+        self.gradle_abierto = False
+        self.encendidos = set()
+        self.usos = {}               # ruta -> cuándo se abrió por última vez
+        self.remotos_son_internet = True
+        self.simuladores_borrados = []
+        self.dispositivos_conocidos = []     # los iPhone o iPad reales que Xcode diría que conoce
+
+    def dispositivos(self):
+        return list(self.dispositivos_conocidos)
+
+    def du(self, ruta, niveles=0, timeout=900):
+        medidas = super().du(ruta, niveles, timeout)
+        return {donde: self.tamanos.get(donde, mb) for donde, mb in medidas.items()}
+
+    def tam_archivo_mb(self, ruta):
+        return self.tamanos.get(str(ruta), super().tam_archivo_mb(ruta))
+
+    def hay_compilacion(self):
+        return self.compilando
+
+    def hay_gradle(self):
+        return self.gradle_abierto
+
+    def hay_depuracion(self):
+        return self.depurando
+
+    def udids_encendidos(self):
+        return set(self.encendidos)
+
+    def ultimo_uso(self, ruta):
+        return self.usos.get(str(ruta), 0.0)
+
+    def uso_de_app(self, ruta):
+        return self.usos.get(str(ruta), 0.0)
+
+    def carpetas_de_apps(self):
+        return [self.casa / "Applications"]
+
+    def remoto_en_internet(self, url):
+        return bool(url) if self.remotos_son_internet else super().remoto_en_internet(url)
+
+    def borrar_simulador(self, udid):
+        self.simuladores_borrados.append(udid)
+        return True
+
+
+class CasoDeDisco(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.raiz = Path(self.tmp.name).resolve()
+        self.casa = self.raiz / "casa"
+        (self.casa / "Developer").mkdir(parents=True)
+        self.d = DiscoDePrueba(self.casa)
+
+    def cfg(self, **cambios):
+        base = {"min_mb": 0, "min_chats_mb": 0, "min_app_mb": 0, "min_cache_mb": 0, "min_carpeta_sin_git_mb": 0,
+                "min_proyecto_viejo_mb": 0, "carpetas_proyectos": ["~/Developer"]}
+        base.update(cambios)
+        return {"disco": base}
+
+    def ajustes(self, **cambios):
+        return dk.ajustes(self.cfg(**cambios))
+
+    def proyecto(self, nombre="Finanzas", dias=60, remoto=True, subir=True):
+        ruta = self.casa / "Developer" / nombre
+        ruta.mkdir(parents=True)
+        git_de_prueba(ruta, "init", "-q", "-b", "main")
+        (ruta / "codigo.swift").write_text("let a = 1\n")
+        git_de_prueba(ruta, "add", ".")
+        git_de_prueba(ruta, "commit", "-q", "-m", "primero", dias=dias)
+        if remoto:
+            lejos = self.raiz / "remotos" / (nombre + ".git")
+            lejos.mkdir(parents=True)
+            git_de_prueba(lejos, "init", "-q", "--bare", "-b", "main")
+            git_de_prueba(ruta, "remote", "add", "origin", "file://%s" % lejos)
+            if subir:
+                git_de_prueba(ruta, "push", "-q", "origin", "main")
+        envejecer(ruta, dias)
+        return ruta
+
+    def hallazgos(self, funcion, **cambios):
+        return funcion(self.d, self.ajustes(**cambios))[1]
+
+    def uno(self, hallazgos, tipo):
+        lista = [h for h in hallazgos if h["tipo"] == tipo]
+        self.assertEqual(len(lista), 1, [h["id"] for h in hallazgos])
+        return lista[0]
+
+
+class DiscoProyectos(CasoDeDisco):
+    def test_proyecto_sin_ningun_commit_se_queda_en_cuidado(self):
+        ruta = self.casa / "Developer" / "Nuevo"
+        ruta.mkdir()
+        git_de_prueba(ruta, "init", "-q", "-b", "main")
+        (ruta / "pendiente.txt").write_text("Por guardar")
+        for dias in (0, 60):
+            with self.subTest(dias=dias):
+                envejecer(ruta, dias)
+                h = self.uno(self.hallazgos(dk.analizar_proyectos), "proyecto")
+                self.assertEqual((h["clase"], h["accion"]), ("cuidado", None))
+                self.assertEqual(h["consejo"], "No lo borres: no tiene ningún commit todavía.")
+
+    def test_viejo_y_todo_subido_se_recomienda_borrar(self):
+        ruta = self.proyecto()
+        h = self.uno(self.hallazgos(dk.analizar_proyectos), "proyecto")
+        self.assertEqual((h["clase"], h["accion"], h["ruta"]), ("contigo", "papelera", str(ruta)))
+        self.assertIn("comprobado ahora", h["consejo"])
+        self.assertIn("no pierdes nada", h["consejo"])
+        self.assertTrue(h["detalle"].startswith("sin tocar hace 2 meses"))
+        self.assertTrue(ruta.exists())      # analizar no borra nada
+
+    def test_tocado_hace_poco_es_activo(self):
+        self.proyecto(dias=5)
+        h = self.uno(self.hallazgos(dk.analizar_proyectos), "proyecto")
+        self.assertEqual((h["clase"], h["accion"]), ("activo", None))
+        self.assertIn("se tocó hace 5 días", h["consejo"])
+        self.assertTrue(h["detalle"].startswith("sin tocar hace 5 días"))
+        ruta = Path(h["ruta"])
+        os.utime(ruta / "codigo.swift")
+        os.utime(ruta)
+        self.assertTrue(self.uno(self.hallazgos(dk.analizar_proyectos), "proyecto")["detalle"].startswith("tocado hoy"))
+
+    def test_un_cambio_reciente_sin_commit_lo_vuelve_activo(self):
+        ruta = self.proyecto()
+        (ruta / "Fuentes").mkdir()
+        (ruta / "Fuentes" / "hondo.swift").write_text("let b = 1\n")
+        git_de_prueba(ruta, "add", ".")
+        git_de_prueba(ruta, "commit", "-q", "-m", "hondo", dias=60)
+        git_de_prueba(ruta, "push", "-q", "origin", "main")
+        envejecer(ruta, 60)
+        self.assertEqual(self.uno(self.hallazgos(dk.analizar_proyectos), "proyecto")["clase"], "contigo")
+        (ruta / "Fuentes" / "hondo.swift").write_text("let b = 2\n")       # hoy; no cambia la fecha de nada del primer nivel
+        self.assertLess(os.stat(ruta / "Fuentes").st_mtime, time.time() - 59 * DIA)
+        self.assertEqual(self.uno(self.hallazgos(dk.analizar_proyectos), "proyecto")["clase"], "activo")
+
+    def test_commits_sin_subir(self):
+        ruta = self.proyecto()
+        (ruta / "codigo.swift").write_text("let a = 2\n")
+        git_de_prueba(ruta, "commit", "-q", "-am", "segundo", dias=60)
+        (ruta / "otro.swift").write_text("let c = 3\n")
+        git_de_prueba(ruta, "add", ".")
+        git_de_prueba(ruta, "commit", "-q", "-m", "tercero", dias=60)
+        envejecer(ruta, 60)
+        h = self.uno(self.hallazgos(dk.analizar_proyectos), "proyecto")
+        self.assertEqual((h["clase"], h["accion"]), ("cuidado", None))
+        self.assertEqual(h["consejo"], "No lo borres todavía: 2 commits sin subir.")
+
+    def test_una_rama_local_sin_subir_tambien_cuenta(self):
+        ruta = self.proyecto()
+        git_de_prueba(ruta, "switch", "-q", "-c", "idea")
+        (ruta / "idea.swift").write_text("let i = 1\n")
+        git_de_prueba(ruta, "add", ".")
+        git_de_prueba(ruta, "commit", "-q", "-m", "idea", dias=60)
+        git_de_prueba(ruta, "switch", "-q", "main")
+        envejecer(ruta, 60)
+        self.assertIn("1 commit sin subir", self.uno(self.hallazgos(dk.analizar_proyectos), "proyecto")["consejo"])
+
+    def test_cambios_sin_guardar_y_archivos_nuevos(self):
+        ruta = self.proyecto()
+        (ruta / "codigo.swift").write_text("let a = 99\n")
+        (ruta / "nota con espacios.txt").write_text("pendiente\n")
+        envejecer(ruta, 60)
+        h = self.uno(self.hallazgos(dk.analizar_proyectos), "proyecto")
+        self.assertEqual(h["clase"], "cuidado")
+        self.assertIn("2 archivos con cambios sin guardar en git", h["consejo"])
+
+    def test_sin_remoto(self):
+        self.proyecto(remoto=False)
+        h = self.uno(self.hallazgos(dk.analizar_proyectos), "proyecto")
+        self.assertEqual(h["clase"], "cuidado")
+        self.assertIn("no tiene copia fuera de esta Mac", h["consejo"])
+
+    def test_un_remoto_en_esta_misma_mac_no_es_copia_en_internet(self):
+        self.proyecto()
+        self.d.remotos_son_internet = False
+        h = self.uno(self.hallazgos(dk.analizar_proyectos), "proyecto")
+        self.assertEqual(h["clase"], "cuidado")
+        self.assertIn("otra carpeta de esta misma Mac", h["consejo"])
+
+    def test_cambios_apartados_con_stash(self):
+        ruta = self.proyecto()
+        (ruta / "codigo.swift").write_text("let a = 5\n")
+        git_de_prueba(ruta, "stash", "-q")
+        envejecer(ruta, 60)
+        h = self.uno(self.hallazgos(dk.analizar_proyectos), "proyecto")
+        self.assertEqual(h["clase"], "cuidado")
+        self.assertIn("1 cambio apartado con «stash»", h["consejo"])
+
+    def test_el_remoto_ya_no_tiene_lo_que_git_cree_subido(self):
+        self.proyecto()
+        git_de_prueba(self.raiz / "remotos" / "Finanzas.git", "update-ref", "-d", "refs/heads/main")
+        h = self.uno(self.hallazgos(dk.analizar_proyectos), "proyecto")
+        self.assertEqual((h["clase"], h["accion"]), ("cuidado", None))
+        self.assertIn("ya no tiene todo lo que hay aquí", h["consejo"])
+
+    def como_esta(self, ruta):
+        """Todo lo que git tiene guardado de un proyecto, para comprobar que nadie lo cambió."""
+        return (git_de_prueba(ruta, "for-each-ref"), git_de_prueba(ruta, "count-objects", "-v"), git_de_prueba(ruta, "config", "--local", "--list"),
+                sorted(p.name for p in (ruta / ".git").iterdir()), os.stat(ruta / ".git").st_mtime)
+
+    def test_el_remoto_avanzo_desde_otra_mac_y_contiene_lo_local(self):
+        ruta = self.proyecto()
+        otra = self.raiz / "otra-copia"
+        git_de_prueba(self.raiz, "clone", "-q", "file://%s" % (self.raiz / "remotos" / "Finanzas.git"), str(otra))
+        (otra / "mas.swift").write_text("let m = 1\n")
+        git_de_prueba(otra, "add", ".")
+        git_de_prueba(otra, "commit", "-q", "-m", "desde otra Mac")
+        git_de_prueba(otra, "push", "-q", "origin", "main")
+        antes = self.como_esta(ruta)
+        propia = self.raiz / "temporales"       # una carpeta temporal solo de esta prueba: otra tanda a la vez no estorba
+        propia.mkdir()
+        self.addCleanup(setattr, tempfile, "tempdir", tempfile.tempdir)
+        tempfile.tempdir = str(propia)
+        # Esta copia no conoce el commit nuevo. Aligera lo baja a una carpeta temporal para comparar…
+        h = self.uno(self.hallazgos(dk.analizar_proyectos), "proyecto")
+        self.assertEqual(h["clase"], "contigo")
+        self.assertIn("comprobado ahora", h["consejo"])
+        # …sin cambiar nada en el proyecto ni dejar la carpeta temporal.
+        self.assertEqual(self.como_esta(ruta), antes)
+        self.assertEqual(list(propia.iterdir()), [])
+
+    def test_el_remoto_fue_reescrito_y_ya_no_contiene_lo_local(self):
+        ruta = self.proyecto()
+        otra = self.raiz / "otra-historia"
+        otra.mkdir()
+        git_de_prueba(otra, "init", "-q", "-b", "main")
+        (otra / "nada.txt").write_text("otra cosa\n")
+        git_de_prueba(otra, "add", ".")
+        git_de_prueba(otra, "commit", "-q", "-m", "historia distinta")
+        git_de_prueba(otra, "push", "-q", "--force", "file://%s" % (self.raiz / "remotos" / "Finanzas.git"), "main")
+        antes = self.como_esta(ruta)
+        h = self.uno(self.hallazgos(dk.analizar_proyectos), "proyecto")
+        self.assertEqual((h["clase"], h["accion"]), ("cuidado", None))
+        self.assertIn("ya no tiene todo lo que hay aquí", h["consejo"])
+        self.assertEqual(self.como_esta(ruta), antes)
+
+    def test_el_remoto_retrocedio_a_un_commit_anterior(self):
+        ruta = self.proyecto()
+        primero = git_de_prueba(ruta, "rev-parse", "HEAD").strip()
+        (ruta / "codigo.swift").write_text("let a = 2\n")
+        git_de_prueba(ruta, "commit", "-q", "-am", "segundo", dias=60)
+        git_de_prueba(ruta, "push", "-q", "origin", "main")
+        envejecer(ruta, 60)
+        self.assertEqual(self.uno(self.hallazgos(dk.analizar_proyectos), "proyecto")["clase"], "contigo")
+        git_de_prueba(self.raiz / "remotos" / "Finanzas.git", "update-ref", "refs/heads/main", primero)
+        # Esta copia cree que subió el segundo commit, y conoce todo lo que el remoto tiene ahora: le falta, seguro.
+        h = self.uno(self.hallazgos(dk.analizar_proyectos), "proyecto")
+        self.assertEqual(h["clase"], "cuidado")
+        self.assertIn("ya no tiene todo lo que hay aquí", h["consejo"])
+
+    def test_si_no_se_pueden_bajar_los_commits_nuevos_no_se_afirma_nada(self):
+        self.proyecto()
+        estado = dk.estado_de_proyecto(self.d, self.casa / "Developer" / "Finanzas")
+        self.assertIsNone(self.d.contiene_el_remoto(estado["ruta"], "file://%s" % (self.raiz / "no-existe.git"), estado["puntas"]))
+        self.assertIsNone(self.d.contiene_el_remoto(estado["ruta"], "", estado["puntas"]))
+        self.assertIsNone(self.d.contiene_el_remoto(estado["ruta"], estado["url"], ["1" * 40]))      # un commit que no existe
+
+    def test_sin_poder_preguntar_al_remoto_no_se_recomienda(self):
+        self.proyecto()
+        shutil.rmtree(self.raiz / "remotos" / "Finanzas.git")
+        h = self.uno(self.hallazgos(dk.analizar_proyectos), "proyecto")
+        self.assertEqual(h["clase"], "cuidado")
+        self.assertIn("no pude comprobarlo en internet", h["consejo"])
+
+    def test_sin_comprobar_en_linea_se_dice_que_es_segun_git(self):
+        self.proyecto()
+        h = self.uno(self.hallazgos(dk.analizar_proyectos, comprobar_en_linea=False), "proyecto")
+        self.assertEqual(h["clase"], "contigo")
+        self.assertIn("Según git", h["consejo"])
+        self.assertNotIn("comprobado ahora", h["consejo"])
+
+    def test_archivos_locales_que_git_ignora_se_avisan(self):
+        ruta = self.proyecto()
+        (ruta / ".gitignore").write_text(".env\nnode_modules/\n")
+        git_de_prueba(ruta, "add", ".gitignore")
+        git_de_prueba(ruta, "commit", "-q", "-m", "ignorar", dias=60)
+        git_de_prueba(ruta, "push", "-q", "origin", "main")
+        (ruta / ".env").write_text("CLAVE=1\n")
+        (ruta / "node_modules").mkdir()
+        (ruta / "node_modules" / "x.js").write_text("1\n")
+        envejecer(ruta, 60)
+        hallazgos = self.hallazgos(dk.analizar_proyectos)
+        h = self.uno(hallazgos, "proyecto")
+        self.assertEqual(h["clase"], "contigo")
+        self.assertIn("tiene 1 archivo local que no está en git (por ejemplo «.env»)", h["consejo"])
+        self.assertEqual([x for x in hallazgos if x["tipo"] == "compilacion"], [])     # ya va dentro del proyecto
+
+    def test_la_url_del_remoto_nunca_guarda_usuario_ni_clave(self):
+        ruta = self.proyecto(remoto=False)
+        git_de_prueba(ruta, "remote", "add", "origin", "https://fulano:clave-secreta@github.com/fulano/finanzas.git")
+        envejecer(ruta, 60)
+        h = self.uno(self.hallazgos(dk.analizar_proyectos), "proyecto")
+        self.assertIn("github.com/fulano/finanzas", h["detalle"])
+        self.assertNotIn("clave-secreta", json.dumps(h))
+        self.assertNotIn("fulano:", json.dumps(h))
+
+    def test_los_proyectos_chicos_solo_se_listan_si_son_viejos(self):
+        self.proyecto("Viejo", dias=60)
+        self.proyecto("Reciente", dias=5)
+        area, hallazgos = dk.analizar_proyectos(self.d, self.ajustes(min_mb=200))
+        self.assertEqual([h["titulo"] for h in hallazgos], ["Proyecto «Viejo»"])       # interesa saber si está subido
+        self.assertEqual(area["detalle"], "2 carpetas con git; 1 lleva más de 30 días sin tocarse.")
+        self.assertEqual(self.hallazgos(dk.analizar_proyectos, min_mb=200, min_proyecto_viejo_mb=1), [])
+
+    def test_busca_hasta_tres_niveles_y_no_entra_en_los_proyectos(self):
+        self.proyecto("clientes/acme/web")
+        self.proyecto("muy/hondo/de/verdad/app")
+        dentro = self.casa / "Developer" / "clientes" / "acme" / "web" / "vendor" / "lib"
+        dentro.mkdir(parents=True)
+        git_de_prueba(dentro, "init", "-q")
+        nombres = [Path(p).name for p in map(str, dk.buscar_proyectos(self.d, self.casa / "Developer", 3))]
+        self.assertEqual(nombres, ["web"])
+
+
+class DiscoCarpetasDeTrabajo(CasoDeDisco):
+    def arbol(self, cambios=False):
+        principal = self.proyecto()
+        arbol = self.casa / "Developer" / "Finanzas-rama"
+        git_de_prueba(principal, "worktree", "add", "-q", "-b", "ipad", str(arbol))
+        (arbol / "ipad.swift").write_text("let p = 1\n")
+        git_de_prueba(arbol, "add", ".")
+        git_de_prueba(arbol, "commit", "-q", "-m", "ipad", dias=60)      # sin subir: vive en el principal
+        if cambios:
+            (arbol / "ipad.swift").write_text("let p = 2\n")
+        envejecer(principal, 60)
+        envejecer(arbol, 60)
+        return principal, arbol
+
+    def test_limpia_se_recomienda_aunque_su_rama_no_este_subida(self):
+        principal, arbol = self.arbol()
+        hallazgos = {Path(h["ruta"]).name: h for h in self.hallazgos(dk.analizar_proyectos) if h["tipo"] == "proyecto"}
+        h = hallazgos["Finanzas-rama"]
+        self.assertEqual((h["clase"], h["accion"], h["titulo"]), ("contigo", "papelera", "Carpeta de trabajo «Finanzas-rama»"))
+        self.assertIn("su rama «ipad» con todos sus commits sigue en el proyecto principal «Finanzas»", h["consejo"])
+        self.assertIn("git worktree", h["que_es"])
+        # y el principal no se puede borrar: de él depende la carpeta de trabajo, y tiene esa rama sin subir
+        self.assertEqual(hallazgos["Finanzas"]["clase"], "cuidado")
+        self.assertIn("1 carpeta de trabajo depende de ella", hallazgos["Finanzas"]["consejo"])
+        self.assertIn("1 commit sin subir", hallazgos["Finanzas"]["consejo"])
+
+    def test_con_cambios_sin_guardar_no(self):
+        _, arbol = self.arbol(cambios=True)
+        h = [x for x in self.hallazgos(dk.analizar_proyectos) if x["ruta"] == str(arbol)][0]
+        self.assertEqual(h["clase"], "cuidado")
+        self.assertIn("1 archivo con cambios sin guardar en git", h["consejo"])
+
+    def test_en_un_commit_suelto_no(self):
+        _, arbol = self.arbol()
+        git_de_prueba(arbol, "checkout", "-q", "--detach")
+        (arbol / "suelto.swift").write_text("let s = 1\n")
+        git_de_prueba(arbol, "add", ".")
+        git_de_prueba(arbol, "commit", "-q", "-m", "suelto", dias=60)
+        envejecer(arbol, 60)
+        envejecer(self.casa / "Developer" / "Finanzas", 60)
+        h = [x for x in self.hallazgos(dk.analizar_proyectos) if x["ruta"] == str(arbol)][0]
+        self.assertEqual(h["clase"], "cuidado")
+        self.assertIn("commit suelto", h["consejo"])
+
+    def test_aplicar_la_lleva_a_la_papelera_y_el_principal_la_olvida(self):
+        principal, arbol = self.arbol()
+        informe = dk.analizar(self.d, self.cfg())
+        h = [x for x in informe["hallazgos"] if x["ruta"] == str(arbol)][0]
+        r = dk.aplicar(self.d, self.cfg(), informe, [h["id"]])
+        self.assertEqual(r["lineas"][0]["tipo"], "ok", r)
+        self.assertFalse(arbol.exists())
+        self.assertTrue((self.casa / ".Trash" / "Finanzas-rama" / "ipad.swift").exists())
+        self.assertNotIn("Finanzas-rama", git_de_prueba(principal, "worktree", "list"))
+        self.assertIn("ipad", git_de_prueba(principal, "branch", "--list", "ipad"))      # la rama y su commit siguen
+
+
+class DiscoCompilaciones(CasoDeDisco):
+    def con_build(self, dias=20, subir=False):
+        ruta = self.proyecto(dias=dias, subir=subir)
+        (ruta / ".gitignore").write_text("build/\n")
+        git_de_prueba(ruta, "add", ".gitignore")
+        git_de_prueba(ruta, "commit", "-q", "-m", "ignorar", dias=dias)
+        (ruta / "build" / "Productos").mkdir(parents=True)
+        (ruta / "build" / "Productos" / "app.o").write_text("x" * 100)
+        envejecer(ruta, dias)
+        return ruta
+
+    def test_la_compilacion_de_un_proyecto_quieto_se_recomienda(self):
+        ruta = self.con_build()
+        self.d.tamanos[str(ruta / "build")] = 5000.0
+        h = self.uno(self.hallazgos(dk.analizar_proyectos), "compilacion")
+        self.assertEqual((h["clase"], h["accion"], h["tam_mb"]), ("contigo", "papelera", 5000.0))
+        self.assertEqual(h["titulo"], "«build» de Finanzas")
+        self.assertIn("Se vuelve a crear al compilar", h["que_es"])
+        self.assertNotIn("nota", h["consejo"])
+
+    def test_avisa_si_dentro_hay_notas_o_capturas(self):
+        ruta = self.con_build()
+        (ruta / "build" / "notas.md").write_text("# apuntes\n")
+        (ruta / "build" / "Productos" / "captura.PNG").write_text("png")
+        (ruta / "build" / "Productos" / "Demo.app").mkdir()
+        (ruta / "build" / "Productos" / "Demo.app" / "icono.png").write_text("png")       # es de la app compilada: no cuenta
+        (ruta / "build" / "checkouts" / "libreria").mkdir(parents=True)
+        (ruta / "build" / "checkouts" / "libreria" / "README.md").write_text("# de otros\n")
+        envejecer(ruta, 20)
+        h = self.uno(self.hallazgos(dk.analizar_proyectos), "compilacion")
+        self.assertIn("Dentro hay 2 notas o capturas (por ejemplo en «Productos»): si quieres conservar alguna, sácala antes.", h["consejo"])
+        self.assertEqual(h["extra"]["notas"], 2)
+
+    def test_la_de_un_proyecto_en_uso_no(self):
+        self.con_build(dias=5)
+        h = self.uno(self.hallazgos(dk.analizar_proyectos), "compilacion")
+        self.assertEqual((h["clase"], h["accion"], h["detalle"]), ("activo", None, "sin usar hace 5 días"))
+        self.assertEqual(self.uno(self.hallazgos(dk.analizar_proyectos, dias_compilacion_de_proyecto=3), "compilacion")["clase"], "contigo")
+
+    def test_si_la_compilacion_se_uso_hace_poco_tampoco_aunque_el_proyecto_este_quieto(self):
+        ruta = self.con_build(dias=20)
+        honda = ruta / "Paquetes" / "Core" / "build"
+        (honda / "Productos").mkdir(parents=True)
+        (honda / "Productos" / "core.o").write_text("x")
+        envejecer(ruta, 20)
+        (honda / "Nuevo").mkdir()        # alguien compiló hoy ese paquete; en el primer nivel del proyecto no cambia nada
+        por = {h["titulo"]: h for h in self.hallazgos(dk.analizar_proyectos)}
+        self.assertTrue(por["Proyecto «Finanzas»"]["detalle"].startswith("sin tocar hace 20 días"))
+        self.assertEqual(por["«build» de Finanzas"]["clase"], "contigo")
+        h = por["«Paquetes/Core/build» de Finanzas"]
+        self.assertEqual((h["clase"], h["detalle"], h["consejo"]), ("activo", "usada hoy", "Se usó hoy: mejor no tocarla ahora."))
+
+    def test_aplicar_no_la_toca_si_se_uso_despues_del_analisis(self):
+        ruta = self.con_build()
+        informe = dk.analizar(self.d, self.cfg())
+        (ruta / "build" / "Nuevo").mkdir()
+        r = dk.aplicar(self.d, self.cfg(), informe, [self.uno(informe["hallazgos"], "compilacion")["id"]])
+        self.assertIn("se usó después del análisis", r["lineas"][0]["texto"])
+        self.assertTrue((ruta / "build" / "Productos" / "app.o").exists())
+
+    def test_una_carpeta_build_que_git_no_ignora_no_cuenta(self):
+        ruta = self.proyecto(dias=20)
+        (ruta / "build").mkdir()
+        (ruta / "build" / "guion.sh").write_text("echo\n")
+        git_de_prueba(ruta, "add", ".")
+        git_de_prueba(ruta, "commit", "-q", "-m", "build es código aquí", dias=20)
+        envejecer(ruta, 20)
+        self.assertEqual([h for h in self.hallazgos(dk.analizar_proyectos) if h["tipo"] == "compilacion"], [])
+
+    def test_aplicar_la_lleva_a_la_papelera_con_el_nombre_del_proyecto(self):
+        ruta = self.con_build()
+        informe = dk.analizar(self.d, self.cfg())
+        h = self.uno(informe["hallazgos"], "compilacion")
+        r = dk.aplicar(self.d, self.cfg(), informe, [h["id"]])
+        self.assertEqual(r["lineas"][0]["tipo"], "ok", r)
+        self.assertFalse((ruta / "build").exists())
+        self.assertTrue((ruta / "codigo.swift").exists())
+        self.assertTrue((self.casa / ".Trash" / "build de Finanzas" / "Productos" / "app.o").exists())
+        self.assertIn("libera su espacio cuando la vacíes", r["lineas"][-1]["texto"])
+
+    def test_aplicar_no_la_toca_con_una_compilacion_en_marcha_ni_si_git_ya_no_la_ignora(self):
+        ruta = self.con_build()
+        informe = dk.analizar(self.d, self.cfg())
+        h = self.uno(informe["hallazgos"], "compilacion")
+        self.d.compilando = True
+        r = dk.aplicar(self.d, self.cfg(), informe, [h["id"]])
+        self.assertEqual(r["lineas"][0]["tipo"], "aviso")
+        self.assertIn("hay una compilación en marcha", r["lineas"][0]["texto"])
+        self.d.compilando = False
+        (ruta / ".gitignore").write_text("")
+        r = dk.aplicar(self.d, self.cfg(), informe, [h["id"]])
+        self.assertIn("git ya no la ignora", r["lineas"][0]["texto"])
+        self.assertTrue((ruta / "build" / "Productos" / "app.o").exists())
+
+
+class DiscoXcodeYSimuladores(CasoDeDisco):
+    def derivada(self, nombre, dias, proyecto=None):
+        ruta = self.casa / "Library" / "Developer" / "Xcode" / "DerivedData" / nombre
+        (ruta / "Build").mkdir(parents=True)
+        (ruta / "Build" / "a.o").write_text("x")
+        if proyecto is not None:
+            with open(ruta / "info.plist", "wb") as f:
+                plistlib.dump({"WorkspacePath": str(proyecto)}, f)
+        envejecer(ruta, dias)
+        return ruta
+
+    def test_compilaciones_viejas_huerfanas_y_en_uso(self):
+        existe = self.casa / "Developer" / "Finanzas" / "Finanzas.xcodeproj"
+        existe.mkdir(parents=True)
+        vieja = self.derivada("Finanzas-abcdefghijklmnopqrstuvwxyzab", 20, existe)
+        self.derivada("Pianissimo-abcdefghijklmnopqrstuvwxyzab", 2, existe)
+        self.derivada("Borrado-abcdefghijklmnopqrstuvwxyzab", 3, self.casa / "Developer" / "YaNoEsta" / "X.xcodeproj")
+        por = {h["id"].split(":")[1].split("-")[0]: h for h in self.hallazgos(dk.analizar_xcode)}
+        self.assertEqual({k: h["clase"] for k, h in por.items()}, {"Finanzas": "sola", "Pianissimo": "activo", "Borrado": "sola"})
+        self.assertEqual((por["Finanzas"]["accion"], por["Finanzas"]["ruta"]), ("borrar", str(vieja)))
+        self.assertEqual(por["Finanzas"]["titulo"], "Compilación de Xcode de «Finanzas»")
+        self.assertIn("ya no está en el disco", por["Borrado"]["consejo"])
+        self.assertIsNone(por["Pianissimo"]["accion"])
+        self.assertEqual(por["Borrado"]["detalle"], "sin usar hace 3 días · proyecto en ~/Developer/YaNoEsta")
+        self.assertEqual(por["Pianissimo"]["detalle"], "sin usar hace 2 días · proyecto en ~/Developer/Finanzas")
+
+    def test_la_cache_compartida_de_xcode_se_llama_por_su_nombre(self):
+        self.derivada("ModuleCache.noindex", 20)
+        self.derivada("Finanzas-dos", 0.5)          # una carpeta con nombre propio, usada hoy
+        por = {h["ruta"].split("/")[-1]: h for h in self.hallazgos(dk.analizar_xcode)}
+        cache = por["ModuleCache.noindex"]
+        self.assertEqual((cache["titulo"], cache["clase"]), ("Caché compartida de Xcode «ModuleCache»", "sola"))
+        self.assertIn("comparten todos tus proyectos", cache["que_es"])
+        self.assertEqual((por["Finanzas-dos"]["titulo"], por["Finanzas-dos"]["clase"], por["Finanzas-dos"]["detalle"]),
+                         ("Compilación de Xcode de «Finanzas-dos»", "activo", "usada hoy"))
+        r = dk.aplicar(self.d, self.cfg(), {"hallazgos": [cache]}, ["seguro"])
+        self.assertEqual(r["lineas"][0]["texto"], "Borré la caché compartida de Xcode «ModuleCache» (0 MB).")
+
+    def test_simbolos_de_dispositivo_se_queda_la_version_mas_nueva(self):
+        base = self.casa / "Library" / "Developer" / "Xcode" / "iOS DeviceSupport"
+        for nombre, dias in (("iPhone18,1 27.0 (24A300)", 80), ("iPhone18,1 27.1 (24B80)", 45), ("iPhone18,1 27.2 (24C10)", 10),
+                             ("iPad14,5 27.0 (24A300)", 50), ("iPad14,5 27.0.1 (24A310)", 48), ("iPad14,5 27.2 (24C10)", 45),
+                             ("Reloj7,1 12.10 (23S50)", 400), ("Reloj7,1 12.9 (23S10)", 35)):
+            (base / nombre / "Symbols").mkdir(parents=True)
+            envejecer(base / nombre, dias)
+        hallazgos = self.hallazgos(dk.analizar_xcode)
+        clases = {h["titulo"][len("Símbolos de "):].split(" (")[0]: h["clase"] for h in hallazgos}
+        self.assertEqual(clases, {
+            "iPhone18,1 27.0": "sola", "iPhone18,1 27.1": "sola", "iPhone18,1 27.2": "activo",
+            # La más nueva de cada dispositivo no es «una versión anterior», aunque otro dispositivo se haya usado después:
+            "iPad14,5 27.0": "sola", "iPad14,5 27.0.1": "sola", "iPad14,5 27.2": "contigo",
+            # …y es la más nueva por número de versión (12.10 > 12.9), no por fecha.
+            "Reloj7,1 12.9": "sola", "Reloj7,1 12.10": "contigo"})
+        por = {h["titulo"]: h for h in hallazgos}
+        self.assertIn("Hay una versión más nueva para ese dispositivo", por["Símbolos de iPad14,5 27.0.1 (24A310)"]["consejo"])
+        self.assertIn("Es la versión más reciente de ese dispositivo, pero no lo conectas hace 45 días", por["Símbolos de iPad14,5 27.2 (24C10)"]["consejo"])
+        self.assertEqual(por["Símbolos de iPad14,5 27.2 (24C10)"]["accion"], "borrar")
+        # Los símbolos solo los lee un depurador: con uno abierto no se tocan; con unas pruebas corriendo, sí.
+        self.d.depurando = True
+        r = dk.aplicar(self.d, self.cfg(), {"hallazgos": list(hallazgos)}, ["seguro"])
+        self.assertEqual({l["tipo"] for l in r["lineas"]}, {"aviso"})
+        self.assertIn("hay una sesión de depuración abierta", r["lineas"][0]["texto"])
+        self.assertEqual(len(list(base.iterdir())), 8)
+        self.d.depurando, self.d.compilando = False, True
+        r = dk.aplicar(self.d, self.cfg(), {"hallazgos": hallazgos}, ["seguro"])
+        self.assertEqual(sorted(l["texto"] for l in r["lineas"])[0], "Borré los símbolos de Reloj7,1 12.9 (23S10) (0 MB).")
+        self.assertEqual(sorted(p.name for p in base.iterdir()),         # «seguro» deja la más nueva de cada dispositivo
+                         ["Reloj7,1 12.10 (23S50)", "iPad14,5 27.2 (24C10)", "iPhone18,1 27.2 (24C10)"])
+
+    def test_simbolos_de_un_dispositivo_que_ya_se_actualizo(self):
+        base = self.casa / "Library" / "Developer" / "Xcode" / "iOS DeviceSupport"
+        for nombre, dias in (("iPhone18,1 27.2 (24C10)", 10), ("iPad14,5 27.2 (24C10)", 45), ("iPad14,5 27.1 (24B80)", 5),
+                             ("Reloj7,1 12.9 (23S10)", 10), ("iPhone15,2 27.2.0 (24C10)", 10)):
+            (base / nombre / "Symbols").mkdir(parents=True)
+            envejecer(base / nombre, dias)
+        telefono = {"modelo": "iPhone18,1", "nombre": "iPhone 17 Pro", "version": (27, 2, 1), "version_texto": "27.2.1"}
+        self.d.dispositivos_conocidos = [
+            telefono, {"modelo": "iPad14,5", "nombre": "iPad Pro", "version": (27, 3), "version_texto": "27.3"},
+            {"modelo": "iPhone15,2", "nombre": "iPhone 14 Pro", "version": (27, 2), "version_texto": "27.2"}]
+        por = {h["titulo"][len("Símbolos de "):].split(" (")[0]: h for h in self.hallazgos(dk.analizar_xcode)}
+        # Se usaron hace 10 días, pero el teléfono ya pasó a 27.2.1: no le sirven. Se pregunta; no se borran solos.
+        h = por["iPhone18,1 27.2"]
+        self.assertEqual((h["clase"], h["accion"], h["detalle"]), ("contigo", "borrar", "sin usar hace 10 días"))
+        self.assertEqual(h["consejo"], "Tu iPhone 17 Pro ya está en iOS 27.2.1, así que estos símbolos de la versión 27.2 ya no le "
+                                       "sirven para depurar. Solo harían falta para leer informes de fallos de esa versión.")
+        self.assertIn("Tu iPad Pro ya está en iOS 27.3", por["iPad14,5 27.2"]["consejo"])     # y no «no lo conectas hace…»
+        self.assertEqual(por["iPad14,5 27.1"]["clase"], "contigo")      # ni es la más nueva ni lleva 30 días, pero ya está superada
+        # Sin saber nada del dispositivo, o si sigue en esa versión (27.2.0 es 27.2), vale la regla de siempre.
+        self.assertEqual((por["Reloj7,1 12.9"]["clase"], por["iPhone15,2 27.2.0"]["clase"]), ("activo", "activo"))
+        # Dos dispositivos del mismo modelo: si uno sigue en esa versión, a ese todavía le sirven.
+        self.d.dispositivos_conocidos = [telefono, dict(telefono, version=(27, 2), version_texto="27.2")]
+        por = {h["titulo"]: h for h in self.hallazgos(dk.analizar_xcode)}
+        self.assertEqual(por["Símbolos de iPhone18,1 27.2 (24C10)"]["clase"], "activo")
+        self.d.dispositivos_conocidos = [dict(telefono, version=(27, 4), version_texto="27.4"), telefono]
+        por = {h["titulo"]: h for h in self.hallazgos(dk.analizar_xcode)}
+        self.assertIn("Tus 2 dispositivos de ese modelo ya están en iOS 27.2.1, así que estos símbolos de la versión 27.2 ya no les sirven",
+                      por["Símbolos de iPhone18,1 27.2 (24C10)"]["consejo"])
+
+    def test_los_dispositivos_reales_que_conoce_xcode(self):
+        respuesta = {"result": {"devices": [
+            {"hardwareProperties": {"reality": "physical", "productType": "iPhone18,1", "marketingName": "iPhone 17 Pro"},
+             "deviceProperties": {"osVersionNumber": "27.2.1", "name": "El teléfono de alguien"}},
+            {"hardwareProperties": {"reality": "simulated", "productType": "iPad16,9", "marketingName": "iPad Air"},
+             "deviceProperties": {"osVersionNumber": "27.2"}},
+            {"hardwareProperties": {"reality": "physical", "productType": "iPad14,5"}, "deviceProperties": {"osVersionNumber": "27.2.0"}},
+            {"hardwareProperties": {"reality": "physical", "productType": "Raro1,1"}, "deviceProperties": {}}]}}
+        llamadas = []
+
+        def correr(args, timeout=60, entorno=None):
+            llamadas.append(args)
+            Path(args[-1]).write_text(json.dumps(respuesta))
+            return 0, ""
+        self.d.correr = correr
+        self.assertEqual(dk.Disco.dispositivos(self.d), [       # solo los reales, con el nombre del modelo y no el que les puso su dueño
+            {"modelo": "iPhone18,1", "nombre": "iPhone 17 Pro", "version": (27, 2, 1), "version_texto": "27.2.1"},
+            {"modelo": "iPad14,5", "nombre": "iPad14,5", "version": (27, 2), "version_texto": "27.2.0"}])
+        self.assertEqual(llamadas[0][:5], ["/usr/bin/xcrun", "devicectl", "list", "devices", "--json-output"])
+        self.assertFalse(Path(llamadas[0][-1]).parent.exists())         # no deja nada temporal
+        respuesta["result"]["devices"].append("basura")
+        self.assertEqual(dk.Disco.dispositivos(self.d), [])             # ante algo raro, no afirma nada
+        self.d.correr = lambda args, timeout=60, entorno=None: (1, "")  # sin Xcode
+        self.assertEqual(dk.Disco.dispositivos(self.d), [])
+
+    def test_la_version_de_una_carpeta_de_simbolos(self):
+        self.assertEqual(dk.version_de("iPhone15,2 27.2.0 (24C10)"), ("iPhone15,2", (27, 2)))     # 27.2.0 es 27.2
+        self.assertEqual(dk.version_de("iPad14,5 27.0.1 (24A446)"), ("iPad14,5", (27, 0, 1)))
+        self.assertEqual(dk.version_de("16.4 (20F66)"), ("", (16, 4)))            # las de Xcode antiguos no dicen el modelo
+        self.assertEqual(dk.version_de("iPhone18,1 27.2 (24C10)"), ("iPhone18,1", (27, 2)))
+        self.assertEqual(dk.version_de("cosa rara"), ("cosa rara", ()))
+
+    def test_aplicar_seguro_borra_solo_lo_que_aligera_puede_limpiar_sola(self):
+        vieja = self.derivada("Finanzas-abcdefghijklmnopqrstuvwxyzab", 20)
+        nueva = self.derivada("Pianissimo-abcdefghijklmnopqrstuvwxyzab", 2)
+        proyecto = self.proyecto()
+        informe = dk.analizar(self.d, self.cfg())
+        anotado = []
+        r = dk.aplicar(self.d, self.cfg(), informe, ["seguro"], anotado.append)
+        self.assertEqual([l["tipo"] for l in r["lineas"]], ["ok"])
+        self.assertEqual(r["lineas"][0]["texto"], "Borré la compilación de Xcode de «Finanzas» (0 MB).")
+        self.assertEqual(anotado, ["[disco] Borré la compilación de Xcode de «Finanzas» (0 MB)."])
+        self.assertFalse(vieja.exists())
+        self.assertTrue(nueva.exists() and proyecto.exists())
+        self.assertEqual([h["clase"] for h in informe["hallazgos"] if h["tipo"] == "derived"], ["activo"])    # el informe queda al día
+        self.assertEqual(informe["sola_mb"], 0)
+
+    def test_aplicar_no_borra_compilaciones_con_una_compilacion_en_marcha_ni_usadas_hoy(self):
+        vieja = self.derivada("Finanzas-abcdefghijklmnopqrstuvwxyzab", 20)
+        informe = dk.analizar(self.d, self.cfg())
+        self.d.compilando = True
+        self.assertIn("hay una compilación en marcha", dk.aplicar(self.d, self.cfg(), informe, ["seguro"])["lineas"][0]["texto"])
+        self.d.compilando = False
+        (vieja / "Build" / "b.o").write_text("recién")
+        self.assertIn("se usó hoy", dk.aplicar(self.d, self.cfg(), informe, ["seguro"])["lineas"][0]["texto"])
+        self.assertTrue(vieja.exists())
+
+    def simulador(self, udid, nombre, dias, estado=1):
+        ruta = self.casa / "Library" / "Developer" / "CoreSimulator" / "Devices" / udid
+        (ruta / "data").mkdir(parents=True)
+        with open(ruta / "device.plist", "wb") as f:
+            plistlib.dump({"name": nombre, "state": estado, "UDID": udid}, f)
+        envejecer(ruta, dias)
+        return ruta
+
+    def test_simuladores_sin_uso_desde_hace_un_mes(self):
+        self.simulador(UDID, "iPad viejo", 45)
+        self.simulador(OTRO_UDID, "iPhone de esta semana", 4)
+        h = self.uno(self.hallazgos(dk.analizar_simuladores), "sim")
+        self.assertEqual((h["titulo"], h["clase"], h["accion"], h["extra"]["udid"]),
+                         ("Simulador «iPad viejo»", "contigo", "simulador", UDID))
+        self.d.encendidos = {UDID}
+        self.assertEqual(self.hallazgos(dk.analizar_simuladores), [])
+
+    def test_aplicar_borra_el_simulador_solo_si_sigue_apagado_y_sin_uso(self):
+        ruta = self.simulador(UDID, "iPad viejo", 45)
+        informe = dk.analizar(self.d, self.cfg())
+        h = self.uno(informe["hallazgos"], "sim")
+        self.d.encendidos = {UDID}
+        self.assertIn("está encendido", dk.aplicar(self.d, self.cfg(), informe, [h["id"]])["lineas"][0]["texto"])
+        self.d.encendidos = set()
+        os.utime(ruta / "device.plist")       # se usó después del análisis
+        self.assertIn("se usó después del análisis", dk.aplicar(self.d, self.cfg(), informe, [h["id"]])["lineas"][0]["texto"])
+        self.assertEqual(self.d.simuladores_borrados, [])
+        envejecer(ruta, 45)
+        r = dk.aplicar(self.d, self.cfg(), informe, [h["id"]])
+        self.assertEqual((self.d.simuladores_borrados, r["lineas"][0]["tipo"]), ([UDID], "ok"))
+
+
+class DiscoChatsDescargasAppsYCaches(CasoDeDisco):
+    VIEJO, NUEVO = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+
+    def chats(self):
+        carpeta = self.casa / ".claude" / "projects" / "-Users-x-Developer-Finanzas"
+        (carpeta / "memory").mkdir(parents=True)
+        (carpeta / "memory" / "MEMORY.md").write_text("- recuerdo\n")
+        proyecto = self.casa / "Developer" / "Finanzas"
+        proyecto.mkdir(parents=True, exist_ok=True)
+        for chat in (self.VIEJO, self.NUEVO):
+            (carpeta / (chat + ".jsonl")).write_text(json.dumps({"type": "user", "cwd": str(proyecto)}) + "\n")
+            (carpeta / chat / "subagents").mkdir(parents=True)
+            (carpeta / chat / "subagents" / "a.jsonl").write_text("{}\n")
+        envejecer(carpeta, 50)
+        for nombre in (self.NUEVO + ".jsonl", self.NUEVO):
+            os.utime(carpeta / nombre)
+        return carpeta
+
+    def test_chats_viejos_de_un_proyecto(self):
+        carpeta = self.chats()
+        area, hallazgos = dk.analizar_chats(self.d, self.ajustes())
+        self.assertEqual(area["detalle"], "2 chats guardados de Claude Code ocupan 0 MB; 1 lleva más de 30 días sin abrirse (0 MB).")
+        self.assertEqual(dk.analizar_chats(self.d, self.ajustes(dias_chats=90))[0]["detalle"],
+                         "2 chats guardados de Claude Code ocupan 0 MB; ninguno lleva más de 90 días sin abrirse.")
+        h = self.uno(hallazgos, "chats")
+        self.assertEqual((h["titulo"], h["clase"], h["accion"]), ("1 chat viejo de «Finanzas»", "contigo", "papelera"))
+        self.assertEqual(h["extra"]["archivos"], [self.VIEJO, self.VIEJO + ".jsonl"])       # ni el nuevo ni «memory»
+        self.assertEqual(h["detalle"], "1 chat de 2 · el más reciente, hace 50 días")
+        self.assertEqual(h["consejo"], "No se abre hace 50 días. Va a la Papelera; después ya no se puede reabrir.")
+        self.assertTrue((carpeta / (self.VIEJO + ".jsonl")).exists())
+        envejecer(carpeta, 50)                                              # ahora los dos son viejos
+        area, hallazgos = dk.analizar_chats(self.d, self.ajustes())
+        self.assertEqual(self.uno(hallazgos, "chats")["consejo"],
+                         "No se abren hace 50 días. Van a la Papelera; después ya no se pueden reabrir.")
+        (carpeta / (self.NUEVO + ".jsonl")).unlink()
+        shutil.rmtree(carpeta / self.NUEVO)
+        self.assertTrue(dk.analizar_chats(self.d, self.ajustes())[0]["detalle"].startswith("1 chat guardado de Claude Code ocupa 0 MB; 1 lleva"))
+
+    def test_aplicar_se_lleva_solo_los_viejos_y_nunca_la_memoria(self):
+        carpeta = self.chats()
+        informe = dk.analizar(self.d, self.cfg())
+        h = self.uno(informe["hallazgos"], "chats")
+        h["extra"]["archivos"] += ["memory", "../../settings.json", self.NUEVO + ".jsonl.bak"]     # aunque el informe venga manipulado
+        r = dk.aplicar(self.d, self.cfg(), informe, [h["id"]])
+        self.assertEqual(r["lineas"][0]["tipo"], "ok", r)
+        self.assertEqual(sorted(p.name for p in carpeta.iterdir()), sorted([self.NUEVO, self.NUEVO + ".jsonl", "memory"]))
+        cajas = list((self.casa / ".Trash").iterdir())
+        self.assertEqual(len(cajas), 1)
+        self.assertTrue(cajas[0].name.startswith("Chats de Claude - Finanzas - "))
+        self.assertEqual(sorted(p.name for p in cajas[0].iterdir()), [self.VIEJO, self.VIEJO + ".jsonl"])
+
+    def test_aplicar_no_toca_los_chats_si_alguno_se_abrio_despues(self):
+        carpeta = self.chats()
+        informe = dk.analizar(self.d, self.cfg())
+        os.utime(carpeta / (self.VIEJO + ".jsonl"))
+        r = dk.aplicar(self.d, self.cfg(), informe, [self.uno(informe["hallazgos"], "chats")["id"]])
+        self.assertIn("alguno se abrió después del análisis", r["lineas"][0]["texto"])
+        self.assertTrue((carpeta / self.VIEJO).exists())
+
+    def test_descargas_grandes_y_viejas(self):
+        bajadas = self.casa / "Downloads"
+        bajadas.mkdir()
+        for nombre, dias in (("Xcode_27.dmg", 90), ("fotos.zip", 10), ("apuntes.pdf", 90)):
+            (bajadas / nombre).write_text("x")
+            envejecer(bajadas / nombre, dias)
+        self.d.tamanos.update({str(bajadas / "Xcode_27.dmg"): 9000.0, str(bajadas / "fotos.zip"): 9000.0})
+        h = self.uno(self.hallazgos(dk.analizar_descargas, min_mb=200), "descarga")
+        self.assertEqual((h["titulo"], h["clase"], h["accion"]), ("Descarga «Xcode_27.dmg»", "contigo", "papelera"))
+        self.assertIn("instalador", h["que_es"])
+        informe = {"hallazgos": [h]}
+        r = dk.aplicar(self.d, self.cfg(), informe, [h["id"]])
+        self.assertEqual((r["lineas"][0]["tipo"], r["papelera_mb"], r["liberado_mb"]), ("ok", 9000.0, 0))
+        self.assertTrue((self.casa / ".Trash" / "Xcode_27.dmg").exists())
+        self.assertEqual(informe["hallazgos"], [])
+
+    def app(self, nombre, identidad=None):
+        ruta = self.casa / "Applications" / nombre
+        (ruta / "Contents").mkdir(parents=True)
+        if identidad:
+            with open(ruta / "Contents" / "Info.plist", "wb") as f:
+                plistlib.dump({"CFBundleIdentifier": identidad}, f)
+        return ruta
+
+    def test_apps_grandes_sin_abrir(self):
+        apps = self.casa / "Applications"
+        for nombre in ("Juego.app", "Editor.app", "Misterio.app", "Enorme.app"):
+            self.app(nombre)
+        (apps / "Estudio" / "2025" / "Dibujo.app" / "Contents").mkdir(parents=True)      # una carpeta con apps dentro
+        self.app("Xcode.app", "com.apple.dt.Xcode")
+        self.app("Aligera.app", dk.IDENTIDAD_PROPIA)
+        self.d.usos = {str(apps / "Juego.app"): time.time() - 200 * DIA, str(apps / "Editor.app"): time.time() - 3 * DIA}
+        self.d.tamanos = {str(apps / "Juego.app"): 5000.0, str(apps / "Misterio.app"): 5000.0, str(apps / "Enorme.app"): 20000.0,
+                          str(apps / "Estudio"): 12000.0, str(apps / "Xcode.app"): 30000.0, str(apps / "Aligera.app"): 15000.0}
+        area, hallazgos = dk.analizar_apps(self.d, dk.ajustes(dict(self.cfg(), solo_avisar=["com.apple.dt.Xcode"])))
+        self.assertEqual(area["detalle"], "Las más grandes: Xcode (31,5 GB), Enorme (21,0 GB), Aligera (15,7 GB).")
+        por = {h["titulo"]: h for h in hallazgos}
+        # «Editor» se usa; de «Misterio» no hay pistas y no es enorme: no se recomienda nada sin saber.
+        self.assertEqual(sorted(por), ["App «Aligera»", "App «Enorme»", "App «Juego»", "App «Xcode»", "Carpeta de apps «Estudio»"])
+        self.assertIn("No sé cuándo la abriste por última vez", por["App «Enorme»"]["consejo"])
+        h = por["App «Juego»"]
+        self.assertEqual((h["clase"], h["accion"], h["detalle"]), ("contigo", "papelera", "sin señales de uso hace 7 meses"))
+        self.assertIn("desde hace 7 meses (macOS no anota la fecha exacta)", h["consejo"])
+        self.assertIn("puedes llevarla a la Papelera desde aquí", h["consejo"])
+        # Una carpeta de apps, una app de la lista «solo avisar» y la propia Aligera solo se señalan.
+        self.assertEqual([por[t]["accion"] for t in ("Carpeta de apps «Estudio»", "App «Xcode»", "App «Aligera»")], [None, None, None])
+        self.assertIn("ábrela en el Finder", por["Carpeta de apps «Estudio»"]["consejo"])
+        self.assertIn("arrástrala a la Papelera desde Aplicaciones", por["App «Xcode»"]["consejo"])
+        r = dk.aplicar(self.d, self.cfg(), {"hallazgos": [por["App «Xcode»"]]}, [por["App «Xcode»"]["id"]])
+        self.assertIn("esto no lo borra Aligera", r["lineas"][0]["texto"])
+        self.assertTrue((apps / "Xcode.app").exists())
+
+    def test_una_app_va_a_la_papelera_solo_si_sigue_sin_usarse(self):
+        juego = self.app("Juego.app", "com.ejemplo.juego")
+        self.d.usos = {str(juego): time.time() - 200 * DIA}
+        self.d.tamanos = {str(juego): 5000.0}
+        h = self.uno(dk.analizar_apps(self.d, self.ajustes())[1], "app")
+
+        def probar(cfg=None):
+            return dk.aplicar(self.d, cfg or self.cfg(), {"hallazgos": [dict(h)]}, [h["id"]])["lineas"][0]["texto"]
+        self.d.usos[str(juego)] = time.time()                    # abierta ahora, o usada después del análisis
+        self.assertIn("está abierta o hay señales de que la usaste hace poco", probar())
+        self.d.usos[str(juego)] = time.time() - 200 * DIA
+        self.assertIn("está en tu lista de apps que no se tocan", probar(dict(self.cfg(), nunca_tocar=["com.ejemplo.juego"])))
+        self.assertTrue(juego.exists())
+        r = dk.aplicar(self.d, self.cfg(), {"hallazgos": [h]}, [h["id"]])
+        self.assertEqual([l["texto"] for l in r["lineas"]], ["Llevé a la Papelera la app «Juego» (5,2 GB).",
+                                                             "Lo que fue a la Papelera libera su espacio cuando la vacíes (5,2 GB)."])
+        self.assertEqual((r["liberado_mb"], r["papelera_mb"]), (0, 5000.0))
+        self.assertFalse(juego.exists())
+        self.assertTrue((self.casa / ".Trash" / "Juego.app" / "Contents" / "Info.plist").exists())      # entera, y se puede recuperar
+
+    def test_una_app_solo_se_toca_si_esta_suelta_en_la_carpeta_de_apps(self):
+        juego = self.app("Juego.app")
+        otra = self.casa / "Developer" / "Otra.app"
+        (otra / "Contents").mkdir(parents=True)
+        enlace = self.casa / "Applications" / "Enlace.app"
+        enlace.symlink_to(otra)
+        dentro = self.casa / "Applications" / "Estudio" / "Dibujo.app"
+        (dentro / "Contents").mkdir(parents=True)
+        carpeta = self.casa / "Applications" / "Carpeta"
+        carpeta.mkdir()
+
+        def probar(ruta):
+            h = dk.hallazgo("app", str(ruta), "App «X»", "x", 5000.0, "contigo", "x", accion="papelera", ruta=ruta)
+            return dk.aplicar(self.d, self.cfg(), {"hallazgos": [h]}, [h["id"]])["lineas"][0]["texto"]
+        for ruta in (otra, enlace, dentro, carpeta):
+            self.assertIn("la ruta no es la esperada; no la toco", probar(ruta), ruta)
+            self.assertTrue(os.path.lexists(ruta))
+        self.assertFalse((self.casa / ".Trash").exists())
+        self.d.a_la_papelera = lambda ruta, nombre=None: None      # macOS no deja moverla: es del sistema o pide contraseña
+        self.assertIn("macOS no me deja moverla (suele pedir tu contraseña). Arrástrala tú a la Papelera desde el Finder", probar(juego))
+        self.assertTrue(juego.exists())
+
+    def test_las_pistas_de_uso_de_una_app(self):
+        app = self.casa / "Applications" / "Juego.app"
+        (app / "Contents").mkdir(parents=True)
+        with open(app / "Contents" / "Info.plist", "wb") as f:
+            plistlib.dump({"CFBundleIdentifier": "com.ejemplo.juego"}, f)
+        real = lambda ruta: dk.Disco.uso_de_app(self.d, ruta)
+        self.assertEqual(real(app), 0.0)                                    # ninguna pista
+        biblioteca = self.casa / "Library"
+        (biblioteca / "Preferences").mkdir(parents=True)
+        (biblioteca / "Preferences" / "com.ejemplo.juego.plist").write_text("x")
+        (biblioteca / "Caches" / "com.ejemplo.juego").mkdir(parents=True)
+        envejecer(biblioteca / "Preferences" / "com.ejemplo.juego.plist", 200)
+        envejecer(biblioteca / "Caches" / "com.ejemplo.juego", 120)
+        self.assertAlmostEqual((time.time() - real(app)) / DIA, 120, delta=0.01)       # manda la más reciente
+        self.d.usos[str(app)] = time.time() - 40 * DIA                      # Spotlight
+        self.assertAlmostEqual((time.time() - real(app)) / DIA, 40, delta=0.01)
+        dk.guardar_json(self.d.carpeta / "estado.json", {"ultimo_frente": {"com.ejemplo.juego": time.time() - 2 * DIA}})
+        self.assertAlmostEqual((time.time() - real(app)) / DIA, 2, delta=0.01)         # lo que anota Aligera
+        carpeta = self.casa / "Applications" / "Estudio"                    # una carpeta con apps dentro
+        (carpeta / "2025").mkdir(parents=True)
+        os.rename(app, carpeta / "2025" / "Juego.app")
+        self.assertAlmostEqual((time.time() - real(carpeta)) / DIA, 2, delta=0.01)
+
+    def test_caches_grandes_menos_las_del_sistema(self):
+        caches = self.casa / "Library" / "Caches"
+        for nombre in ("com.ejemplo.editor", "com.apple.Safari", "chica"):
+            (caches / nombre).mkdir(parents=True)
+            (caches / nombre / "dato").write_text("x")
+        (self.casa / ".npm" / "_cacache").mkdir(parents=True)
+        self.d.tamanos.update({str(caches / "com.ejemplo.editor"): 3000.0, str(caches / "com.apple.Safari"): 3000.0,
+                               str(self.casa / ".npm"): 2000.0})
+        hallazgos = self.hallazgos(dk.analizar_caches, min_cache_mb=1024)
+        self.assertEqual(sorted(h["titulo"] for h in hallazgos), ["Caché de npm", "Caché de «com.ejemplo.editor»"])
+        self.assertEqual({h["accion"] for h in hallazgos}, {"borrar"})
+        informe = {"hallazgos": list(hallazgos)}
+        r = dk.aplicar(self.d, self.cfg(), informe, [h["id"] for h in hallazgos])
+        self.assertEqual([l["tipo"] for l in r["lineas"]], ["ok", "ok"])
+        self.assertFalse((caches / "com.ejemplo.editor").exists() or (self.casa / ".npm").exists())
+        self.assertTrue((caches / "com.apple.Safari").exists() and caches.exists())
+
+    def test_la_cache_de_herramientas_va_a_la_papelera_y_la_de_gradle_espera_a_gradle(self):
+        for relativa in (".cache/modelos", ".gradle/caches/modules-2"):
+            (self.casa / relativa).mkdir(parents=True)
+            (self.casa / relativa / "dato").write_text("x")
+        (self.casa / ".gradle" / "gradle.properties").write_text("ajuste=1\n")
+        por = {h["titulo"]: h for h in self.hallazgos(dk.analizar_caches)}
+        self.assertEqual((por["Caché de herramientas"]["accion"], por["Caché de Gradle"]["accion"]), ("papelera", "borrar"))
+        varias = por["Caché de herramientas"]
+        r = dk.aplicar(self.d, self.cfg(), {"hallazgos": [varias]}, [varias["id"]])
+        self.assertEqual(r["lineas"][0]["texto"], "Llevé a la Papelera la caché de herramientas (0 MB).")
+        self.assertEqual((self.casa / ".Trash" / "Cache de herramientas" / "modelos" / "dato").read_text(), "x")
+        self.assertFalse((self.casa / ".cache").exists())
+        gradle = por["Caché de Gradle"]
+        self.d.gradle_abierto = True
+        self.assertIn("Gradle está abierto", dk.aplicar(self.d, self.cfg(), {"hallazgos": [gradle]}, [gradle["id"]])["lineas"][0]["texto"])
+        self.d.gradle_abierto, self.d.compilando = False, True
+        self.assertIn("hay una compilación en marcha", dk.aplicar(self.d, self.cfg(), {"hallazgos": [gradle]}, [gradle["id"]])["lineas"][0]["texto"])
+        self.assertTrue((self.casa / ".gradle" / "caches" / "modules-2" / "dato").exists())
+        self.d.compilando = False
+        r = dk.aplicar(self.d, self.cfg(), {"hallazgos": [gradle]}, [gradle["id"]])
+        self.assertEqual(r["lineas"][0]["texto"], "Borré la caché de Gradle (0 MB).")
+        self.assertFalse((self.casa / ".gradle" / "caches").exists())
+        self.assertTrue((self.casa / ".gradle" / "gradle.properties").exists())       # solo la caché, no los ajustes de Gradle
+
+    def test_una_carpeta_grande_sin_git_solo_se_avisa(self):
+        vieja = self.casa / "Developer" / "Apuntes de 2024"
+        vieja.mkdir()
+        (vieja / "tesis.txt").write_text("x")
+        envejecer(vieja, 200)
+        h = self.uno(self.hallazgos(dk.analizar_proyectos), "carpeta")
+        self.assertEqual((h["clase"], h["accion"]), ("cuidado", None))
+        self.assertIn("No tiene copia en git", h["consejo"])
+
+
+class DiscoAplicarConCuidado(CasoDeDisco):
+    def test_una_cache_activa_o_de_cuidado_no_se_borra_ni_pidiendola_por_id(self):
+        for clase in ("activo", "cuidado"):
+            with self.subTest(clase=clase):
+                ruta = self.casa / "Library" / "Caches" / clase
+                ruta.mkdir(parents=True)
+                archivo = ruta / "datos"
+                archivo.write_text("conservar")
+                h = dk.hallazgo("cache", str(ruta), "Caché de prueba", "", 1, clase, "", ruta=ruta)
+                h["accion"] = "borrar"   # el informe pide el borrado pese a la clase
+                r = dk.aplicar(self.d, self.cfg(), {"hallazgos": [h]}, [h["id"]])
+                self.assertTrue(archivo.is_file())
+                self.assertEqual(archivo.read_text(), "conservar")
+                self.assertEqual(r["lineas"], [{"tipo": "aviso", "texto": "Caché de prueba: esto no lo borra Aligera; decide tú."}])
+
+    def test_el_proyecto_va_a_la_papelera_entero(self):
+        ruta = self.proyecto()
+        informe = dk.analizar(self.d, self.cfg())
+        h = self.uno(informe["hallazgos"], "proyecto")
+        anotado = []
+        r = dk.aplicar(self.d, self.cfg(), informe, [h["id"]], anotado.append)
+        self.assertEqual(r["lineas"][0], {"tipo": "ok", "texto": "Llevé a la Papelera el proyecto «Finanzas» (0 MB)."})
+        self.assertEqual(len(anotado), 1)
+        self.assertFalse(ruta.exists())
+        self.assertTrue((self.casa / ".Trash" / "Finanzas" / ".git").is_dir())      # con su historial: se puede devolver
+        self.assertEqual(informe["hallazgos"], [])
+
+    def test_un_proyecto_fuera_de_la_carpeta_personal_no_se_toca(self):
+        fuera = self.raiz / "otro-disco" / "Proyectos"       # alguien lo puso a mano en config.json
+        fuera.mkdir(parents=True)
+        os.rename(self.proyecto(), fuera / "Finanzas")
+        cfg = self.cfg(carpetas_proyectos=[str(fuera)])
+        informe = dk.analizar(self.d, cfg)
+        h = self.uno(informe["hallazgos"], "proyecto")
+        self.assertEqual((h["clase"], h["ruta"]), ("contigo", str(fuera / "Finanzas")))     # el análisis sí lo ve…
+        r = dk.aplicar(self.d, cfg, informe, [h["id"]])
+        self.assertEqual(r["lineas"][0], {"tipo": "aviso", "texto": "Proyecto «Finanzas»: está fuera de tu carpeta personal; no lo toco."})
+        self.assertTrue((fuera / "Finanzas" / ".git").is_dir())                             # …pero al borrar no lo toca
+        self.assertFalse((self.casa / ".Trash").exists())
+
+    def test_no_pisa_lo_que_ya_hay_en_la_papelera_con_ese_nombre(self):
+        (self.casa / ".Trash" / "Finanzas").mkdir(parents=True)
+        self.proyecto()
+        informe = dk.analizar(self.d, self.cfg())
+        dk.aplicar(self.d, self.cfg(), informe, [self.uno(informe["hallazgos"], "proyecto")["id"]])
+        self.assertEqual(len(list((self.casa / ".Trash").iterdir())), 2)
+
+    def test_si_cambio_despues_del_analisis_no_se_borra(self):
+        ruta = self.proyecto()
+        informe = dk.analizar(self.d, self.cfg())
+        h = self.uno(informe["hallazgos"], "proyecto")
+        (ruta / "codigo.swift").write_text("let a = 7\n")
+        git_de_prueba(ruta, "commit", "-q", "-am", "trabajo nuevo", dias=60)
+        envejecer(ruta, 60)
+        r = dk.aplicar(self.d, self.cfg(), informe, [h["id"]])
+        self.assertEqual(r["lineas"][0]["tipo"], "aviso")
+        self.assertIn("cambió desde el análisis", r["lineas"][0]["texto"])
+        self.assertIn("1 commit sin subir", r["lineas"][0]["texto"])
+        self.assertTrue(ruta.exists())
+        self.assertEqual(len(informe["hallazgos"]), 1)
+
+    def test_al_borrar_siempre_se_pregunta_al_remoto_aunque_el_analisis_no_lo_hiciera(self):
+        ruta = self.proyecto()
+        sin_linea = self.cfg(comprobar_en_linea=False)
+        informe = dk.analizar(self.d, sin_linea)
+        git_de_prueba(self.raiz / "remotos" / "Finanzas.git", "update-ref", "-d", "refs/heads/main")
+        r = dk.aplicar(self.d, sin_linea, informe, [self.uno(informe["hallazgos"], "proyecto")["id"]])
+        self.assertIn("ya no tiene todo lo que hay aquí", r["lineas"][0]["texto"])
+        self.assertTrue(ruta.exists())
+
+    def test_un_informe_manipulado_no_hace_borrar_otra_cosa(self):
+        ruta = self.proyecto()
+        valioso = self.casa / "Documents" / "Tesis"
+        valioso.mkdir(parents=True)
+        (valioso / "tesis.docx").write_text("años de trabajo")
+        informe = dk.analizar(self.d, self.cfg())
+        h = self.uno(informe["hallazgos"], "proyecto")
+        casos = [
+            dict(h, ruta=str(valioso)),                                                   # fuera de las carpetas de proyectos
+            dict(h, ruta=str(self.casa)),                                                 # la carpeta personal
+            dict(h, ruta=str(ruta / ".." / ".." / "Documents" / "Tesis")),                # con «..»
+            dict(h, tipo="derived", accion="borrar", clase="sola", ruta=str(valioso)),    # haciéndola pasar por compilación
+            dict(h, tipo="cache", accion="borrar", ruta=str(self.casa / "Library" / "Caches")),
+            dict(h, tipo="cache", accion="borrar", ruta=str(valioso)),
+            dict(h, tipo="descarga", ruta=str(valioso)),
+            dict(h, tipo="compilacion", ruta=str(valioso), extra={"proyecto": str(self.casa / "Documents"), "ignorado": "Tesis"}),
+            dict(h, tipo="chats", ruta=str(valioso), extra={"archivos": ["tesis.docx"]}),
+            dict(h, tipo="sim", accion="simulador", ruta=str(valioso), extra={"udid": UDID}),
+            dict(h, tipo="inventado", ruta=str(valioso)),
+        ]
+        (self.casa / "Library" / "Caches").mkdir(parents=True)
+        for caso in casos:
+            caso = dict(caso, id="x:1")
+            r = dk.aplicar(self.d, self.cfg(), {"hallazgos": [caso]}, ["x:1"])
+            self.assertEqual(r["lineas"][0]["tipo"], "aviso", caso)
+            self.assertEqual((r["liberado_mb"], r["papelera_mb"]), (0, 0))
+        self.assertEqual((valioso / "tesis.docx").read_text(), "años de trabajo")
+        self.assertTrue(ruta.exists() and (self.casa / "Library" / "Caches").exists())
+        self.assertFalse((self.casa / ".Trash").exists())
+        self.assertEqual(self.d.simuladores_borrados, [])
+
+    def test_un_repositorio_fuera_de_las_carpetas_de_proyectos_no_se_toca(self):
+        ruta = self.proyecto()
+        informe = dk.analizar(self.d, self.cfg())
+        h = self.uno(informe["hallazgos"], "proyecto")
+        (self.casa / "Otros").mkdir()
+        otro = self.casa / "Otros" / "Finanzas"
+        os.rename(ruta, otro)
+        envejecer(otro, 60)
+        r = dk.aplicar(self.d, self.cfg(), {"hallazgos": [dict(h, ruta=str(otro))]}, [h["id"]])
+        self.assertIn("no está en tus carpetas de proyectos", r["lineas"][0]["texto"])
+        self.assertTrue((otro / "codigo.swift").exists())
+
+    def test_de_xcode_solo_borra_compilaciones_y_simbolos(self):
+        xcode = self.casa / "Library" / "Developer" / "Xcode"
+        archivada = xcode / "Archives" / "2026-01-01"
+        compilacion = xcode / "DerivedData" / "Vieja-abcdefghijklmnopqrstuvwxyzab"
+        for carpeta in (archivada, compilacion):
+            carpeta.mkdir(parents=True)
+            envejecer(carpeta, 90)
+        casos = [dk.hallazgo("derived", "a", "Compilación de Xcode de «X»", "", 500, "sola", "", accion="borrar", ruta=archivada),
+                 dk.hallazgo("soporte", "b", "Símbolos de X", "", 500, "sola", "", accion="borrar", ruta=compilacion),
+                 dk.hallazgo("derived", "c", "Compilación de Xcode de «X»", "", 500, "sola", "", accion="borrar", ruta=xcode / "DerivedData")]
+        r = dk.aplicar(self.d, self.cfg(), {"hallazgos": casos}, ["seguro"])
+        self.assertEqual([l["tipo"] for l in r["lineas"]], ["aviso"] * 3)
+        self.assertTrue(all("la ruta no es la esperada" in l["texto"] for l in r["lineas"]))
+        self.assertTrue(archivada.exists() and compilacion.exists())
+
+    def test_aligera_no_se_propone_ni_se_borra_a_si_misma(self):
+        ruta = self.proyecto("aligera")
+        self.addCleanup(setattr, dk, "DIR", dk.DIR)
+        dk.DIR = ruta
+        self.assertEqual([h for h in self.hallazgos(dk.analizar_proyectos) if h["tipo"] == "proyecto"], [])
+        h = dk.hallazgo("proyecto", str(ruta), "Proyecto «aligera»", "", 500, "contigo", "", accion="papelera", ruta=ruta)
+        r = dk.aplicar(self.d, self.cfg(), {"hallazgos": [h]}, [h["id"]])
+        self.assertEqual(r["lineas"][0]["texto"], "Proyecto «aligera»: no se toca.")
+        self.assertTrue(ruta.exists())
+
+    def test_no_sigue_enlaces(self):
+        valioso = self.raiz / "fuera" / "Tesis"
+        valioso.mkdir(parents=True)
+        bajadas = self.casa / "Downloads"
+        bajadas.mkdir()
+        os.symlink(valioso, bajadas / "enlace")
+        os.symlink(self.raiz / "fuera", self.casa / "Developer" / "atajo")
+        self.assertFalse(dk.dentro_de(bajadas / "enlace", bajadas))
+        self.assertFalse(dk.dentro_de(self.casa / "Developer" / "atajo" / "Tesis", self.casa / "Developer"))
+        self.assertFalse(dk.dentro_de(bajadas, bajadas))
+        self.assertFalse(dk.dentro_de(bajadas / ".." / "Developer", bajadas))
+        (bajadas / "real.zip").write_text("x")
+        self.assertTrue(dk.dentro_de(bajadas / "real.zip", bajadas))
+        h = dk.hallazgo("descarga", "enlace", "Descarga «enlace»", "", 500, "contigo", "", accion="papelera", ruta=bajadas / "enlace")
+        r = dk.aplicar(self.d, self.cfg(), {"hallazgos": [h]}, [h["id"]])
+        self.assertEqual(r["lineas"][0]["tipo"], "aviso")
+        self.assertTrue(valioso.exists() and os.path.islink(bajadas / "enlace"))
+
+    def test_pedir_algo_que_no_esta_en_el_analisis_no_hace_nada(self):
+        ruta = self.proyecto()
+        informe = dk.analizar(self.d, self.cfg())
+        r = dk.aplicar(self.d, self.cfg(), informe, ["proyecto:/otra/cosa"])
+        self.assertEqual(r["lineas"][0]["tipo"], "error")
+        self.assertTrue(ruta.exists())
+        self.assertEqual(dk.aplicar(self.d, self.cfg(), {"hallazgos": []}, ["seguro"])["lineas"][0]["texto"], "No hay nada que limpiar.")
+
+    def test_descarga_solo_se_mueve_desde_el_primer_nivel_de_descargas(self):
+        for relativa in ("Documents/contrato.pdf", "Downloads/sub/x.dmg"):
+            with self.subTest(ruta=relativa):
+                ruta = self.casa / relativa
+                ruta.parent.mkdir(parents=True)
+                ruta.write_bytes(b"guardar")
+                envejecer(ruta, 120)
+                datos = ruta.stat()
+                titulo = "Descarga «%s»" % ruta.name
+                h = dk.hallazgo("descarga", ruta.name, titulo, "", self.d.tam_archivo_mb(ruta), "contigo", "",
+                                accion="papelera", ruta=ruta, inodo=datos.st_ino, tam_bytes=datos.st_size)
+                r = dk.aplicar(self.d, self.cfg(), {"hallazgos": [h]}, [h["id"]])
+                self.assertTrue(ruta.is_file())
+                self.assertEqual(ruta.read_bytes(), b"guardar")
+                self.assertEqual(r["lineas"][0], {"tipo": "aviso", "texto": titulo + ": la ruta no es la esperada; no la toco."})
+
+
+class DiscoInformeYOrdenes(CasoDeDisco):
+    def test_ordenes_directas_del_disco_con_ajustes_danados(self):
+        self.d.carpeta.mkdir()
+        ruta = self.d.carpeta / "config.json"
+        contenido = '{"disco": null,}'
+        ruta.write_text(contenido)
+        informe = '{"cuando": 7}'
+        self.d.ruta_informe.write_text(informe)
+        error = v.mensaje_de_config(v.cargar_config(ruta)["_error_config"])
+        ordenes = (["analizar"], ["aplicar", "seguro"], ["ajuste", "dias_proyecto", "45"],
+                   ["carpeta", "quitar", "~/Documents"], ["ajustes"], ["informe"])
+        with patch.object(dk, "analizar", side_effect=AssertionError("empezó a analizar")), \
+                patch.object(dk, "aplicar", side_effect=AssertionError("intentó borrar")), patch.object(os, "nice"):
+            for orden in ordenes:
+                with self.subTest(orden=orden):
+                    salida = StringIO()
+                    with redirect_stdout(salida):
+                        codigo = dk.principal(orden + ["--json"], d=self.d)
+                    datos = json.loads(salida.getvalue())
+                    self.assertEqual(codigo, 0 if orden[0] in ("informe", "ajustes") else 1)
+                    if orden[0] == "informe":
+                        self.assertEqual(datos, {"cuando": 7})
+                    elif orden[0] == "aplicar":
+                        self.assertEqual(datos, {"lineas": [{"tipo": "error", "texto": error}],
+                                                 "liberado_mb": 0, "papelera_mb": 0})
+                    else:
+                        self.assertEqual(datos["error"], error)
+                        if orden[0] in ("ajustes", "ajuste", "carpeta"):
+                            self.assertEqual(datos["numeros"], {})
+                    self.assertEqual(ruta.read_text(), contenido)
+                    self.assertEqual(self.d.ruta_informe.read_text(), informe)
+                    self.assertFalse(self.d.ruta_progreso.exists())
+
+    def test_disco_py_ajustes_json_entrega_lo_que_lee_la_app(self):
+        motor = self.d.carpeta
+        motor.mkdir()
+        for modulo in (v, dk):
+            shutil.copy(modulo.__file__, motor)
+        (motor / "config.json").write_text(json.dumps({"disco": {
+            "dias_proyecto": 47, "comprobar_en_linea": False, "carpetas_proyectos": ["~/Developer", "~/Otra"]
+        }}), encoding="utf-8-sig")
+        ejecucion = subprocess.run([sys.executable, str(motor / "disco.py"), "ajustes", "--json"],
+                                   cwd=motor, env=dict(os.environ, HOME=str(self.casa)),
+                                   capture_output=True, text=True, timeout=15)
+        self.assertEqual(ejecucion.returncode, 0, ejecucion.stderr)
+        datos = json.loads(ejecucion.stdout)
+        fabrica = {k: dk.CONFIG_DISCO[k] for k in dk.AJUSTABLES}
+        self.assertEqual(datos["de_fabrica"], fabrica)
+        self.assertEqual(datos["numeros"], dict(fabrica, dias_proyecto=47))
+        self.assertIs(datos["comprobar_en_linea"], False)
+        self.assertIs(datos["cambiado"], True)
+        self.assertIsNone(datos["error"])
+        self.assertEqual(datos["carpetas"], [{"ruta": "~/Developer", "existe": True}, {"ruta": "~/Otra", "existe": False}])
+
+    def test_el_informe_ordena_suma_y_explica(self):
+        self.proyecto()
+        ruta = self.casa / "Library" / "Developer" / "Xcode" / "DerivedData" / "Vieja-abcdefghijklmnopqrstuvwxyzab"
+        (ruta / "Build").mkdir(parents=True)
+        envejecer(ruta, 30)
+        bajadas = self.casa / "Downloads"
+        bajadas.mkdir()
+        (bajadas / "peli.mkv").write_text("x")
+        envejecer(bajadas / "peli.mkv", 100)
+        (self.casa / "Applications" / "Juego.app").mkdir(parents=True)
+        en_uso = ruta.parent / "Nueva-abcdefghijklmnopqrstuvwxyzab"        # compilada hoy: se muestra, pero no se suma
+        (en_uso / "Build").mkdir(parents=True)
+        self.d.tamanos.update({str(ruta): 4000.0, str(self.casa / "Developer" / "Finanzas"): 700.0, str(en_uso): 2000.0,
+                               str(bajadas / "peli.mkv"): 300.0, str(self.casa / "Applications" / "Juego.app"): 60000.0})
+        informe = dk.analizar(self.d, self.cfg())
+        self.assertEqual([(h["tipo"], h["clase"]) for h in informe["hallazgos"]],
+                         [("derived", "sola"), ("app", "contigo"), ("proyecto", "contigo"), ("descarga", "contigo"), ("derived", "activo")])
+        self.assertEqual((informe["sola_mb"], informe["contigo_mb"]), (4000.0, 61000.0))    # lo mismo que suma la lista «decides tú»
+        self.assertEqual([h["area"] for h in informe["hallazgos"]], ["xcode", "apps", "proyectos", "descargas", "xcode"])
+        self.assertEqual({a["clave"] for a in informe["areas"]} >= {"xcode", "simuladores", "proyectos", "claude", "descargas", "apps", "caches"}, True)
+        self.assertTrue(all(a["que_es"] and h["que_es"] for a in informe["areas"] for h in informe["hallazgos"]))
+        self.assertGreater(informe["disco"]["total_mb"], informe["disco"]["libre_mb"])
+        json.dumps(informe)       # todo se puede guardar
+
+    def test_una_parte_que_falla_no_tumba_el_analisis(self):
+        self.proyecto()
+        original = dk.FASES
+        self.addCleanup(setattr, dk, "FASES", original)
+
+        def rota(d, a):
+            raise RuntimeError("se rompió")
+        dk.FASES = (("Rota", rota),) + tuple(f for f in original if f[0] == "Proyectos")
+        informe = dk.analizar(self.d, self.cfg())
+        self.assertEqual([h["tipo"] for h in informe["hallazgos"]], ["proyecto"])
+        self.assertIn("No pude analizar esta parte", " ".join(a["que_es"] for a in informe["areas"]))
+
+    def correr(self, *args):
+        import contextlib, io
+        salida = io.StringIO()
+        anotado = []
+        with contextlib.redirect_stdout(salida):
+            codigo = dk.principal(list(args), self.cfg(), anotado.append, self.d)
+        return codigo, salida.getvalue(), anotado
+
+    def test_las_ordenes_analizar_informe_y_aplicar(self):
+        ruta = self.proyecto()
+        self.assertIn("Todavía no hay ningún análisis", self.correr("informe")[1])
+        self.assertEqual(self.correr("aplicar", "seguro", "--json")[0], 1)
+        codigo, texto, anotado = self.correr("analizar")
+        self.assertEqual(codigo, 0)
+        self.assertIn("Recomiendo borrarlo, pero decides tú", texto)
+        self.assertIn("Proyecto «Finanzas»", texto)
+        self.assertIn("Qué ocupa:", texto)
+        self.assertEqual(len(anotado), 1)
+        self.assertTrue(anotado[0].startswith("[disco] Análisis del disco: "))
+        self.assertTrue(self.d.ruta_informe.exists())
+        self.assertFalse(self.d.ruta_progreso.exists())
+        guardado = json.loads(self.correr("informe", "--json")[1])
+        self.assertEqual([h["tipo"] for h in guardado["hallazgos"]], ["proyecto"])
+        self.assertIn("id: proyecto:%s" % ruta, self.correr("informe", "--todo")[1])
+        codigo, texto, anotado = self.correr("aplicar", guardado["hallazgos"][0]["id"], "--json")
+        self.assertEqual(json.loads(texto)["lineas"][0]["tipo"], "ok")
+        self.assertFalse(ruta.exists())
+        self.assertEqual(json.loads(self.d.ruta_informe.read_text())["hallazgos"], [])      # el informe guardado queda al día
+
+    def test_los_ajustes_se_ven_y_se_cambian_con_ordenes(self):
+        config = self.d.carpeta / "config.json"
+        original = json.dumps({"umbral_libre_pct": 10, "reglas": {"gradle": True}, "nunca_tocar": ["com.apple.finder"]},
+                              ensure_ascii=False, indent=2) + "\n"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(original)
+        datos = json.loads(self.correr("ajustes", "--json")[1])
+        self.assertEqual((datos["numeros"]["dias_proyecto"], datos["de_fabrica"]["dias_proyecto"], datos["comprobar_en_linea"],
+                          datos["cambiado"], datos["error"]), (30, 30, True, False, None))
+        self.assertEqual(datos["carpetas"][:2], [{"ruta": "~/Developer", "existe": True}, {"ruta": "~/Documents", "existe": False}])
+        codigo, texto, anotado = self.correr("ajuste", "dias_proyecto", "45", "--json")
+        datos = json.loads(texto)
+        self.assertEqual((codigo, datos["numeros"]["dias_proyecto"], datos["de_fabrica"]["dias_proyecto"], datos["cambiado"]), (0, 45, 30, True))
+        self.assertEqual(anotado, ["Ajuste cambiado por el usuario: disco: dias_proyecto = 45"])
+        self.assertEqual(json.loads(config.read_text())["disco"], {"dias_proyecto": 45})
+        self.assertEqual(dk.ajustes(json.loads(config.read_text()))["dias_proyecto"], 45)       # y el análisis lo usa
+        for mal in (("dias_proyecto", "0"), ("dias_proyecto", "cien"), ("dias_proyecto", "99999"), ("dias_proyecto", "-5"),
+                    ("min_app_mb", "5"), ("carpetas_proyectos", "/"), ("comprobar_en_linea", "quizá"), ("dias_proyecto",)):
+            codigo, texto, anotado = self.correr("ajuste", *mal, "--json")
+            self.assertEqual((codigo, anotado), (1, []), mal)
+            self.assertTrue(json.loads(texto)["error"], mal)
+        self.assertEqual(json.loads(config.read_text())["disco"], {"dias_proyecto": 45})
+        self.correr("ajuste", "comprobar_en_linea", "no")
+        self.assertEqual(json.loads(config.read_text())["disco"], {"dias_proyecto": 45, "comprobar_en_linea": False})
+        self.assertFalse(json.loads(self.correr("ajustes", "--json")[1])["comprobar_en_linea"])
+        self.correr("ajuste", "comprobar_en_linea", "si")           # el de fábrica no se guarda: se quita la línea
+        self.correr("ajuste", "dias_proyecto", "fabrica")
+        self.assertEqual(config.read_text(), original)                # config.json queda como estaba, letra por letra
+        self.correr("ajuste", "min_mb", "500")
+        self.correr("ajuste", "dias_app", "120")
+        texto = self.correr("ajustes")[1]
+        self.assertIn("dias_app                       120   (de fábrica: 90)", texto)
+        self.correr("ajuste", "fabrica")
+        self.assertEqual(config.read_text(), original)
+
+    def test_las_carpetas_donde_se_buscan_proyectos(self):
+        (self.casa / "Trabajo").mkdir()
+        (self.casa / "Library" / "Cosas").mkdir(parents=True)
+        fuera = self.raiz / "fuera"
+        fuera.mkdir()
+        config = self.d.carpeta / "config.json"
+        codigo, texto, anotado = self.correr("carpeta", "agregar", str(self.casa / "Trabajo"), "--json")
+        self.assertEqual(codigo, 0)
+        self.assertEqual(anotado, ["Ajuste cambiado por el usuario: disco: ahora también se buscan proyectos en ~/Trabajo"])
+        self.assertIn({"ruta": "~/Trabajo", "existe": True}, json.loads(texto)["carpetas"])
+        self.assertEqual(self.correr("carpeta", "agregar", str(self.casa / "Trabajo"))[2], [])       # dos veces no la repite
+        lista = json.loads(config.read_text())["disco"]["carpetas_proyectos"]
+        self.assertEqual(lista, dk.CONFIG_DISCO["carpetas_proyectos"] + ["~/Trabajo"])
+        for mala in (str(self.casa), str(self.casa.parent), "/", str(fuera), str(self.casa / "Library" / "Cosas"),
+                     str(self.casa / "NoExiste"), "relativa"):
+            codigo, texto, anotado = self.correr("carpeta", "agregar", mala, "--json")
+            self.assertEqual((codigo, anotado), (1, []), mala)
+            self.assertTrue(json.loads(texto)["error"])
+        porque = lambda mala: json.loads(self.correr("carpeta", "agregar", mala, "--json")[1])["error"]
+        self.assertEqual(porque(str(self.casa)), "Elige una carpeta más concreta que tu carpeta personal entera.")
+        self.assertEqual(porque(str(fuera)), "Solo busco proyectos dentro de tu carpeta personal.")
+        self.assertEqual(json.loads(config.read_text())["disco"]["carpetas_proyectos"], lista)
+        self.assertEqual(self.correr("carpeta", "quitar", "~/NoEstaba")[0], 1)
+        self.correr("carpeta", "quitar", "~/Trabajo")
+        self.assertNotIn("disco", json.loads(config.read_text()))     # de vuelta a las de fábrica: no queda nada guardado
+        self.correr("carpeta", "quitar", "~/Developer")             # y el análisis busca donde dice la lista
+        raices = dk.raices_de_proyectos(self.d, dk.ajustes(json.loads(config.read_text())))
+        self.assertNotIn(self.casa / "Developer", raices)
+        self.assertIn(self.casa / "Documents", raices)
+
+    def test_no_arranca_dos_analisis_a_la_vez(self):
+        pid = os.getpid() + 1
+        dk.guardar_json(self.d.ruta_progreso, {"pid": pid, "fase": "Proyectos", "paso": 3, "de": 7, "cuando": time.time()})
+        with patch.object(dk.os, "kill", return_value=None) as comprobar:
+            codigo, texto, _ = self.correr("analizar")
+            self.assertEqual((codigo, texto.strip()), (1, "Ya hay un análisis en marcha."))
+            comprobar.assert_called_once_with(pid, 0)
+        with patch.object(dk.os, "kill", side_effect=ProcessLookupError) as comprobar:
+            self.assertEqual(self.correr("analizar")[0], 0)
+            comprobar.assert_called_once_with(pid, 0)
+
+    def test_palabras(self):
+        self.assertEqual([dk.quieto(n, "tocado", "sin tocar") for n in (0.2, 1.5, 16)], ["tocado hoy", "tocado ayer", "sin tocar hace 16 días"])
+        self.assertEqual([dk.hace(n) for n in (0.2, 1.5, 12, 59, 75, 400, 900)],
+                         ["hoy", "ayer", "hace 12 días", "hace 59 días", "hace 2 meses", "hace 13 meses", "hace 2 años"])
+        self.assertEqual((dk.tam(100), dk.tam(954), dk.tam(1843)), ("105 MB", "1,0 GB", "1,9 GB"))    # como el Finder
+        self.assertEqual(dk.remoto_legible("git@github.com:fulano/app.git"), "github.com/fulano/app")
+        self.assertEqual(dk.remoto_legible("https://x:y@gitlab.com/grupo/sub/app.git"), "gitlab.com/grupo/sub/app")
+        self.assertEqual(dk.remoto_legible("/Users/x/copias/app.git"), "")
+        self.assertTrue(dk.sin_valor("node_modules/") and dk.sin_valor("ios/build/") and dk.sin_valor("App.xcodeproj/xcuserdata/"))
+        self.assertFalse(dk.sin_valor(".env") or dk.sin_valor("datos/local.sqlite"))
+
+
+class DiscoSeguridadGit(CasoDeDisco):
+    def test_cualquier_fallo_al_leer_git_deja_el_proyecto_en_cuidado(self):
+        from unittest.mock import patch
+
+        ruta = self.proyecto()
+        git = self.d.git
+        consultas = [("rev-parse", "--git-dir"), ("status",), ("rev-parse", "--verify"),
+                     ("rev-parse", "--abbrev-ref"), ("for-each-ref",), ("stash",), ("worktree",),
+                     ("rev-list",), ("remote",), ("remote", "get-url"), ("log",), ("rev-parse", "--git-path")]
+        for consulta in consultas:
+            def con_fallo(carpeta, *args, **opciones):
+                if args[:len(consulta)] == consulta:
+                    return 128, ""
+                return git(carpeta, *args, **opciones)
+
+            with self.subTest(consulta=consulta), patch.object(self.d, "git", side_effect=con_fallo):
+                h = self.uno(self.hallazgos(dk.analizar_proyectos, comprobar_en_linea=False), "proyecto")
+                self.assertEqual((h["clase"], h["accion"]), ("cuidado", None))
+                self.assertIn("no pude leer su estado con git", h["consejo"])
+                self.assertTrue(ruta.exists())
+
+    def test_revisa_el_estado_local_despues_de_preguntar_al_remoto(self):
+        from unittest.mock import patch
+
+        for cambio in ("archivo", "rama", "stash", "fecha"):
+            with self.subTest(cambio=cambio), patch.object(time, "time", return_value=time.time()):
+                ruta = self.proyecto(cambio)
+                h = dk.hallazgo("proyecto", str(ruta), cambio, "", 1, "contigo", "", accion="papelera", ruta=ruta)
+                comprobar = dk.comprobar_en_linea
+
+                def mientras_se_comprueba(d, estado):
+                    confirmado = comprobar(d, estado)
+                    self.assertIs(confirmado, True)
+                    if cambio == "fecha":
+                        envejecer(ruta / "codigo.swift", 50)      # sigue siendo viejo, pero ya cambió
+                    else:
+                        if cambio == "rama":
+                            git_de_prueba(ruta, "branch", "respaldo")
+                        else:
+                            (ruta / "codigo.swift").write_text("un cambio sin guardar\n")
+                            if cambio == "stash":
+                                git_de_prueba(ruta, "stash", "-q")
+                        envejecer(ruta, 60)                      # la misma fecha que antes de preguntar
+                    return confirmado
+
+                with patch.object(dk, "comprobar_en_linea", side_effect=mientras_se_comprueba):
+                    r = dk.aplicar(self.d, self.cfg(), {"hallazgos": [h]}, [h["id"]])
+                self.assertEqual(r["lineas"][0]["tipo"], "aviso")
+                self.assertTrue(ruta.exists())
+
+    def test_submodulos_e_indicaciones_de_lfs_pasan_a_cuidado(self):
+        ruta = self.proyecto()
+        (ruta / ".git" / "info" / "exclude").write_text(".gitmodules\n.gitattributes\n")
+        for senal in (".gitmodules", ".git/modules", ".gitattributes"):
+            with self.subTest(senal=senal):
+                marca = ruta / senal
+                if senal == ".git/modules":
+                    marca.mkdir()
+                else:
+                    marca.write_text("*.grande filter=lfs diff=lfs merge=lfs -text\n" if senal == ".gitattributes" else "")
+                envejecer(ruta, 60)
+                h = self.uno(self.hallazgos(dk.analizar_proyectos), "proyecto")
+                if marca.is_dir():
+                    marca.rmdir()
+                else:
+                    marca.unlink()
+                self.assertEqual((h["clase"], h["accion"]), ("cuidado", None))
+                self.assertIn("tiene submódulos o archivos LFS, y no compruebo que estén subidos", h["consejo"])
+
+    def test_los_objetos_lfs_del_principal_protegen_sus_carpetas_de_trabajo(self):
+        principal = self.proyecto()
+        copia = principal.parent / "Copia"
+        git_de_prueba(principal, "worktree", "add", "-q", "-b", "copia", str(copia))
+        (principal / ".git" / "lfs" / "objects").mkdir(parents=True)
+        envejecer(principal, 60)
+        envejecer(copia, 60)
+        por_ruta = {h["ruta"]: h for h in self.hallazgos(dk.analizar_proyectos) if h["tipo"] == "proyecto"}
+        for ruta in (principal, copia):
+            with self.subTest(ruta=ruta.name):
+                h = por_ruta[str(ruta)]
+                self.assertEqual((h["clase"], h["accion"]), ("cuidado", None))
+                self.assertIn("tiene submódulos o archivos LFS, y no compruebo que estén subidos", h["consejo"])
+
+    def test_los_proyectos_recientes_con_submodulos_lfs_o_remoto_local_siguen_en_uso(self):
+        from unittest.mock import patch
+        local = self.proyecto("Local", dias=1)
+        submodulos = self.proyecto("Submodulos", dias=1, remoto=False)
+        (submodulos / ".gitmodules").touch()
+        lfs = self.proyecto("LFS", dias=1, remoto=False)
+        (lfs / ".gitattributes").write_text("*.grande filter=lfs\n")
+        self.d.remotos_son_internet = False
+        por_ruta = {h["ruta"]: h for h in self.hallazgos(dk.analizar_proyectos) if h["tipo"] == "proyecto"}
+        for ruta in (local, submodulos, lfs):
+            with self.subTest(ruta=ruta.name):
+                h = por_ruta[str(ruta)]
+                self.assertEqual((h["clase"], h["accion"]), ("activo", None))
+                self.assertIn("En uso", h["consejo"])
+        with patch.object(self.d, "git", return_value=(128, "")):
+            estado = dk.estado_de_proyecto(self.d, local)
+        clase, consejo = dk.juzgar_proyecto(self.d, self.ajustes(), estado)
+        self.assertEqual(clase, "cuidado")
+        self.assertIn("no pude leer su estado con git", consejo)
+
+    def test_solo_cuentan_los_remotos_con_esquema_o_de_forma_scp(self):
+        ruta = self.proyecto()
+        self.d.remotos_son_internet = False
+        for url in ("respaldo.git", ".git/respaldo.git", "carpeta/copia:vieja", "/copias/respaldo.git",
+                    "file:///copias/finanzas", "FILE:///copias/finanzas", "transporte::dirección"):
+            with self.subTest(url=url):
+                git_de_prueba(ruta, "remote", "set-url", "origin", url)
+                h = self.uno(self.hallazgos(dk.analizar_proyectos, comprobar_en_linea=False), "proyecto")
+                self.assertEqual((h["clase"], h["accion"]), ("cuidado", None))
+                self.assertIn("otra carpeta de esta misma Mac", h["consejo"])
+        for url in ("https://example.com/copia", "git+ssh://equipo/copia", "git@equipo:repos/copia", "equipo:copia"):
+            with self.subTest(url=url):
+                self.assertTrue(self.d.remoto_en_internet(url))
+
+    def test_no_poda_otra_carpeta_de_trabajo_ausente(self):
+        principal = self.proyecto()
+        mover = self.casa / "Developer" / "Mover"
+        ausente = self.raiz / "Disco externo" / "Otro"
+        for ruta in (mover, ausente):
+            git_de_prueba(principal, "worktree", "add", "-q", "-b", ruta.name, str(ruta))
+        ausente.rename(self.raiz / "desconectado")
+        envejecer(principal, 60)          # ahí vive también el índice de la carpeta «Mover»
+        envejecer(mover, 60)
+        h = next(h for h in self.hallazgos(dk.analizar_proyectos) if h["ruta"] == str(mover))
+        r = dk.aplicar(self.d, self.cfg(), {"hallazgos": [h]}, [h["id"]])
+        self.assertEqual(r["lineas"][0]["tipo"], "ok", r)
+        self.assertFalse(mover.exists())
+        self.assertIn(str(ausente), git_de_prueba(principal, "worktree", "list", "--porcelain"))
+
+    def test_una_carpeta_de_trabajo_bloqueada_depende_del_principal_aunque_falte(self):
+        principal = self.proyecto()
+        ausente = self.raiz / "Otra"
+        git_de_prueba(principal, "worktree", "add", "-q", "-b", "otra", str(ausente))
+        git_de_prueba(principal, "worktree", "lock", "--reason", "disco externo", str(ausente))
+        ausente.rename(self.raiz / "desconectado")
+        h = self.uno(self.hallazgos(dk.analizar_proyectos), "proyecto")
+        self.assertEqual((h["clase"], h["accion"]), ("cuidado", None))
+        self.assertIn("1 carpeta de trabajo depende de ella", h["consejo"])
+
+    def test_git_solo_hereda_el_entorno_que_corresponde(self):
+        from unittest.mock import patch
+
+        redirigen = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+                     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES")
+        ajeno = {clave: "otra copia" for clave in redirigen}
+        ajeno.update(GIT_SSH_COMMAND="ssh de prueba", GIT_ASKPASS="lector de prueba", GIT_TRACE="otra señal")
+        with patch.dict(os.environ, ajeno), patch.object(subprocess, "run") as ejecutar:
+            ejecutar.return_value = subprocess.CompletedProcess([], 0, b"", b"")
+            self.d.git(self.raiz, "status")
+            entorno = ejecutar.call_args.kwargs["env"]
+            self.assertTrue(set(redirigen).isdisjoint(entorno))
+            for clave in ("GIT_SSH_COMMAND", "GIT_ASKPASS", "GIT_TRACE"):
+                self.assertEqual(entorno[clave], ajeno[clave])
+            git_de_prueba(self.raiz, "status")
+            self.assertTrue(set(ajeno).isdisjoint(ejecutar.call_args.kwargs["env"]))
+
+    def test_la_consulta_y_la_descarga_del_remoto_usan_ssh_sin_preguntas(self):
+        from unittest.mock import patch
+
+        ruta = self.proyecto()
+        estado = dk.estado_de_proyecto(self.d, ruta)
+        otra = self.raiz / "otra-copia"
+        git_de_prueba(self.raiz, "clone", "-q", estado["url"], str(otra))
+        git_de_prueba(otra, "commit", "-q", "--allow-empty", "-m", "nuevo en el remoto de prueba")
+        git_de_prueba(otra, "push", "-q", "origin", "main")
+
+        # El remoto está en una carpeta temporal. La copia local desconoce su nuevo commit y necesita fetch.
+        with patch.dict(os.environ, {"GIT_SSH_COMMAND": "ssh -o BatchMode=no"}), \
+                patch.object(subprocess, "run", wraps=subprocess.run) as ejecutar:
+            self.assertTrue(dk.comprobar_en_linea(self.d, estado))
+        for orden in ("ls-remote", "fetch"):
+            with self.subTest(orden=orden):
+                comandos = [llamada.kwargs["env"]["GIT_SSH_COMMAND"] for llamada in ejecutar.call_args_list
+                            if orden in llamada.args[0]]
+                self.assertEqual(comandos, ["ssh -o BatchMode=yes -o ConnectTimeout=8"])
+
+
+class DiscoOrdenesDeBorrado(CasoDeDisco):
+    def correr(self, *args):
+        import contextlib
+        import io
+        salida = io.StringIO()
+        with contextlib.redirect_stdout(salida):
+            codigo = dk.principal(args, self.cfg(), d=self.d)
+        return codigo, salida.getvalue()
+
+    def preparar_informe(self):
+        ruta = self.casa / "Library" / "Developer" / "Xcode" / "DerivedData" / "Vieja"
+        ruta.mkdir(parents=True)
+        envejecer(ruta, 80)
+        h = self.uno(self.hallazgos(dk.analizar_xcode), "derived")
+        dk.guardar_json(self.d.ruta_informe, {"cuando": 100.125, "hallazgos": [h]})
+        return ruta
+
+    def test_simular_se_rechaza_antes_de_leer_el_informe_o_borrar(self):
+        from unittest.mock import patch
+        ruta = self.preparar_informe()
+        with patch.object(self.d, "borrar", wraps=self.d.borrar) as borrados, \
+                patch.object(dk, "cargar_json", wraps=dk.cargar_json) as lecturas:
+            codigo, texto = self.correr("aplicar", "seguro", "--simular")
+        self.assertEqual((codigo, lecturas.call_count, borrados.call_count, ruta.exists()), (2, 0, 0, True))
+        self.assertIn("Uso:", texto)
+
+    def test_solo_acepta_los_argumentos_de_cada_orden(self):
+        from unittest.mock import patch
+        casos = (("desconocida",), ("informe", "--simular"), ("informe", "seguro"),
+                 ("analizar", "--todo"), ("analizar", "archivo"), ("analizar", "--analisis", "1"),
+                 ("aplicar", "seguro", "--todo"), ("aplicar", "seguro", "--analisis"),
+                 ("aplicar", "seguro", "--analisis", "--json"), ("aplicar", "seguro", "cache:a"),
+                 ("aplicar", "cualquier-cosa"), ("ajuste", "dias_app", "40", "--simular"))
+        with patch.object(dk, "cargar_json", side_effect=AssertionError("se intentó leer del disco")):
+            for args in casos:
+                with self.subTest(args=args):
+                    codigo, texto = self.correr(*args)
+                    self.assertEqual(codigo, 2)
+                    self.assertIn("Uso:", texto)
+
+    def test_el_si_caducado_o_invalido_conserva_los_archivos_y_el_informe(self):
+        ruta = self.preparar_informe()
+        inicial = self.d.ruta_informe.read_bytes()
+        error = {"lineas": [{"tipo": "error", "texto": "El análisis cambió desde que lo viste. Vuelve a mirarlo antes de borrar."}],
+                 "liberado_mb": 0, "papelera_mb": 0}
+        for valor in ("100.1239", "fecha", "NaN", "inf"):
+            with self.subTest(valor=valor):
+                codigo, texto = self.correr("aplicar", "--analisis", valor, "seguro", "--json")
+                self.assertEqual((codigo, json.loads(texto)), (1, error))
+                self.assertTrue(ruta.is_dir())
+                self.assertEqual(self.d.ruta_informe.read_bytes(), inicial)
+        self.d.ruta_informe.unlink()
+        codigo, texto = self.correr("aplicar", "seguro", "--json", "--analisis", "100.125")
+        self.assertEqual((codigo, json.loads(texto)), (1, error))
+        self.assertFalse(self.d.ruta_informe.exists())
+
+    def test_el_si_admite_una_diferencia_menor_de_un_milisegundo(self):
+        ruta = self.preparar_informe()
+        codigo, texto = self.correr("aplicar", "--json", "derived:Vieja", "--analisis", "100.1259")
+        self.assertEqual((codigo, json.loads(texto)["lineas"][0]["tipo"]), (0, "ok"))
+        self.assertFalse(ruta.exists())
+
+    def test_la_documentacion_del_remoto_incluye_la_consulta_del_historial(self):
+        fuente = Path(dk.__file__).read_text(encoding="utf-8")
+        ajustes = fuente.split("CONFIG_DISCO = {", 1)[1].split('"comprobar_en_linea"', 1)[0]
+        for texto in (dk.__doc__, ajustes):
+            with self.subTest(texto=texto):
+                for dato in ("git ls-remote", "git fetch", "commits", "temporal", "se borra", "siempre"):
+                    self.assertIn(dato, texto)
+
+
+class DiscoRaicesYAjustes(CasoDeDisco):
+    def test_las_raices_anidadas_cuentan_cada_proyecto_y_su_espacio_una_vez(self):
+        base = self.casa / "Developer"
+        equipo = base / "Equipo"
+        uno = self.proyecto("Equipo/Uno", remoto=False)
+        dos = self.proyecto("Equipo/Grupo/Dos", remoto=False)
+        self.d.tamanos.update({str(base): 500, str(equipo): 300})
+        for raices in ([base, equipo], [equipo, base]):
+            with self.subTest(raices=raices):
+                ajustes = self.ajustes(carpetas_proyectos=list(map(str, raices)), profundidad_proyectos=2)
+                area, hallazgos = dk.analizar_proyectos(self.d, ajustes)
+                self.assertCountEqual([h["ruta"] for h in hallazgos if h["tipo"] == "proyecto"], [str(uno), str(dos)])
+                self.assertEqual(area["tam_mb"], 500)
+                self.assertIn("2 carpetas con git", area["detalle"])
+
+    def test_el_informe_no_repite_ids_ni_su_tamano(self):
+        from unittest.mock import patch
+
+        def duplicados(d, a):
+            h = dk.hallazgo("cache", "una", "Caché", "", 100, "sola", "", accion="borrar")
+            return {"clave": "caches", "tam_mb": 100}, [h, h.copy()]
+
+        with patch.object(dk, "FASES", [("Cachés", duplicados)]):
+            informe = dk.analizar(self.d, self.cfg())
+        self.assertEqual([h["id"] for h in informe["hallazgos"]], ["cache:una"])
+        self.assertEqual(informe["sola_mb"], 100)
+
+    def test_no_agrega_carpetas_de_claude_ni_sus_atajos(self):
+        interna = self.casa / ".claude"
+        chats = interna / "projects"
+        chats.mkdir(parents=True)
+        atajo = self.casa / "Atajo"
+        atajo.symlink_to(chats)
+        for ruta in (interna, chats, atajo):
+            with self.subTest(ruta=ruta):
+                self.assertEqual(dk.cambiar_carpeta(self.d, ["agregar", str(ruta)]),
+                                 (False, "Ahí están tus chats y Aligera; no busco proyectos ahí."))
+                self.assertFalse((self.d.carpeta / "config.json").exists())
+
+    def test_un_proyecto_que_contiene_al_motor_se_queda_en_su_sitio(self):
+        from unittest.mock import patch
+        ruta = self.proyecto()
+        motor = ruta / "motor"
+        motor.mkdir()
+        envejecer(ruta, 60)
+        with patch.object(dk, "DIR", motor):
+            with self.subTest(orden="analizar"):
+                self.assertEqual(self.hallazgos(dk.analizar_proyectos), [])
+            with self.subTest(orden="aplicar"):
+                h = dk.hallazgo("proyecto", str(ruta), "Proyecto", "", 1, "contigo", "", accion="papelera", ruta=ruta)
+                resultado = dk.aplicar(self.d, self.cfg(), {"hallazgos": [h]}, [h["id"]])
+                self.assertEqual(resultado["lineas"][0]["texto"], "Proyecto: no se toca.")
+                self.assertTrue(motor.is_dir())
+
+    def test_config_danado_se_conserva_con_cualquier_orden_que_escribe(self):
+        import contextlib, io
+        ruta = self.d.carpeta / "config.json"
+        ruta.parent.mkdir()
+        for contenido in (b'{"incompleto"', b'["esto no es un objeto"]', b'null', b'\xff',
+                          b'{"disco":[]}', b'{"otro":NaN}', b'{"otro":Infinity}'):
+            for orden in (["ajuste", "dias_proyecto", "45"], ["ajuste", "fabrica"],
+                          ["carpeta", "quitar", "~/Developer"]):
+                with self.subTest(contenido=contenido, orden=orden):
+                    ruta.write_bytes(contenido)
+                    anotado, salida = [], io.StringIO()
+                    with contextlib.redirect_stdout(salida):
+                        codigo = dk.principal(orden + ["--json"], self.cfg(), anotado.append, self.d)
+                    self.assertEqual((codigo, anotado, ruta.read_bytes()), (1, [], contenido))
+                    self.assertEqual(json.loads(salida.getvalue())["error"],
+                                     v.mensaje_de_config(v.cargar_config(ruta)["_error_config"]))
+
+    def test_informe_config_y_progreso_usan_temporales_distintos_en_su_carpeta(self):
+        from unittest.mock import patch
+        carpeta = self.d.carpeta
+        carpeta.mkdir()
+        reemplazar, temporales = os.replace, []
+
+        def observar(origen, destino):
+            origen, destino = Path(origen), Path(destino)
+            self.assertEqual(origen.parent, destino.parent)
+            self.assertTrue(origen.name.startswith("." + destino.name + "."), origen.name)
+            self.assertEqual(origen.suffix, ".tmp")       # Git ignora los *.tmp si la escritura se interrumpe
+            temporales.append(origen)
+            reemplazar(origen, destino)
+
+        rutas = [self.d.ruta_informe, carpeta / "config.json", self.d.ruta_progreso]
+        for ruta in rutas:
+            ruta.with_suffix(".tmp").write_text("de otra escritura")
+        with patch.object(os, "replace", observar):
+            for n in (30, 31):
+                dk.guardar_json(self.d.ruta_informe, {"cuando": n})
+                dk.guardar_ajuste(self.d, "dias_proyecto", n)
+                self.d.progreso("Proyectos", n, 50)
+        self.assertEqual(len(set(temporales)), 6)
+        self.assertEqual([ruta.with_suffix(".tmp").read_text() for ruta in rutas], ["de otra escritura"] * 3)
+        self.assertTrue(all(not ruta.exists() for ruta in temporales))
+        self.assertEqual(json.loads(self.d.ruta_informe.read_text())["cuando"], 31)
+        self.assertEqual(json.loads((carpeta / "config.json").read_text())["disco"]["dias_proyecto"], 31)
+        self.assertEqual(json.loads(self.d.ruta_progreso.read_text())["paso"], 31)
+
+
+class DiscoAccionesSeguras(CasoDeDisco):
+    def aplicar(self, h):
+        return dk.aplicar(self.d, self.cfg(), {"hallazgos": [h]}, [h["id"]])
+
+    def test_la_accion_debe_coincidir_con_el_tipo_y_con_la_cache(self):
+        for tipo, relativa, falsa in (
+                ("derived", "Library/Developer/Xcode/DerivedData/X", "papelera"),
+                ("derived", "Library/Developer/Xcode/DerivedData/SinAccion", None),
+                ("soporte", "Library/Developer/Xcode/iOS DeviceSupport/iPad 1", "papelera"),
+                ("sim", "Library/Developer/CoreSimulator/Devices/" + UDID, "borrar"),
+                ("proyecto", "Developer/Algo", "borrar"), ("compilacion", "Developer/Algo/build", "borrar"),
+                ("chats", ".claude/projects/Algo", "borrar"), ("descarga", "Downloads/Algo", "borrar"),
+                ("app", "Applications/Algo.app", "borrar"), ("cache", ".cache", "borrar"),
+                ("cache", ".npm", "papelera"), ("cache", "Library/Caches/Algo", "papelera")):
+            with self.subTest(tipo=tipo, relativa=relativa):
+                ruta = self.casa / relativa
+                ruta.mkdir(parents=True, exist_ok=True)
+                h = dk.hallazgo(tipo, "x", "Ejemplo", "", 10, "contigo", "", accion=falsa, ruta=ruta)
+                r = self.aplicar(h)
+                self.assertEqual(r["lineas"], [{"tipo": "aviso", "texto":
+                    "Ejemplo: El análisis no cuadra con lo que hay; vuelve a analizar."}])
+                self.assertTrue(ruta.is_dir())
+                self.assertEqual((r["liberado_mb"], r["papelera_mb"]), (0, 0))
+
+        cache = self.casa / ".cache"
+        (cache / "modelo").write_text("conservar")
+        self.d.tamanos[str(cache)] = 20.0
+        h = next(h for h in self.hallazgos(dk.analizar_caches) if h["ruta"] == str(cache))
+        r = self.aplicar(h)
+        self.assertEqual((r["lineas"][0]["tipo"], r["liberado_mb"], r["papelera_mb"]), ("ok", 0, 20.0))
+        self.assertEqual((self.casa / ".Trash" / "Cache de herramientas" / "modelo").read_text(), "conservar")
+
+    def test_una_app_que_solo_se_aviso_no_se_mueve_al_cambiar_la_accion(self):
+        ruta = self.casa / "Applications" / "Aligera.app"
+        (ruta / "Contents").mkdir(parents=True)
+        (ruta / "Contents" / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": dk.IDENTIDAD_PROPIA}))
+        h = self.uno(self.hallazgos(dk.analizar_apps, min_app_sin_pistas_mb=0), "app")
+        self.assertIsNone(h["accion"])
+        h["accion"] = "papelera"
+        r = self.aplicar(h)
+        self.assertIn("El análisis no cuadra con lo que hay; vuelve a analizar.", r["lineas"][0]["texto"])
+        self.assertTrue(ruta.is_dir())
+
+    def test_papelera_con_nombre_fecha_y_numeros_ocupados(self):
+        from unittest.mock import patch
+        self.d.ahora = lambda: AHORA
+        ruta = self.casa / "copia"
+        ruta.write_text("original")
+        papelera = self.casa / ".Trash"
+        papelera.mkdir()
+        fechado = "copia " + time.strftime("%Y-%m-%d %H.%M.%S", time.localtime(AHORA))
+        # También fija la fecha de quien consulte el reloj directamente.
+        reloj = patch.object(dk.time, "strftime", return_value=fechado[len("copia "):])
+        reloj.start()
+        self.addCleanup(reloj.stop)
+        for nombre in ("copia", fechado):
+            (papelera / nombre).write_text(nombre)
+        destino = self.d.a_la_papelera(ruta)
+        self.assertEqual((papelera / fechado).read_text(), fechado)
+        self.assertEqual(destino, papelera / (fechado + " 2"))
+        self.assertEqual([(papelera / nombre).read_text() for nombre in ("copia", fechado, fechado + " 2")],
+                         ["copia", fechado, "original"])
+        ruta.write_text("otra")
+        for n in range(3, 100):
+            (papelera / ("%s %d" % (fechado, n))).write_text(str(n))
+        self.assertIsNone(self.d.a_la_papelera(ruta))
+        self.assertEqual((ruta.read_text(), (papelera / (fechado + " 99")).read_text()), ("otra", "99"))
+
+    def test_borrado_incompleto_cuenta_solo_los_bloques_que_desaparecen(self):
+        from unittest.mock import patch
+        ruta = self.casa / ".npm"
+        ruta.mkdir()
+        protegido = ruta / "protegido"
+        protegido.write_text("se queda")
+        otro = ruta / "otro"
+        otro.write_bytes(os.urandom(1024 * 1024))
+        esperado = round(self.d.tam_archivo_mb(otro), 1)
+        self.assertGreater(esperado, 0)
+        h = self.uno(self.hallazgos(dk.analizar_caches), "cache")
+        h["tam_mb"] = 9999.0                   # el tamaño del informe ha quedado anticuado
+        original = os.unlink
+
+        def sin_permiso(archivo, *args, **opciones):
+            if Path(archivo).name == protegido.name:
+                raise PermissionError()
+            return original(archivo, *args, **opciones)
+
+        with patch.object(os, "unlink", sin_permiso):
+            r = self.aplicar(h)
+            self.assertEqual(r["lineas"], [{"tipo": "aviso", "texto":
+                "Caché de npm: Borré una parte; el resto no se pudo borrar (permisos)."}])
+            self.assertEqual((r["liberado_mb"], r["papelera_mb"]), (esperado, 0))
+            self.assertFalse(otro.exists())
+            self.assertEqual(protegido.read_text(), "se queda")
+            # Borrar una entrada vacía también cambia la carpeta aunque no libere bloques.
+            (ruta / "vacio").touch()
+            self.assertIn("Borré una parte", self.aplicar(h)["lineas"][0]["texto"])
+            intacto = self.aplicar(h)
+            self.assertIn("no pude completar el borrado", intacto["lineas"][0]["texto"])
+            self.assertEqual(intacto["liberado_mb"], 0)
+        self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "ok")
+        self.assertFalse(ruta.exists())
+
+    def test_cocoapods_solo_ofrece_y_borra_los_indices_publicos(self):
+        base = self.casa / ".cocoapods" / "repos"
+        for nombre in ("trunk", "master", "equipo"):
+            (base / nombre).mkdir(parents=True)
+            (base / nombre / "spec").write_text(nombre)
+        hs = self.hallazgos(dk.analizar_caches)
+        self.assertEqual({h["ruta"] for h in hs}, {str(base / "trunk"), str(base / "master")})
+        for h in hs:
+            self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "ok")
+        for ruta in (base, base / "equipo"):
+            antiguo = dict(hs[0], ruta=str(ruta))
+            self.assertEqual(self.aplicar(antiguo)["lineas"][0]["tipo"], "aviso")
+        self.assertEqual((base / "equipo" / "spec").read_text(), "equipo")
+
+    def test_descarga_abierta_o_cambiada_desde_el_analisis(self):
+        ruta = self.casa / "Downloads" / "notas.pdf"
+        ruta.parent.mkdir()
+        for cambio in ("uso", "fecha", "inodo", "tamaño", "informe antiguo"):
+            with self.subTest(cambio=cambio):
+                ruta.write_text("notas")
+                envejecer(ruta, 120)
+                self.d.usos.clear()
+                h = self.uno(self.hallazgos(dk.analizar_descargas), "descarga")
+                if cambio == "uso":
+                    self.d.usos[str(ruta)] = self.d.ahora()
+                elif cambio == "fecha":
+                    os.utime(ruta)
+                elif cambio == "inodo":
+                    otro = self.casa / "otro"
+                    otro.write_text("otras")
+                    envejecer(otro, 120)
+                    os.replace(otro, ruta)
+                elif cambio == "tamaño":
+                    ruta.write_text("añadí una página")
+                    envejecer(ruta, 120)
+                else:
+                    h["extra"] = {}
+                r = self.aplicar(h)
+                self.assertEqual(r["lineas"][0]["tipo"], "aviso")
+                self.assertIn("se abrió o cambió después del análisis; vuelve a analizar", r["lineas"][0]["texto"])
+                self.assertTrue(ruta.exists())
+
+    def test_cache_sustituida_por_archivo_o_enlace(self):
+        ruta = self.casa / ".npm"
+        ruta.mkdir()
+        h = self.uno(self.hallazgos(dk.analizar_caches), "cache")
+        ruta.rmdir()
+        ruta.write_text("guardar")
+        self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "aviso")
+        self.assertEqual(ruta.read_text(), "guardar")
+        destino = self.casa / "apuntes"
+        ruta.rename(destino)
+        ruta.symlink_to(destino)
+        self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "aviso")
+        self.assertTrue(ruta.is_symlink())
+        self.assertEqual(destino.read_text(), "guardar")
+
+    def test_descarga_en_carpeta_cuyo_contenido_crecio(self):
+        ruta = self.casa / "Downloads" / "paquete"
+        (ruta / "subcarpeta").mkdir(parents=True)
+        archivo = ruta / "subcarpeta" / "notas"
+        archivo.write_text("abc")
+        envejecer(ruta, 120)
+        h = self.uno(self.hallazgos(dk.analizar_descargas), "descarga")
+        archivo.write_text("abcd")     # mismo inodo y tamaño de la carpeta e iguales bloques en disco
+        self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "aviso")
+        self.assertEqual(archivo.read_text(), "abcd")
+
+    def test_compilacion_huerfana_recupera_su_proyecto_o_vuelve_a_usarse(self):
+        from datetime import datetime, timezone
+        ruta = self.casa / "Library/Developer/Xcode/DerivedData/Proyecto"
+        ruta.mkdir(parents=True)
+        proyecto = self.casa / "Developer/Proyecto"
+        info = {"WorkspacePath": str(proyecto)}
+        (ruta / "info.plist").write_bytes(plistlib.dumps(info))
+        envejecer(ruta, 3)
+        h = self.uno(self.hallazgos(dk.analizar_xcode), "derived")
+        self.assertEqual(h["clase"], "sola")
+        proyecto.mkdir()
+        self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "aviso")
+        proyecto.rmdir()
+        info["LastAccessedDate"] = datetime.now(timezone.utc).replace(tzinfo=None)
+        (ruta / "info.plist").write_bytes(plistlib.dumps(info))
+        envejecer(ruta, 3)
+        self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "aviso")
+        del info["LastAccessedDate"]
+        (ruta / "info.plist").write_bytes(plistlib.dumps(info))
+        envejecer(ruta, 3)
+        self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "ok")
+
+    def test_soporte_solo_sigue_seguro_si_esta_viejo_y_hay_version_superior(self):
+        base = self.casa / "Library/Developer/Xcode/iOS DeviceSupport"
+        vieja, nueva = base / "iPad 17.1", base / "iPad 17.2"
+        for ruta in (vieja, nueva, base / "iPhone 19.0", base / "iPad 17.1 (otra)"):
+            ruta.mkdir(parents=True)
+            envejecer(ruta, 90)
+        h = next(h for h in self.hallazgos(dk.analizar_xcode) if h["ruta"] == str(vieja))
+        self.assertEqual(h["clase"], "sola")
+        os.utime(vieja)
+        self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "aviso")
+        envejecer(vieja, 90)
+        nueva.rmdir()
+        self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "aviso")
+        self.assertTrue(vieja.exists())
+        nueva.mkdir()
+        self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "ok")
+
+    def test_un_archivo_que_reemplaza_una_carpeta_de_xcode_no_se_borra(self):
+        base = self.casa / "Library/Developer/Xcode"
+        for tipo, relativa in (("derived", "DerivedData/X"), ("soporte", "iOS DeviceSupport/iPad 17")):
+            with self.subTest(tipo=tipo):
+                ruta = base / relativa
+                ruta.parent.mkdir(parents=True)
+                ruta.write_text("se queda")
+                envejecer(ruta, 90)
+                h = dk.hallazgo(tipo, "x", "Ejemplo", "", 0, "contigo", "", accion="borrar", ruta=ruta)
+                self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "aviso")
+                self.assertEqual(ruta.read_text(), "se queda")
+
+    def test_simulador_apagado_se_conserva_durante_una_compilacion(self):
+        ruta = self.casa / "Library/Developer/CoreSimulator/Devices" / UDID
+        ruta.mkdir(parents=True)
+        (ruta / "device.plist").write_bytes(plistlib.dumps({"state": 1, "name": "iPad"}))
+        envejecer(ruta, 120)
+        h = self.uno(self.hallazgos(dk.analizar_simuladores), "sim")
+        self.d.compilando = True
+        self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "aviso")
+        self.assertEqual(self.d.simuladores_borrados, [])
+        self.d.compilando = False
+        self.assertEqual(self.aplicar(h)["lineas"][0]["tipo"], "ok")
+        self.assertEqual(self.d.simuladores_borrados, [UDID])
+
+
+class PrivacidadDelRepositorio(unittest.TestCase):
+    @unittest.skipUnless((Path(__file__).resolve().parent / ".git").exists(), "requiere la copia de desarrollo")
+    def test_git_ignora_la_clave_la_compilacion_y_los_temporales(self):
+        with tempfile.TemporaryDirectory() as carpeta:
+            git_de_prueba(carpeta, "init", "-q")
+            shutil.copyfile(Path(__file__).with_name(".gitignore"), Path(carpeta) / ".gitignore")
+            nombres = [".clave-abcdef", ".build/Aligera", ".disco.json.abc.tmp", ".config.json.abc.tmp",
+                       "config.json.abc.tmp", "estado.json.abc.tmp", ".disco-progreso.json.abc.tmp"]
+            ignorados = git_de_prueba(carpeta, "-c", "core.excludesFile=" + os.devnull, "check-ignore", *nombres)
+            self.assertCountEqual(ignorados.splitlines(), nombres)
+
+
+class AppDeLaBarra(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        icono = Path(__file__).resolve().parent / "icono"
+        fuentes = [icono / n for n in ("main.swift", "disco.swift", "pruebas.swift")]
+        for fuente in fuentes:
+            if not fuente.is_file():
+                raise unittest.SkipTest("falta icono/%s para compilar la app" % fuente.name)
+        try:
+            subprocess.run(["/usr/bin/xcrun", "--find", "swiftc"], check=True, capture_output=True)
+        except (OSError, subprocess.CalledProcessError):
+            raise unittest.SkipTest("no se encuentra el compilador de Swift (swiftc)")
+
+        temporal = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temporal.cleanup)
+        raiz = Path(temporal.name)
+        cls.binario = raiz / "AligeraDePrueba"
+        subprocess.run(["/usr/bin/xcrun", "swiftc", "-D", "PRUEBAS", "-module-cache-path", str(raiz / "modulos"),
+                        "-target", os.uname().machine + "-apple-macos14.0", "-o", str(cls.binario),
+                        *map(str, fuentes)],
+                       check=True)
+
+    def setUp(self):
+        temporal = tempfile.TemporaryDirectory()
+        self.addCleanup(temporal.cleanup)
+        self.casa = Path(temporal.name)
+        self.motor = self.casa / "motor"
+        python = self.motor / "venv/bin/python"
+        python.parent.mkdir(parents=True)
+        python.symlink_to(sys.executable)
+        # El modelo llama a este doble. No se abre la app ni se consulta el servicio de macOS.
+        (self.motor / "vigilante.py").write_text(
+            'import json, os, sys\n'
+            'if sys.argv[1] == "panel":\n'
+            '    print(json.dumps(dict(total_gb=16, credencial=False, consulta=False, cierre=True,\n'
+            '                          avisos=True, ocupan=[], hechos=[])))\n'
+            '    sys.exit(0)\n'
+            'if sys.argv[1] == "interruptor" and os.environ["CASO"] == "guardado":\n'
+            '    sys.exit(0)\n'
+            'if sys.argv[1] == "disco":\n'
+            '    print(json.dumps({"error": "Mensaje del motor"}))\n'
+            'else:\n'
+            '    print("Mensaje del motor")\n'
+            'sys.exit(1)\n')
+
+    def ejecutar_modelo(self, caso, hogar_fijo=None):
+        entorno = dict(os.environ, HOME=str(self.casa), CASO=caso)
+        if hogar_fijo is None:
+            entorno.pop("CFFIXED_USER_HOME", None)
+        else:
+            entorno["CFFIXED_USER_HOME"] = str(hogar_fijo)
+        r = subprocess.run([str(self.binario), "--carpeta", str(self.motor), "--guion", "de-prueba", caso],
+                           env=entorno, capture_output=True, text=True, timeout=15)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def test_guion_usa_la_casa_indicada_o_hereda_la_del_proceso(self):
+        fijo = self.casa / "otra"
+        fijo.mkdir()
+        for indicado, esperado in ((None, self.casa), (fijo, fijo), (self.casa / "ausente", self.casa)):
+            with self.subTest(indicado=indicado):
+                self.assertEqual(self.ejecutar_modelo("hogar", indicado), str(esperado))
+
+    def test_interruptor_inmediato_bloqueo_y_respuesta_del_motor(self):
+        for caso in ("interruptor", "guardado", "disco"):
+            with self.subTest(caso=caso):
+                self.ejecutar_modelo(caso, self.casa)
+
+    def test_recargar_el_panel_quita_el_aviso_tras_reparar_los_ajustes(self):
+        self.ejecutar_modelo("recarga", self.casa)
+
+
+class PreparacionDeLaApp(unittest.TestCase):
+    def test_salta_si_falta_una_fuente_o_el_compilador(self):
+        class Copia(AppDeLaBarra):
+            pass
+
+        self.addCleanup(Copia.doClassCleanups)
+        with tempfile.TemporaryDirectory() as temporal, \
+                patch.object(sys.modules[__name__], "__file__", str(Path(temporal) / "pruebas.py")), \
+                patch.object(subprocess, "run") as ejecutar:
+            icono = Path(temporal) / "icono"
+            with self.assertRaisesRegex(unittest.SkipTest, "main.swift"):
+                Copia.setUpClass()
+            icono.mkdir()
+            fuentes = [icono / n for n in ("main.swift", "disco.swift", "pruebas.swift")]
+            for fuente in fuentes:
+                fuente.touch()
+            for fuente in fuentes:
+                with self.subTest(falta=fuente.name):
+                    fuente.unlink()
+                    with self.assertRaisesRegex(unittest.SkipTest, fuente.name):
+                        Copia.setUpClass()
+                    fuente.touch()
+            ejecutar.assert_not_called()
+
+            buscar = ["/usr/bin/xcrun", "--find", "swiftc"]
+            for fallo in (FileNotFoundError(), subprocess.CalledProcessError(1, buscar)):
+                with self.subTest(fallo=fallo):
+                    ejecutar.side_effect = fallo
+                    with self.assertRaisesRegex(unittest.SkipTest, "swiftc"):
+                        Copia.setUpClass()
+                    self.assertEqual(ejecutar.call_args.args[0], buscar)
+            # Encontrado el compilador, un fallo en las fuentes sí debe fallar la prueba.
+            ejecutar.side_effect = [subprocess.CompletedProcess(buscar, 0),
+                                    subprocess.CalledProcessError(1, "swiftc")]
+            with self.assertRaises(subprocess.CalledProcessError):
+                Copia.setUpClass()
 
 
 if __name__ == "__main__":
