@@ -26,6 +26,27 @@ func probarModelo() {
     }
     let m = Modelo(servicio: { false })
     switch caso {
+    case "emulador":
+        let viejo = #"{"total_gb":16,"credencial":false,"consulta":true,"cierre":true,"avisos":true,"ocupan":[{"nombre":"Android","mb":1200,"nota":"encendido","pct":8}],"hechos":[]}"#
+        let nuevo = #"{"total_gb":16,"credencial":false,"consulta":true,"cierre":true,"avisos":true,"emulador":false,"ocupan":[{"nombre":"Android","mb":1200,"nota":"en uso","pct":8,"cerrar":"42 lunes a las 14"}],"hechos":[]}"#
+        guard let anterior = try? JSONDecoder().decode(DatosPanel.self, from: Data(viejo.utf8)),
+              let actual = try? JSONDecoder().decode(DatosPanel.self, from: Data(nuevo.utf8)),
+              let fila = actual.ocupan.first, let identidad = fila.cerrar else {
+            comprobar(false, "No se pudieron leer las dos versiones del panel.")
+            return
+        }
+        comprobar(anterior.emulador == nil && anterior.ocupan.first?.cerrar == nil,
+                  "Un motor antiguo apareció con controles de cierre.")
+        comprobar(identidad == "42 lunes a las 14" && fila.id == identidad,
+                  "La fila debe conservar la identidad que pasó el motor.")
+        m.mostrarPanel(actual)
+        comprobar(!m.emulador, "El interruptor debe reflejar la regla apagada del motor.")
+        m.cerrarEmulador(identidad)
+        comprobar(m.trabajando != nil, "El cierre debe bloquear los botones al momento.")
+        esperar { m.trabajando == nil }
+        comprobar(m.resultado?.lineas.first?.texto == "Se cerró el emulador de prueba.",
+                  "El resultado del cierre debe llegar a la tarjeta de revisión.")
+        esperar { m.datos?.ocupan.isEmpty == true }
     case "interruptor", "guardado":
         m.cambiar("claude", false)
         comprobar(!m.consulta && m.guardandoInterruptor, "El interruptor debe moverse y bloquearse al pulsarlo.")

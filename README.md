@@ -10,13 +10,29 @@ Un vigilante para macOS que libera memoria de lo que ya no se usa. Tiene reglas 
 
 macOS ejecuta `vigilante.py tick` cada minuto, con el panel abierto o cerrado.
 
-1. **Sin presión de memoria** anota qué app está al frente, para saber cuánto lleva cada una sin usarse, y cuándo se usó cada simulador de iOS. **Apaga los simuladores que llevan 30 minutos sin uso**: sin pruebas, casi sin actividad y sin mirarlos en el Simulador. Se puede apagar en «Más detalle → Automático».
+1. **Sin presión de memoria** anota qué app está al frente, para saber cuánto lleva cada una sin usarse, y cuándo se usó cada simulador de iOS. **Apaga los simuladores que llevan 30 minutos sin uso**: sin pruebas, casi sin actividad y sin mirarlos en el Simulador. Los emuladores de Android se cierran tras **60 minutos observados sin uso**. Ambas reglas se pueden apagar en «Más detalle → Automático».
 2. **Con presión, reglas fijas:**
    - detiene los ayudantes de Gradle y Kotlin sin compilación reciente;
-   - apaga los simuladores de iOS sin pruebas recientes y casi sin actividad.
+   - apaga los simuladores de iOS sin pruebas recientes y casi sin actividad;
+   - cierra cada emulador de Android que lleve **30 minutos observados sin uso**. «Liberar ahora» usa también este límite, salvo durante una pausa.
 3. **Si sigue la presión, consulta a Claude:** le manda la lista de lo que más ocupa y Claude decide para cada cosa: cerrar, avisar o dejar. Como mucho una consulta cada 30 minutos (120 si no hubo nada que hacer).
 
 Aparte de la memoria, **limpia el disco de los simuladores apagados**. El sistema de cada simulador de iOS acumula fondos de pantalla (`PRBPosterExtensionDataStore`) y registros (`diagnostics`) que pueden sumar decenas de GB, y que él mismo vuelve a crear al encender. Cada 6 horas Aligera mide esas dos carpetas en los simuladores que llevan 30 minutos o más apagados y las borra donde pasan de 1 GB. Las apps instaladas y sus datos quedan igual. Se puede apagar en «Más detalle → Automático».
+
+### Emuladores de Android
+
+El panel muestra una fila por emulador con el nombre del dispositivo virtual y su actividad. Si Android dejó de responder, también lo indica. Abre «Más detalle» para ver cuándo se cerrará. Para cerrarlo tú, pulsa «Cerrar» en su fila y confirma en el panel. Se puede perder lo que estuviera haciendo dentro del emulador. Claude y tus proyectos siguen abiertos. El cierre manual también funciona durante una pausa o con los ajustes dañados.
+
+Cada minuto Aligera observa los toques y teclas dentro de Android, los bytes que pasan por su conexión ADB y la CPU media del emulador. Un Android en reposo no mueve ni un byte por ADB; una captura o una instalación sí, y Aligera descuenta los de su propia consulta. Hay dos clases de señales:
+
+- **Firmes**, que ponen a cero el tiempo sin uso: verlo por primera vez, un toque o una tecla dentro de Android, y tener delante su ventana o Android Studio con alguien usando la Mac.
+- **Débiles**, que pueden venir de algo que quedó abierto: el tráfico de ADB, un cliente de ADB o de Gradle, y una CPU media superior al 40 % de un núcleo (un Android quieto suele consumir entre el 10 y el 20 %). Protegen hasta tres horas después de la última señal firme. Un trabajo más largo sin ningún toque deja de protegerlo.
+
+Si Android dejó de responder, ni su ventana ni las órdenes atascadas ni la CPU lo protegen. Los intervalos de más de cinco minutos entre muestras, por ejemplo durante el reposo de la Mac, quedan fuera del tiempo sin uso. Aligera consulta el servidor ADB local solo si ya está en marcha, en el puerto 5037. Para otro puerto, añade `ANDROID_ADB_SERVER_PORT` en `EnvironmentVariables` de `~/Library/LaunchAgents/local.vigilante-ram.plist` y reinicia el servicio: exportarla en la terminal no basta. Si el servidor no está disponible, sigue usando las otras señales. Si no puede saber en qué puerto está el emulador, no lo cierra solo; queda el botón «Cerrar».
+
+El panel indica «no responde» cuando ADB informa que el dispositivo está desconectado (`device offline`) o se agota el plazo de cinco segundos con la conexión ya establecida. Si el servidor desconoce el dispositivo o pide autorización, el estado de Android queda sin determinar. Los simulacros de «Ver antes», `estado` y `revisar` consultan la última muestra guardada. Puedes repetirlos mientras esperas memoria sin generar actividad dentro de Android.
+
+En «Automático», «Cerrar emuladores de Android sin uso» controla la regla. En `config.json`, `reglas.emulador` activa el seguimiento y el cierre, y `emulador_sin_presion` permite cerrar también cuando sobra memoria. El umbral de CPU se ajusta con `emulador_max_cpu` (40 % de un núcleo) y el límite de las señales débiles con `emulador_horas_sin_toques` (3 horas). Los tiempos de cierre se ajustan con `emulador_min_minutos` (30) y `emulador_minutos_sin_uso` (60). Antes de cerrar, Aligera comprueba de nuevo el uso y la identidad. Primero pide al emulador que salga y espera hasta 30 segundos para que pueda guardar su instantánea. Si sigue vivo, envía SIGTERM y espera 10 segundos. Por último envía SIGKILL y espera 5 segundos. Si sobrevive, Aligera deja el motivo en el registro y espera 30 minutos antes de volver a intentarlo.
 
 ### Análisis del disco
 
@@ -57,7 +73,7 @@ Mandan sobre lo que diga Claude:
 - Si `config.json` tiene un error, el panel te avisa. Aligera conserva el archivo sin sobrescribirlo y suspende todas las acciones automáticas, incluidas las consultas a Claude, hasta que lo arregles.
 - Nunca toca las apps de `nunca_tocar` (Claude, Finder, Terminal, Energiza, Monitor de Actividad, Ajustes del Sistema).
 - Solo cierra apps con ventana que llevan 30 minutos o más sin usarse, y con el cierre normal de macOS: una app con cambios sin guardar pregunta antes.
-- De Xcode, Android Studio, el Simulador y los procesos de fondo (por ejemplo, el emulador de Android) solo avisa.
+- Claude solo puede avisar sobre Xcode, Android Studio, el Simulador y los procesos de fondo. El cierre automático del emulador de Android depende de la regla local de Aligera.
 - No toca un simulador mientras tenga pruebas, ni justo después; si unas pruebas no dicen en qué simulador corren, no toca ninguno. Tampoco detiene los ayudantes de Gradle durante una compilación ni justo después.
 - La limpieza de disco solo entra en simuladores apagados, nunca en uno encendido ni en uno que Xcode esté por encender, y vuelve a comprobarlo justo antes de borrar. Solo borra esas dos carpetas: no sigue enlaces ni sale de la carpeta del simulador.
 - El análisis del disco no borra nada. Si el análisis cambió desde que lo viste, Aligera cancela el borrado. También vuelve a comprobar cada cosa justo antes de borrarla. Si ha cambiado, la deja donde está.
@@ -112,13 +128,14 @@ Para armar el .dmg: `icono/hacer-dmg.sh` (deja `dist/Aligera-<versión>.dmg`). L
 
 ## Usar
 
-Desde Aligera: «Liberar ahora», «Ver antes» (simulacro), «Pausar», la tarjeta «Disco» («Analizar», «Limpiar lo seguro» y un botón por cada recomendación) y su ventana «Disco» (listas, borrado con confirmación, historial y ajustes), los interruptores de «Automático» (apagar simuladores sin uso y limpiar su disco), los de Claude y el cuadro de la clave.
+Desde Aligera: «Liberar ahora», «Ver antes» (simulacro), «Pausar», la tarjeta «Disco» («Analizar», «Limpiar lo seguro» y un botón por cada recomendación) y su ventana «Disco» (listas, borrado con confirmación, historial y ajustes), los interruptores de «Automático» (cerrar emuladores de Android sin uso, apagar simuladores de iOS sin uso y limpiar su disco), los de Claude y el cuadro de la clave.
 
 Desde la terminal:
 
 | Orden | Qué hace |
 |---|---|
 | `vigilante-ram estado` | Memoria actual y si el servicio corre |
+| `vigilante-ram cerrar emulador [--id <identidad>] [--json]` | Cierra el emulador indicado. Sin identidad cierra el único abierto o, si hay varios, muestra sus nombres e identidades para elegir |
 | `vigilante-ram revisar` | Simulacro: qué cerraría ahora, sin cerrar nada |
 | `vigilante-ram revisar --consultar` | Simulacro que además pregunta a Claude |
 | `vigilante-ram disco --simular` | Simulacro: qué simuladores apagados limpiaría y cuánto disco liberaría |
@@ -132,7 +149,7 @@ Desde la terminal:
 | `vigilante-ram disco carpeta agregar\|quitar <carpeta>` | Agrega o quita una carpeta donde buscar proyectos |
 | `vigilante-ram pausar [min]` / `reanudar` | Pausa (120 minutos si no se dice) |
 | `vigilante-ram registro [líneas]` | Lo último que hizo |
-| `vigilante-ram interruptor claude\|cierre\|avisos\|simuladores\|disco [si\|no]` | Ver o cambiar: consultar a Claude, dejarle cerrar apps, notificaciones, apagar simuladores sin uso aunque sobre memoria, limpiar el disco de los simuladores apagados |
+| `vigilante-ram interruptor claude\|cierre\|avisos\|simuladores\|emulador\|disco [si\|no]` | Ver o cambiar: consultar a Claude, dejarle cerrar apps, notificaciones, apagar simuladores sin uso aunque sobre memoria, cerrar emuladores de Android sin uso, limpiar el disco de los simuladores apagados |
 | `vigilante-ram ajustes` | Abre `config.json` (umbrales, apps protegidas, modelo) |
 | `vigilante-ram iniciar` / `parar` | Enciende o apaga el servicio |
 | `vigilante-ram icono abrir\|quitar` | La app de la barra de menús |

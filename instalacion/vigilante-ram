@@ -18,7 +18,7 @@ servicio() {
 case "${1:-estado}" in
   estado)   servicio; exec "$PY" "$DIR/vigilante.py" estado ;;
   revisar)  exec "$PY" "$DIR/vigilante.py" "$@" ;;
-  pausar|reanudar|tick|interruptor|anotar|disco) exec "$PY" "$DIR/vigilante.py" "$@" ;;
+  pausar|reanudar|tick|interruptor|anotar|disco|cerrar) exec "$PY" "$DIR/vigilante.py" "$@" ;;
   icono)
     ICONO="local.vigilante-ram-icono"
     case "${2:-abrir}" in
@@ -48,13 +48,14 @@ Uso: vigilante-ram [orden]
   disco ajuste <clave> <valor>   cambiar un ajuste (usa «fabrica» como valor para restablecerlo)
   disco ajuste fabrica           restablecer todos los ajustes del disco
   disco carpeta agregar|quitar <carpeta>   dónde se buscan proyectos
+  cerrar emulador [--id <identidad>] [--json]   cerrar uno de los emuladores de Android abiertos
   pausar [minutos]     no hacer nada durante ese tiempo (120 si no se dice)
   reanudar             quitar la pausa
   registro [líneas]    lo último que hizo
   ajustes              abrir los ajustes (umbrales, apps protegidas, modelo)
   iniciar | parar      encender o apagar el servicio
-  interruptor claude|cierre|avisos|simuladores|disco [si|no]   ver o cambiar: consultar a Claude, dejarle cerrar
-                       apps, notificaciones, apagar simuladores sin uso aunque sobre memoria, limpiar el disco
+  interruptor claude|cierre|avisos|simuladores|emulador|disco [si|no]   ver o cambiar: consultar a Claude, dejarle cerrar
+                       apps, notificaciones, apagar simuladores sin uso aunque sobre memoria, cerrar emuladores sin uso, limpiar el disco
                        de los simuladores apagados
   icono abrir|quitar   el icono de la barra de menús
   pruebas              correr las pruebas del programa
