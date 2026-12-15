@@ -89,6 +89,29 @@ MEM_BIEN = {"nivel_presion": 1, "libre_pct": 60, "swap_mb": 0.0}
 MEM_MAL = {"nivel_presion": 2, "libre_pct": 12, "swap_mb": 3000.0}
 
 
+# Ninguna prueba puede salir a internet (gastaría la clave real de quien la corre). El código
+# trata los fallos de red, así que el intento se anota y hace fallar toda la colección.
+SALIDAS_A_INTERNET = []
+buscar_direccion = socket.getaddrinfo
+
+
+def solo_en_esta_mac(host, *args, **opciones):
+    if host in (None, "", "localhost", "127.0.0.1", "::1"):
+        return buscar_direccion(host, *args, **opciones)
+    SALIDAS_A_INTERNET.append(host)
+    raise OSError("las pruebas no salen a internet")
+
+
+def setUpModule():
+    socket.getaddrinfo = solo_en_esta_mac
+
+
+def tearDownModule():
+    socket.getaddrinfo = buscar_direccion
+    if SALIDAS_A_INTERNET:
+        raise AssertionError("Alguna prueba intentó salir a internet: %s" % sorted(set(map(str, SALIDAS_A_INTERNET))))
+
+
 class SistemaFalso:
     def __init__(self, memorias, procesos=None, apps=None, sims=None, apagados=None):
         self.memorias = list(memorias)
@@ -1822,9 +1845,16 @@ class OrdenDelEmulador(unittest.TestCase):
         self.sis.total_gb = lambda: 16
         cambios = patch.multiple(v, Sistema=lambda: self.sis, RUTA_ESTADO=base / "estado.json",
                                  RUTA_CONFIG=base / "config.json", RUTA_PAUSA=base / "pausa.json",
-                                 RUTA_LOG=base / "registro", hay_credencial=lambda: False)
+                                 RUTA_LOG=base / "registro", RUTA_CLAVE=base / "clave", hay_credencial=lambda: False)
         cambios.start()
         self.addCleanup(cambios.stop)
+        # Sin la clave ni la API de verdad: «liberar» consulta a Claude con un cliente de mentira.
+        sdk = SimpleNamespace(Anthropic=lambda **opciones: ClienteFalso())
+        for entorno in (patch.dict(sys.modules, {"anthropic": sdk}), patch.dict(os.environ)):
+            entorno.start()
+            self.addCleanup(entorno.stop)
+        for nombre in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
+            os.environ.pop(nombre, None)
 
     def orden(self, *args):
         salida = StringIO()
