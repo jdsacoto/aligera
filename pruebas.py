@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
-"""Pruebas del vigilante de RAM. No tocan la Mac ni la API: usan dobles.
+"""Pruebas del vigilante de RAM con dobles del sistema y de la API.
+Para comprobar libproc se leen el proceso de pruebas y sus propios hijos en macOS.
 (Las de «DiscoDeVerdad» y las del análisis del disco borran archivos de verdad, pero solo en una carpeta temporal.)
 
 Correr con:  ~/.claude/vigilante-ram/venv/bin/python ~/.claude/vigilante-ram/pruebas.py
 """
 
 import copy
+import ctypes
 import json
 import os
 import plistlib
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -46,9 +51,10 @@ def setUpModule():
     # La limpieza relee la pausa antes de cada borrado, incluso en los simuladores de prueba.
     temporal = tempfile.TemporaryDirectory()
     unittest.addModuleCleanup(temporal.cleanup)
-    pausa = patch.object(v, "RUTA_PAUSA", Path(temporal.name) / "pausa.json")
-    pausa.start()
-    unittest.addModuleCleanup(pausa.stop)
+    ajustes = patch.multiple(v, RUTA_PAUSA=Path(temporal.name) / "pausa.json",
+                              RUTA_CONFIG=Path(temporal.name) / "config.json")
+    ajustes.start()
+    unittest.addModuleCleanup(ajustes.stop)
 
 
 def proc(pid, comando, mem=0.0, cpu=0.0, minutos=120.0, ppid=0, ejecutable=None):
@@ -93,6 +99,11 @@ class SistemaFalso:
         self.mediciones_de_disco = 0      # cuántas veces se midió el disco de los simuladores
         self.limpieza_libera = None       # MB que «libera» limpiar_simulador; None: toda la basura
         self.actividad = {"pruebas_ios": False, "gradle": False}
+        self.sondeos = {}
+        self.huellas = {}
+        self.ausente_min = 3
+        self.sin_puerto = set()  # pids cuyo puerto tiene otro emulador
+        self.rutas = {}  # rutas del núcleo cuando el ps ligero solo trae el título
 
     def actividad_de_desarrollo(self):
         return self.actividad
@@ -106,9 +117,42 @@ class SistemaFalso:
     def memoria(self):
         return self.memorias.pop(0) if len(self.memorias) > 1 else self.memorias[0]
 
-    def procesos(self):
+    def procesos(self, con_cpu=True):
         self.llamadas.append(("procesos",))
         return self._procesos
+
+    def ruta_de_proceso(self, pid):
+        return self.rutas.get(pid, self._procesos.get(pid, {}).get("ejecutable", ""))
+
+    def identidad_emulador(self, pid):
+        ruta = self.ruta_de_proceso(pid)
+        if (pid in self._procesos and os.path.basename(ruta).startswith("qemu-system-")
+                and os.path.isabs(ruta) and v.es_emulador_android(ruta, "")):
+            return self._procesos[pid].get("inicio", "1700000000-123456"), ruta
+
+    def segundos_cpu_emulador(self, pid):
+        return self._procesos.get(pid, {}).get("segundos_cpu", 0)
+
+    def puerto_emulador(self, pid, comando):
+        return v.puerto_de_opciones(comando) or self._procesos[pid].get("puerto")
+
+    def sondear_emulador(self, puerto):
+        self.llamadas.append(("sondear_emulador", puerto))
+        if puerto is None:
+            return None, None
+        return self.sondeos.get(puerto, (True, 1000, 1000))[:2]
+
+    def huella_mb(self, pid):
+        return self.huellas.get(pid)
+
+    def trafico_emulador(self, pid, puerto):
+        """El tercer valor de `sondeos`: bytes de la conexión de siempre, o {conexión: bytes}."""
+        bytes_ = self.sondeos.get(puerto, (True, 1000, 1000))[2]
+        if puerto is None:
+            return None
+        if pid in self.sin_puerto:
+            return False, {}
+        return True, bytes_ if isinstance(bytes_, dict) else {} if bytes_ is None else {"50000": bytes_}
 
     def procesos_ligeros(self):
         return self._procesos
@@ -120,7 +164,7 @@ class SistemaFalso:
         return self._sims
 
     def inactividad_min(self):
-        return 3
+        return self.ausente_min
 
     def terminar_pid(self, pid):
         self.llamadas.append(("terminar_pid", pid))
@@ -128,6 +172,10 @@ class SistemaFalso:
 
     def cerrar_app(self, pid):
         self.llamadas.append(("cerrar_app", pid))
+        return self.cierre_funciona
+
+    def cerrar_emulador(self, emulador):
+        self.llamadas.append(("cerrar_emulador", emulador["pid"]))
         return self.cierre_funciona
 
     def apagar_simulador(self, udid):
@@ -152,6 +200,211 @@ class SistemaFalso:
 
     def hizo(self, nombre):
         return [c for c in self.llamadas if c[0] == nombre]
+
+
+class IdentidadDelProceso(unittest.TestCase):
+    def emulador(self, sis, pid):
+        # Solo fingimos la ruta de Android. El inicio lo da el mismo lector que usa el tick.
+        p = proc(pid, QEMU_ANDROID + " -avd Prueba -port 5554")
+        with patch.object(sis, "ruta_de_proceso", return_value=QEMU_ANDROID):
+            emu, = v.emuladores_android(sis, tabla(p))
+        return emu
+
+    def test_info_bsd_valida_tamano_pid_y_microsegundos(self):
+        sis = v.Sistema()
+        # Valores en las posiciones de sys/proc_info.h, independientes de la estructura del lector.
+        for tamano_devuelto, pid_leido, estado in ((136, 42, 2), (120, 42, 2), (136, 43, 2), (136, 42, 5)):
+            def leer(pid, selector, incluir_zombis, salida, tamano):
+                self.assertEqual((pid, selector, incluir_zombis, tamano), (42, 3, 1, 136))
+                datos = bytearray(tamano)
+                datos[4:8] = estado.to_bytes(4, sys.byteorder)
+                datos[12:16] = pid_leido.to_bytes(4, sys.byteorder)
+                datos[120:128] = (1700000000).to_bytes(8, sys.byteorder)
+                datos[128:136] = (3201).to_bytes(8, sys.byteorder)
+                ctypes.memmove(salida, bytes(datos), tamano)
+                return tamano_devuelto
+            with self.subTest(tamano=tamano_devuelto, pid=pid_leido, estado=estado), \
+                    patch.object(v, "lector_de_info_bsd", return_value=leer), \
+                    patch.object(sis, "ruta_de_proceso", return_value=QEMU_ANDROID):
+                esperado = ("1700000000-3201", QEMU_ANDROID) if (tamano_devuelto, pid_leido, estado) == (136, 42, 2) else None
+                self.assertEqual(sis.identidad_emulador(42), esperado)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requiere libproc de macOS")
+    def test_identidad_del_propio_proceso_y_de_un_hijo(self):
+        sis = v.Sistema()
+        antes = time.time_ns() // 1000
+        with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read(1)"],
+                              stdin=subprocess.PIPE) as hijo:
+            despues = time.time_ns() // 1000
+            with patch.object(sis, "correr", side_effect=AssertionError("la identidad no debe depender de ps")):
+                for pid in (os.getpid(), hijo.pid):
+                    with self.subTest(pid=pid):
+                        emu = self.emulador(sis, pid)
+                        self.assertRegex(emu["id"], r"^%d-[0-9]+-[0-9]+$" % pid)
+                        seg, useg = map(int, emu["inicio"].split("-"))
+                        self.assertLess(useg, 1000000)
+                        self.assertEqual(emu["id"], "%d-%d-%d" % (pid, seg, useg))
+                        marca = seg * 1000000 + useg
+                        self.assertGreater(seg, 0)
+                        self.assertLessEqual(marca, despues)
+                        if pid == hijo.pid:
+                            self.assertGreaterEqual(marca, antes)
+                        for zona in ("UTC", "America/Guayaquil"):
+                            with patch.dict(os.environ, TZ=zona, LANG="C"):
+                                self.assertEqual(self.emulador(sis, pid)["id"], emu["id"])
+
+    @unittest.skipUnless(sys.platform == "darwin", "requiere el estado de zombi de macOS")
+    def test_hijo_zombi_ya_cuenta_como_cerrado(self):
+        sis = v.Sistema()
+        with subprocess.Popen([sys.executable, "-c", "pass"]) as hijo:
+            # Python en macOS no expone waitid. WNOWAIT espera la salida sin recoger al hijo.
+            info = ctypes.create_string_buffer(512)
+            self.assertEqual(ctypes.CDLL(None).waitid(os.P_PID, hijo.pid, info, os.WEXITED | os.WNOWAIT), 0)
+            os.kill(hijo.pid, 0)  # todavía existe el pid
+            emu = {"pid": hijo.pid, "inicio": "1-2", "ejecutable": QEMU_ANDROID}
+            with patch.object(sis, "ruta_de_proceso", return_value=""), patch.object(v.os, "kill") as senal:
+                self.assertIs(sis.cerrar_emulador(emu), True)
+                self.assertTrue(all(llamada.args == (hijo.pid, 0) for llamada in senal.call_args_list))
+            self.assertFalse(sis.sigue_vivo(hijo.pid))
+
+
+class CierreDelEmulador(unittest.TestCase):
+    def setUp(self):
+        self.sis = SistemaFalso([])
+        self.emu = dict(pid=81, inicio="1700000000-123456", ejecutable=QEMU_ANDROID, puerto=5554)
+        self.identidad = (self.emu["inicio"], QEMU_ANDROID)
+        self.puertos = {5554, 5561}  # -ports 5554,5561
+        self.vivo = True
+        self.segundo = 0
+        self.pasos = []
+        self.al_dormir = lambda: None
+        self.coste_consola = 0
+        self.sis.identidad_emulador = self.leer_identidad
+        self.sis.ruta_de_proceso = lambda pid: ""
+        self.sis.sigue_vivo = self.sigue_vivo
+        self.sis.correr = self.consola
+        self.sis.dormir = self.dormir
+        for objeto, nombre, doble in ((v.time, "monotonic", lambda: self.segundo),
+                                      (v.os, "kill", self.senal)):
+            parche = patch.object(objeto, nombre, doble)
+            parche.start()
+            self.addCleanup(parche.stop)
+
+    def leer_identidad(self, pid):
+        self.assertEqual(pid, 81)
+        return self.identidad
+
+    def sigue_vivo(self, pid):
+        self.assertEqual(pid, 81)
+        return self.vivo
+
+    def dormir(self, segundos):
+        self.segundo += segundos
+        self.al_dormir()
+
+    def consola(self, argumentos, timeout):
+        if argumentos[0] == "/usr/sbin/lsof":
+            self.assertEqual(argumentos, ["/usr/sbin/lsof", "-nP", "-a", "-p", "81", "-iTCP:5554",
+                                          "-sTCP:LISTEN", "-Fp"])
+            return "p81\n" if 5554 in self.puertos else ""
+        self.assertEqual(argumentos, ["/Users/x/Library/Android/sdk/platform-tools/adb", "-s",
+                                      "emulator-5554", "emu", "kill"])
+        self.assertEqual(timeout, 30)
+        self.pasos.append(("consola", self.segundo))
+        self.segundo += self.coste_consola
+        return ""
+
+    def senal(self, pid, senal):
+        self.assertEqual(pid, 81)
+        self.pasos.append((senal, self.segundo))
+
+    def cerrar(self):
+        return v.Sistema.cerrar_emulador(self.sis, self.emu)
+
+    def salir_a_los(self, segundos):
+        def salir():
+            if self.segundo >= segundos:
+                self.vivo = False
+                self.identidad = None
+        self.al_dormir = salir
+
+    def test_da_tiempo_a_guardar_la_instantanea(self):
+        self.salir_a_los(29)
+        self.assertTrue(self.cerrar())
+        self.assertEqual(self.pasos, [("consola", 0)])
+
+    def test_termina_con_sigterm_tras_30_segundos_en_total(self):
+        self.coste_consola = 12
+        self.salir_a_los(39)
+        self.assertTrue(self.cerrar())
+        self.assertEqual(self.pasos, [("consola", 0), (v.signal.SIGTERM, 30)])
+
+    def test_termina_con_sigkill_si_sobrevive_a_sigterm(self):
+        self.salir_a_los(45)
+        self.assertTrue(self.cerrar())
+        self.assertEqual(self.pasos, [("consola", 0), (v.signal.SIGTERM, 30), (v.signal.SIGKILL, 40)])
+
+    def test_avisa_del_fallo_si_sobrevive_a_todo(self):
+        self.assertIs(self.cerrar(), False)
+        self.assertEqual(self.segundo, 45)
+        self.assertEqual(self.pasos, [("consola", 0), (v.signal.SIGTERM, 30), (v.signal.SIGKILL, 40)])
+
+    def test_comprueba_inicio_antes_de_emu_kill(self):
+        self.identidad = ("1700000000-123457", QEMU_ANDROID)
+        self.assertTrue(self.cerrar())  # el original ya se fue
+        self.assertEqual(self.pasos, [])
+
+    def test_comprueba_inicio_antes_de_sigterm(self):
+        def reemplazar():
+            self.identidad = ("1700000000-123457", QEMU_ANDROID)
+        self.al_dormir = reemplazar
+        self.assertTrue(self.cerrar())
+        self.assertEqual(self.pasos, [("consola", 0)])
+
+    def test_comprueba_ejecutable_antes_de_sigkill(self):
+        def cambiar():
+            if self.segundo == 40:
+                self.identidad = (self.emu["inicio"], "/opt/homebrew/bin/qemu-system-aarch64")
+        self.al_dormir = cambiar
+        self.assertTrue(self.cerrar())
+        self.assertEqual(self.pasos, [("consola", 0), (v.signal.SIGTERM, 30)])
+
+    def test_no_toca_un_qemu_ajeno_a_android(self):
+        self.emu["ejecutable"] = "/opt/homebrew/bin/qemu-system-aarch64"
+        self.identidad = (self.emu["inicio"], self.emu["ejecutable"])
+        self.assertIsNone(self.cerrar())
+        self.assertEqual(self.pasos, [])
+
+    def test_reconoce_que_el_pid_ya_es_de_otro_programa(self):
+        self.identidad = None
+        self.sis.ruta_de_proceso = lambda pid: "/opt/homebrew/bin/qemu-system-aarch64"
+        self.assertTrue(self.cerrar())
+        self.assertEqual(self.pasos, [])
+
+    def test_permiso_denegado_no_confirma_la_salida(self):
+        with patch.object(v, "info_bsd_del_pid", return_value=None), \
+                patch.object(v.os, "kill", side_effect=PermissionError()) as comprobar:
+            self.assertTrue(v.Sistema.sigue_vivo(self.sis, 81))
+            comprobar.assert_called_once_with(81, 0)
+
+    def test_no_manda_emu_kill_a_un_puerto_ajeno(self):
+        self.puertos = {5556, 5557}
+        self.salir_a_los(1)
+        self.assertTrue(self.cerrar())
+        self.assertEqual(self.pasos, [(v.signal.SIGTERM, 0)])
+
+    def test_si_no_puede_verificar_el_pid_vivo_no_envia_senales(self):
+        self.identidad = None
+        self.assertIsNone(self.cerrar())
+        self.assertEqual(self.pasos, [])
+
+    def test_distingue_identidad_ilegible_tras_la_ultima_senal(self):
+        def ilegible():
+            if self.segundo == 45:
+                self.identidad = None
+        self.al_dormir = ilegible
+        self.assertIsNone(self.cerrar())
+        self.assertEqual(self.pasos, [("consola", 0), (v.signal.SIGTERM, 30), (v.signal.SIGKILL, 40)])
 
 
 class ClienteFalso:
@@ -281,6 +534,451 @@ Pages occupied by compressor:                 363766.
 
 
 # -------------------------------------------------------------------- reglas
+
+class UsoDelEmulador(unittest.TestCase):
+    def setUp(self):
+        self.qemu = proc(71, QEMU_ANDROID + " -avd Finanzas -port 5554", cpu=100, mem=12000)
+        self.sis = SistemaFalso([MEM_BIEN], tabla(self.qemu))
+        self.estado = {}
+
+    def observar(self, minuto, ajustes=None):
+        procesos = self.sis.procesos_ligeros()
+        emus = v.emuladores_android(self.sis, procesos)
+        v.registrar_uso_emuladores(self.sis, emus, procesos, self.sis.apps(), self.sis.actividad,
+                                   self.estado, ajustes or cfg(), AHORA + minuto * 60)
+        return self.estado["emuladores"].get(emus[0]["id"]) if emus else None
+
+    def test_primera_vista_y_siguiente_minuto_quieto(self):
+        self.assertEqual(self.observar(0)["ultimo_uso"], AHORA)
+        self.assertEqual(self.observar(1)["sin_uso"], 60)
+
+    def test_gradle_en_este_momento(self):
+        self.observar(0)
+        self.sis.actividad["gradle"] = True
+        self.assertEqual(self.observar(1)["sin_uso"], 0)
+
+    def test_cliente_adb_incluso_con_espacios_pero_no_servidor(self):
+        adb = "/Disco externo/Android/sdk/platform-tools/adb"
+        self.sis._procesos[72] = proc(72, adb + " -L tcp:5037 fork-server server --reply-fd 4", ejecutable=adb)
+        self.observar(0)
+        self.assertEqual(self.observar(1)["sin_uso"], 60)
+        self.sis._procesos[72]["comando"] = adb + " -s emulator-5554 shell echo fork-server server"
+        self.assertEqual(self.observar(2)["sin_uso"], 0)
+
+    def test_servidor_adb_con_otras_opciones_y_con_progname_o_enlace(self):
+        ruta = "/Volumes/Disco externo/sdk/platform-tools/adb"
+        for argv0 in ("adb", "/opt/homebrew/bin/adb", ruta):
+            for opciones in ("-a -L tcp:localhost:5037", "-d -Hhost -P 5037", "--one-device pixel"):
+                with self.subTest(argv0=argv0, opciones=opciones):
+                    p = proc(18, argv0 + " " + opciones + " fork-server server", ejecutable=ruta)
+                    self.assertFalse(v.es_cliente_adb(p))
+                    p["comando"] = argv0 + " -d shell fork-server server"
+                    self.assertTrue(v.es_cliente_adb(p))
+
+    def test_ventana_del_emulador_y_android_studio(self):
+        self.observar(0)
+        for minuto, (pid, bundle) in enumerate(((71, None), (74, "com.google.android.studio")), 1):
+            with self.subTest(bundle=bundle):
+                self.sis._apps = [app("Ventana", bundle, pid, al_frente=True)]
+                self.assertEqual(self.observar(minuto)["ultimo_uso"], AHORA + minuto * 60)
+
+    def test_toque_nuevo(self):
+        self.observar(0)
+        self.sis.sondeos[5554] = (True, 1001, 1000)
+        self.assertEqual(self.observar(1)["sin_uso"], 0)
+
+    def test_bytes_de_adb_de_otros_cuentan_y_los_del_sondeo_no(self):
+        self.observar(0)
+        bytes_ = 1000
+        for minuto, (suma, sin_uso) in enumerate(((0, 60), (96, 120), (192, 0), (0, 60)), 1):
+            bytes_ += suma
+            self.sis.sondeos[5554] = (True, 1000, bytes_)
+            self.assertEqual(self.observar(minuto)["sin_uso"], sin_uso)
+
+    def test_el_trafico_del_propio_sondeo_no_cuenta(self):
+        bytes_ = [5000]
+        def sondear(puerto):
+            bytes_[0] += 620  # lo medido en un emulador real
+            self.sis.sondeos[5554] = (True, 1000, bytes_[0])
+            return True, 1000
+        with patch.object(self.sis, "sondear_emulador", side_effect=sondear):
+            for minuto in range(4):
+                ficha = self.observar(minuto)
+        self.assertEqual(ficha["sin_uso"], 180)
+        self.assertEqual(ficha["muestra"]["trafico"], {"50000": bytes_[0]})
+
+    def test_conexion_nueva_o_ilegible_no_es_uso_por_si_sola(self):
+        self.observar(0)
+        for minuto, bytes_ in enumerate(({"50001": 2500}, None, {"50002": 8192}), 1):
+            self.sis.sondeos[5554] = (True, 1000, bytes_)
+            self.assertEqual(self.observar(minuto)["sin_uso"], minuto * 60)
+        with patch.object(self.sis, "trafico_emulador", return_value=None):
+            self.assertEqual(self.observar(4)["sin_uso"], 240)
+        self.assertEqual(self.observar(5)["sin_uso"], 300)
+        self.sis.sondeos[5554] = (True, 1000, {"50002": 8400, "50003": 1})
+        self.assertEqual(self.observar(6)["sin_uso"], 0)
+
+    def test_una_instalacion_por_una_conexion_nueva_es_uso(self):
+        for previo in ({"50000": 1000}, {}):  # servidor ADB reiniciado, y servidor recién arrancado
+            with self.subTest(previo=previo):
+                self.estado.clear()
+                self.sis.sondeos[5554] = (True, 1000, previo)
+                self.observar(0)
+                self.sis.sondeos[5554] = (True, 1000, {"50001": 80_000_000})
+                self.assertEqual(self.observar(1)["sin_uso"], 0)
+
+    def test_un_fallo_de_nettop_no_oculta_el_trafico_ni_deja_el_sondeo_sin_descontar(self):
+        self.observar(0)
+        self.sis.llamadas.clear()
+        with patch.object(self.sis, "trafico_emulador", return_value=None):
+            self.assertEqual(self.observar(1)["muestra"]["trafico"], {"50000": 1000})
+        self.assertFalse(self.sis.hizo("sondear_emulador"))
+        self.sis.sondeos[5554] = (True, 1000, 80_000_000)
+        self.assertEqual(self.observar(2)["sin_uso"], 0)
+
+    def test_ps_vacio_no_borra_lo_observado(self):
+        self.observar(0)
+        self.observar(1)
+        v.registrar_uso_emuladores(self.sis, [], {}, [], self.sis.actividad, self.estado, cfg(), AHORA + 120)
+        self.assertEqual(self.observar(3)["sin_uso"], 180)
+
+    def test_sin_puerto_no_cuenta_tiempo_sin_uso(self):
+        self.qemu["comando"] = QEMU_ANDROID + " -avd Finanzas -ports 5554,5600"
+        for minuto in range(4):
+            ficha = self.observar(minuto)
+        self.assertEqual(ficha["sin_uso"], 0)
+        self.assertEqual(v.puerto_de_opciones("qemu -ports 5556,5557"), 5556)
+
+    def test_trabado_no_lo_protegen_las_ordenes_atascadas_ni_su_ventana(self):
+        adb = "/sdk/platform-tools/adb"
+        for caso in ("adb", "gradle", "ventana"):
+            with self.subTest(caso=caso):
+                self.setUp()
+                self.sis.sondeos[5554] = (False, None, 1000)
+                if caso == "adb":
+                    self.sis._procesos[72] = proc(72, adb + " -s emulator-5554 shell getprop x", ejecutable=adb)
+                self.sis.actividad["gradle"] = caso == "gradle"
+                if caso == "ventana":
+                    self.sis._apps = [app("Qemu", None, 71, al_frente=True)]
+                for minuto in range(3):
+                    ficha = self.observar(minuto)
+                self.assertEqual(ficha["sin_uso"], 120)
+
+    def test_senales_debiles_protegen_tres_horas_desde_el_ultimo_toque(self):
+        adb = "/sdk/platform-tools/adb"
+        for caso in ("logcat", "gradle", "bytes", "cpu alterna", "cpu a ratos"):
+            with self.subTest(caso=caso):
+                self.setUp()
+                if caso == "logcat":
+                    self.sis._procesos[72] = proc(72, adb + " -s R58N90ABCDE logcat", ejecutable=adb)
+                self.sis.actividad["gradle"] = caso == "gradle"
+                segundos = 0
+                for minuto in range(212):
+                    alta = caso == "cpu alterna" and minuto % 2 or caso == "cpu a ratos" and minuto % 25 == 0
+                    segundos += 27 if alta else 9
+                    self.qemu["segundos_cpu"] = segundos
+                    self.sis.sondeos[5554] = (True, 1000, 1000 + (5000 * minuto if caso == "bytes" else 0))
+                    ficha = self.observar(minuto)
+                    if minuto <= 180 and caso != "cpu a ratos":
+                        self.assertLessEqual(ficha["sin_uso"], 60)
+                self.assertGreaterEqual(ficha["sin_uso"], 30 * 60)
+                self.sis.sondeos[5554] = (True, 2000, 1000 + 5000 * 211)
+                self.assertEqual((self.observar(212)["sin_uso"], ficha["sin_toques"]), (0, 0))
+
+    def test_ventana_delante_sin_nadie_en_la_mac(self):
+        self.sis._apps = [app("Qemu", None, 71, al_frente=True)]
+        for ausente, sin_uso in ((3, 0), (29.9, 0), (None, 0), (30, 60), (600, 120)):
+            self.sis.ausente_min = ausente
+            minuto = getattr(self, "minuto", 0)
+            self.minuto = minuto + 1
+            if not minuto:
+                self.observar(0)
+            self.assertEqual(self.observar(self.minuto)["sin_uso"], sin_uso)
+
+    def test_el_puerto_de_otro_emulador_no_protege_ni_se_sondea(self):
+        self.sis._procesos[72] = proc(72, QEMU_ANDROID + " -avd Finanzas -port 5554", cpu=1)
+        self.sis.sin_puerto = {72}
+        for minuto in range(3):
+            self.sis.sondeos[5554] = (True, 1000 + minuto, 1000 + 500 * minuto)
+            self.observar(minuto)
+        self.assertEqual([(f["sin_uso"], f["muestra"]["responde"]) for f in self.estado["emuladores"].values()],
+                         [(0, True), (120, None)])
+        self.assertEqual(len(self.sis.hizo("sondear_emulador")), 3)
+
+    def test_lector_de_nettop(self):
+        salida = (",bytes_in,bytes_out,\nqemu-system-aar.41772,3346101,2095252,\n"
+                  "tcp4 127.0.0.1:5641<->*:*,,,\ntcp6 ::1.5641<->*.*,,,\n"
+                  "tcp4 127.0.0.1:5641<->127.0.0.1:52154,6844,1392875,\n"
+                  "tcp6 ::1.52156<->::1.52148,3324103,687223,\n")
+        self.assertEqual(v.interpretar_nettop(salida, 5640), (True, {"52154": 1399719}))
+        self.assertEqual(v.interpretar_nettop(salida.replace("127.0.0.1:52154", "127.0.0.1:52154x"), 5640), (True, {}))
+        self.assertEqual(v.interpretar_nettop(salida, 5554), (False, {}))
+        self.assertIsNone(v.interpretar_nettop("", 5640))
+        self.assertIsNone(v.interpretar_nettop(salida, None))
+        sis = v.Sistema()
+        with patch.object(sis, "correr", return_value=salida) as correr:
+            self.assertEqual(sis.trafico_emulador(41772, 5640), (True, {"52154": 1399719}))
+            self.assertIn("41772", correr.call_args.args[0])
+
+    def test_cpu_media_del_quince_y_por_encima_del_cuarenta(self):
+        self.observar(0)
+        for minuto, (segundos, sin_uso) in enumerate(((9, 60), (33, 120), (58, 0)), 1):
+            self.qemu["segundos_cpu"] = segundos
+            self.assertEqual(self.observar(minuto)["sin_uso"], sin_uso)
+
+    def test_cpu_sola_se_agota_a_las_tres_horas_y_un_toque_la_renueva(self):
+        self.observar(0)
+        for minuto in range(1, 182):
+            self.qemu["segundos_cpu"] = minuto * 45
+            ficha = self.observar(minuto)
+            self.assertEqual(ficha["sin_uso"], 0 if minuto <= 180 else 60)
+        self.sis.sondeos[5554] = True, 3000, 1000
+        self.assertEqual(self.observar(182)["sin_uso"], 0)
+        self.qemu["segundos_cpu"] += 45
+        self.assertEqual(self.observar(183)["sin_uso"], 0)
+
+    def test_cpu_no_protege_si_se_traba_y_si_protege_sin_servidor(self):
+        self.observar(0)
+        for minuto in (1, 2):
+            self.sis.sondeos[5554] = False, None, None
+            self.qemu["segundos_cpu"] = 50 * minuto
+            ficha = self.observar(minuto)
+            self.assertEqual(ficha["sin_uso"], minuto * 60)
+            self.assertEqual(ficha["no_responde_desde"], AHORA + 60)
+        self.sis.sondeos[5554] = None, None, None
+        self.qemu["segundos_cpu"] = 150
+        ficha = self.observar(3)
+        self.assertEqual(ficha["sin_uso"], 0)
+        self.assertIsNone(ficha["no_responde_desde"])
+
+    def test_hueco_mayor_de_cinco_minutos_no_suma(self):
+        self.observar(0)
+        self.assertEqual(self.observar(5)["sin_uso"], 300)
+        self.assertEqual(self.observar(5 + 480)["sin_uso"], 300)
+        self.assertEqual(self.observar(6 + 480)["sin_uso"], 360)
+
+    def test_pid_reciclado_empieza_de_cero_y_se_borra_al_salir(self):
+        self.observar(0)
+        anterior = next(iter(self.estado["emuladores"]))
+        self.observar(1)
+        self.qemu["inicio"] = "1700000000-123457"
+        self.assertEqual(self.observar(2)["sin_uso"], 0)
+        self.assertNotIn(anterior, self.estado["emuladores"])
+        self.sis._procesos.clear()
+        self.sis._procesos[1] = proc(1, "/sbin/launchd")
+        self.observar(3)
+        self.assertEqual(self.estado["emuladores"], {})
+
+    def test_el_toque_durante_una_desconexion_se_ve_al_recuperar_el_servidor(self):
+        self.observar(0)
+        self.sis.sondeos[5554] = None, None, None
+        self.assertEqual(self.observar(1)["sin_uso"], 60)
+        self.sis.sondeos[5554] = True, 2000, 1000
+        self.assertEqual(self.observar(2)["sin_uso"], 0)
+
+    def test_la_revalidacion_no_mide_cpu_ni_renueva_la_proteccion(self):
+        self.observar(0)
+        self.qemu["segundos_cpu"] = 50
+        self.observar(1)
+        emu, = v.emuladores_android(self.sis, self.sis._procesos)
+        ficha = self.estado["emuladores"][emu["id"]]
+        with patch.object(self.sis, "segundos_cpu_emulador") as medir:
+            self.assertFalse(v.actualizar_uso_emulador(self.sis, emu, self.sis._procesos, [], self.sis.actividad,
+                                                      ficha, cfg(), AHORA + 60.2, revalidar=True))
+            medir.assert_not_called()
+        self.assertEqual(ficha["sin_toques"], 60)
+        self.qemu["segundos_cpu"] = 100
+        self.assertAlmostEqual(self.observar(2)["sin_toques"], 120, delta=1)
+
+    def test_un_minuto_interrumpido_por_la_pausa_no_suma(self):
+        self.observar(0)
+        ficha = self.observar(1)
+        ficha["interrumpida"] = True
+        self.assertEqual(self.observar(2)["sin_uso"], 60)
+        self.assertEqual(self.observar(3)["sin_uso"], 120)
+
+    def test_ligero_con_titulo_cambiado_y_otro_qemu_que_imita_el_comando(self):
+        self.qemu.update(comando="nombre cambiado @Finanzas -ports 5554,5555")
+        self.sis.rutas[71] = self.qemu.pop("ejecutable")
+        self.sis._procesos[72] = proc(72, QEMU_ANDROID + " -avd Otro -port 5556")
+        self.sis.rutas[72] = "/opt/homebrew/bin/qemu-system-aarch64"
+        del self.sis._procesos[72]["ejecutable"]
+        emus = v.emuladores_android(self.sis, self.sis.procesos_ligeros())
+        self.assertEqual([(e["pid"], e["nombre"], e["puerto"]) for e in emus], [(71, "Finanzas", 5554)])
+
+    def test_los_contadores_de_dos_emuladores_son_independientes(self):
+        self.sis._procesos[72] = proc(72, QEMU_ANDROID + " @Pixel -port 5556")
+        self.observar(0)
+        self.sis.sondeos[5556] = True, 8000, 1000
+        self.observar(1)
+        valores = {e["nombre"]: self.estado["emuladores"][e["id"]]["sin_uso"]
+                   for e in v.emuladores_android(self.sis, self.sis._procesos)}
+        self.assertEqual(valores, {"Finanzas": 60, "Pixel": 0})
+
+    def test_lector_de_la_huella(self):
+        sis = v.Sistema()
+        with patch.object(sis, "correr", return_value="PID MEM %CPU\n40 7771M 0.0\n") as correr:
+            self.assertEqual(sis.huella_mb(40), 7771)
+            self.assertIn("40", correr.call_args.args[0])
+            correr.return_value = ""
+            self.assertIsNone(sis.huella_mb(40))
+
+    def test_lectores_de_ps_y_lsof(self):
+        sis = v.Sistema()
+        with patch.object(sis, "ruta_de_proceso", return_value=QEMU_ANDROID), patch.object(sis, "correr") as correr:
+            for tiempo, segundos in (("215:05.19", 12905.19), ("01:02:03", 3723), ("1-03:00:09", 97209),
+                                    ("basura", None)):
+                correr.return_value = tiempo
+                self.assertEqual(sis.segundos_cpu_emulador(71), segundos)
+                self.assertEqual(correr.call_args.args[0], ["/bin/ps", "-p", "71", "-o", "time="])
+            correr.return_value = "qemu 71 IPv4 TCP 127.0.0.1:5554 (LISTEN)\nqemu 71 IPv6 TCP [::1]:5555 (LISTEN)"
+            self.assertEqual(sis.puerto_emulador(71, ""), 5554)
+            self.assertEqual(correr.call_args.args[0], ["/usr/sbin/lsof", "-nP", "-a", "-p", "71", "-iTCP",
+                                                        "-sTCP:LISTEN"])
+            # Los pares internos de qemu (medidos en un emulador real) no confunden.
+            correr.return_value += "\nqemu 71 TCP [::1]:54470 (LISTEN)\nqemu 71 TCP [::1]:54471 (LISTEN)"
+            self.assertEqual(sis.puerto_emulador(71, ""), 5554)
+            correr.return_value += "\nqemu 71 TCP *:5560 (LISTEN)\nqemu 71 TCP *:5561 (LISTEN)"
+            self.assertIsNone(sis.puerto_emulador(71, ""))
+
+
+class ProtocoloDelEmulador(unittest.TestCase):
+    def conversar(self, caso, tcp=False, salida_guest=None, motivo_fail=b"device offline"):
+        # Por socketpair comprobamos el intercambio y los tiempos incluso en un sandbox sin bind TCP.
+        puerto = 51234
+        if tcp:
+            escucha = socket.socket()
+            self.addCleanup(escucha.close)
+            try:
+                escucha.bind(("127.0.0.1", 0))
+            except PermissionError as e:
+                self.skipTest("el sandbox impide escuchar en TCP local: %s" % e)
+            escucha.listen(1)
+            escucha.settimeout(7)
+            puerto = escucha.getsockname()[1]
+        else:
+            cliente, servidor = socket.socketpair()
+            self.addCleanup(cliente.close)
+            self.addCleanup(servidor.close)
+        fin = threading.Event()
+        errores = []
+        ordenes = []
+
+        def servir():
+            try:
+                with (escucha.accept()[0] if tcp else servidor) as conexion:
+                    conexion.settimeout(7)
+                    with conexion.makefile("rb") as entrada:
+                        for paso in range(2):
+                            largo = int(entrada.read(4), 16)
+                            ordenes.append(entrada.read(largo))
+                            if caso == "cuelgue":
+                                fin.wait(2 if paso == 0 else 8)
+                                if fin.is_set():
+                                    return
+                            if caso == "FAIL":
+                                conexion.sendall(b"FAIL%04x" % len(motivo_fail) + motivo_fail)
+                                return
+                            if caso == "corto":
+                                conexion.sendall(b"OK")
+                                return
+                            conexion.sendall(b"O")
+                            conexion.sendall(b"KAY")
+                        salida = b"  mLastUserActivityTime=12345 (102 ms ago)\nFIN\n"
+                        if caso == "basura":
+                            salida = salida.replace(b"12345", b"-89")
+                        if caso == "desborde":
+                            salida = salida.replace(b"12345", b"9223372036854775808")
+                        if caso == "parcial":
+                            salida = salida[:-5]
+                        conexion.sendall(salida if salida_guest is None else salida_guest)
+                        if caso == "sin_eof":
+                            fin.wait(7)
+            except Exception as e:
+                errores.append(e)
+
+        hilo = threading.Thread(target=servir, daemon=True)
+        hilo.start()
+        inicio = time.monotonic()
+        try:
+            with patch.dict(os.environ, ANDROID_ADB_SERVER_PORT=str(puerto)):
+                if tcp:
+                    resultado = v.leer_sondeo_adb(5554)
+                else:
+                    with patch.object(v.socket, "socket") as abrir:
+                        conexion = abrir.return_value.__enter__.return_value
+                        conexion.recv, conexion.sendall, conexion.settimeout = cliente.recv, cliente.sendall, cliente.settimeout
+                        resultado = v.leer_sondeo_adb(5554)
+                        conexion.connect.assert_called_once_with(("127.0.0.1", puerto))
+        finally:
+            fin.set()
+            hilo.join(timeout=8)
+        self.assertFalse(hilo.is_alive())
+        self.assertEqual(errores, [])
+        self.assertEqual(ordenes[0], b"host:transport:emulator-5554")
+        if caso not in ("FAIL", "corto"):
+            self.orden_guest = ordenes[1]
+            self.assertTrue(ordenes[1].startswith(b"shell:"))
+            self.assertIn(b"dumpsys power", ordenes[1])
+        if caso == "cuelgue":
+            self.assertGreater(time.monotonic() - inicio, 4.5)
+            self.assertLess(time.monotonic() - inicio, 6.5)
+        return resultado
+
+    casos = (("bien", (True, 12345)), ("FAIL", (False, None)),
+             ("corto", (None, None)), ("parcial", (None, None)),
+             ("basura", (True, None)), ("desborde", (True, None)),
+             ("cuelgue", (False, None)))
+
+    def test_salida_literal_de_android(self):
+        salida = (b" mLastUserActivityTime(excludingAttention)=5746\n"
+                  b"lastUserActivityTime=5748 (61957 ms ago)\n"
+                  b"lastUserActivityTimeNoChangeLights=0 (67705 ms ago)\nFIN\n")
+        self.assertEqual(self.conversar("bien", salida_guest=salida), (True, 5746))
+
+    def test_sondeo_silencia_stderr_de_cada_orden(self):
+        self.conversar("bien")
+        for patron in (rb"dumpsys power 2>/dev/null", rb"grep [^|;]+2>/dev/null", rb"echo FIN 2>/dev/null"):
+            with self.subTest(patron=patron):
+                self.assertRegex(self.orden_guest, patron)
+        self.assertIn(b"grep -i 'lastUserActivityTime'", self.orden_guest)  # incluye el campo con (…)
+
+    def test_toque_ilegible_no_impide_saber_que_responde(self):
+        for salida, toque in (
+            (b"mLastUserActivityTime(otroNombre)=0\nFIN\n", 0),
+            (b"mLastUserActivityTime=9223372036854775808\nFIN\n", None),
+            (b"mLastUserActivityTime=roto\nFIN\n", None),
+            (b"lastUserActivityTimeNoChangeLights=100\nFIN\n", None),
+        ):
+            with self.subTest(salida=salida):
+                self.assertEqual(self.conversar("bien", salida_guest=salida), (True, toque))
+
+    def test_fin_confirma_la_respuesta_sin_esperar_al_cierre_del_socket(self):
+        self.assertEqual(self.conversar("sin_eof", salida_guest=b"FIN\r\n"), (True, None))
+
+    def test_solo_device_offline_confirma_que_android_no_responde(self):
+        for motivo, responde in ((b"device offline", False), (b"device 'emulator-5554' not found", None),
+                                 (b"device unauthorized.", None), (b"otro fallo", None)):
+            with self.subTest(motivo=motivo):
+                self.assertEqual(self.conversar("FAIL", motivo_fail=motivo), (responde, None))
+
+    def test_servidor_de_mentira_en_tcp_local(self):
+        for caso, esperado in self.casos:
+            self.assertEqual(self.conversar(caso, tcp=True), esperado, caso)
+
+    def test_respuestas_y_plazo_de_cinco_segundos_para_todo_el_sondeo(self):
+        for caso, esperado in self.casos:
+            with self.subTest(caso=caso):
+                self.assertEqual(self.conversar(caso), esperado)
+
+    def test_sin_servidor_es_desconocido(self):
+        with patch.object(v.socket, "socket") as abrir, patch.dict(os.environ, ANDROID_ADB_SERVER_PORT="5038"):
+            conexion = abrir.return_value.__enter__.return_value
+            conexion.connect.side_effect = ConnectionRefusedError()
+            self.assertEqual(v.leer_sondeo_adb(5554), (None, None))
+            conexion.connect.assert_called_once_with(("127.0.0.1", 5038))
+            conexion.sendall.assert_not_called()
+
 
 class ReglaGradle(unittest.TestCase):
     def test_detiene_los_ayudantes_inactivos(self):
@@ -794,10 +1492,11 @@ class Panel(unittest.TestCase):
         apps = [app("Notion", "notion.id", 10), app("Safari", "com.apple.Safari", 20, al_frente=True),
                 app("Claude", "com.anthropic.claudefordesktop", 30)]
         estado = {"ultimo_frente": {"notion.id": AHORA - 95 * 60}}
-        filas = v.lo_que_ocupa(procesos, apps, estado, cfg(), AHORA, cuantos=10)
+        emus = v.emuladores_android(SistemaFalso([MEM_BIEN], procesos), procesos)
+        filas = v.lo_que_ocupa(procesos, apps, estado, cfg(), AHORA, cuantos=10, emuladores=emus)
         self.assertEqual(filas[0]["pct"], 47)   # 8387 de los 17 687 MB que piden todos
         self.assertEqual([(f["nombre"], f["mb"], f["nota"]) for f in filas], [
-            ("Emulador de Android", 8387, "encendido"),
+            ("Emulador de Android", 8387, "uso sin medir"),
             ("Ayudantes de Gradle", 2700, "en segundo plano"),
             ("Safari", 2000, "la estás usando"),
             ("Claude", 1500, "protegida"),
@@ -881,6 +1580,464 @@ class Panel(unittest.TestCase):
         self.assertEqual([l["tipo"] for l in r["lineas"]], ["info", "error"])
         r = v.resumen_amigable(dict(base, acciones=[], consulta={"resumen": "Todo está en uso", "uso": {}}))
         self.assertEqual(r["lineas"][-1], {"tipo": "claude", "texto": "Claude: Todo está en uso"})
+
+
+class ReglaDelEmulador(unittest.TestCase):
+    def setUp(self):
+        self.qemu = proc(40, QEMU_ANDROID + " -avd Finanzas -port 5554", 12000)
+        self.sis = SistemaFalso([MEM_BIEN], tabla(self.qemu))
+        self.cfg = cfg(reglas={"simulador": False, "disco_simuladores": False}, claude={"activo": False})
+        self.estado = {}
+
+    def tick(self, segundos, **opciones):
+        with patch.object(self.sis, "ahora", return_value=AHORA + segundos):
+            return v.ciclo(self.sis, self.cfg, self.estado, **opciones)
+
+    def observar_hasta(self, segundos):
+        for t in range(0, segundos, 60):
+            self.tick(t)
+        self.tick(segundos)
+
+    def cierres(self):
+        return self.sis.hizo("cerrar_emulador")
+
+    def test_limites_justo_antes_y_despues_con_y_sin_presion(self):
+        for memoria, limite in ((MEM_MAL, 1800), (MEM_BIEN, 3600)):
+            with self.subTest(limite=limite):
+                self.sis.memorias = [memoria]
+                self.sis.llamadas.clear()
+                self.estado.clear()
+                self.observar_hasta(limite - 1)
+                self.assertEqual(self.cierres(), [])
+                self.tick(limite + 1)
+                self.assertEqual(self.cierres(), [("cerrar_emulador", 40)])
+
+    def test_hueco_de_ocho_horas_no_dispara_el_cierre(self):
+        self.observar_hasta(3599)
+        self.tick(3599 + 8 * 3600)
+        self.assertFalse(self.cierres())
+        self.tick(3600 + 8 * 3600)
+        self.assertEqual(len(self.cierres()), 1)
+
+    def test_liberar_usa_treinta_y_respeta_simular(self):
+        self.cfg["emulador_sin_presion"] = False
+        self.observar_hasta(1799)
+        self.assertFalse(self.tick(1799, forzar=True)["acciones"])
+        self.assertFalse(self.tick(1800, forzar=True, simular=True)["acciones"])
+        self.tick(1800)  # La muestra guardada ya alcanza los 30 min para «Liberar ahora».
+        informe = self.tick(1800, forzar=True, simular=True)
+        self.assertIn("Cerraría", v.resumen_amigable(informe)["lineas"][0]["texto"])
+        self.assertEqual(self.cierres(), [])
+        self.assertEqual(self.tick(1801, forzar=True)["acciones"][0]["tipo"], "cerrar_emulador")
+
+    def test_simulacro_conserva_las_fichas_hasta_el_siguiente_tick(self):
+        self.tick(0)
+        self.tick(60)
+        self.estado["emuladores"]["identidad que ya salió"] = {"sin_uso": 4000}
+        anterior = copy.deepcopy(self.estado["emuladores"])
+        for pausa, regla in ((False, True), (True, True), (False, False)):
+            with self.subTest(pausa=pausa, regla=regla):
+                self.estado["emuladores"] = copy.deepcopy(anterior)
+                self.cfg["reglas"]["emulador"] = regla
+                self.estado["pausado_hasta"] = AHORA + (600 if pausa else 0)
+                self.tick(120, simular=True)
+                self.assertEqual(self.estado["emuladores"], anterior)
+
+    def test_sin_muestra_guardada_el_simulacro_no_inventa_uso(self):
+        self.sis.memorias = [MEM_MAL]
+        identidad = v.emuladores_android(self.sis, self.sis._procesos)[0]["id"]
+        # Un cierre manual fallido puede haber guardado únicamente la hora del reintento.
+        for fichas in ({}, {identidad: {"reintentar_desde": AHORA + 900}}):
+            with self.subTest(fichas=fichas):
+                self.estado["emuladores"] = copy.deepcopy(fichas)
+                informe = self.tick(60, simular=True)
+                self.assertEqual(self.estado["emuladores"], fichas)
+                self.assertEqual(informe["acciones"], [])
+                self.assertIsNone(informe["candidatos"][0]["minutos_sin_usar"])
+
+    def test_sin_presion_desactivado_y_regla_entera_apagada(self):
+        self.cfg["emulador_sin_presion"] = False
+        self.observar_hasta(3660)
+        self.assertFalse(self.cierres())
+        self.assertTrue(self.sis.hizo("sondear_emulador"))
+        self.cfg["reglas"]["emulador"] = False
+        self.sis.llamadas.clear()
+        self.tick(3720, forzar=True)
+        self.assertFalse(self.sis.hizo("sondear_emulador"))
+        self.assertFalse(self.cierres())
+
+    def test_pausa_tambien_al_liberar_y_al_reanudar_conserva_tiempo_observado(self):
+        self.observar_hasta(3500)
+        self.estado["pausado_hasta"] = AHORA + 3670
+        self.sis.llamadas.clear()
+        informe = self.tick(3600, forzar=True)
+        self.assertFalse(self.sis.hizo("sondear_emulador"))
+        textos = [l["texto"] for l in v.resumen_amigable(informe)["lineas"]]
+        self.assertIn("Durante la pausa no cierro emuladores", textos[0])
+        self.assertNotIn("No encontré nada seguro", " ".join(textos))
+        self.tick(3671)
+        self.assertFalse(self.cierres())
+        self.tick(3771)
+        self.assertEqual(len(self.cierres()), 1)
+
+    def test_desaparece_durante_la_pausa_se_retira_sin_sondear(self):
+        self.tick(0)
+        self.assertEqual(len(self.estado["emuladores"]), 1)
+        self.estado["pausado_hasta"] = AHORA + 600
+        self.sis.llamadas.clear()
+        self.sis._procesos.clear()
+        self.tick(60)  # ps vacío: no se sabe si se fue
+        self.assertEqual(len(self.estado["emuladores"]), 1)
+        self.sis._procesos[1] = proc(1, "/sbin/launchd")
+        self.tick(120)
+        self.assertEqual(self.estado["emuladores"], {})
+        self.assertFalse(self.sis.hizo("sondear_emulador"))
+
+    def test_apagar_la_regla_o_danar_la_config_durante_el_ultimo_sondeo(self):
+        self.observar_hasta(3599)
+        base = copy.deepcopy(self.estado)
+        for texto in ('{"reglas":{"emulador":false}}', '{'):
+            with self.subTest(texto=texto), tempfile.TemporaryDirectory() as carpeta, patch.object(
+                    v, "RUTA_CONFIG", Path(carpeta) / "config.json"):
+                self.estado = copy.deepcopy(base)
+                lecturas = []
+                def sondear(puerto):
+                    lecturas.append(puerto)
+                    if len(lecturas) == 2:
+                        v.RUTA_CONFIG.write_text(texto)
+                    return True, 1000
+                with patch.object(self.sis, "sondear_emulador", side_effect=sondear):
+                    self.tick(3600)
+                self.assertEqual(lecturas, [5554, 5554])
+                self.assertFalse(self.cierres())
+
+    def test_pausa_pedida_entre_decidir_y_cerrar(self):
+        self.observar_hasta(3599)
+        with tempfile.TemporaryDirectory() as carpeta, patch.object(v, "RUTA_PAUSA", Path(carpeta) / "pausa"):
+            v.guardar_json(v.RUTA_PAUSA, {"hasta": AHORA + 3700})
+            self.tick(3600)
+        self.assertFalse(self.cierres())
+
+    def test_tres_horas_de_cpu_sola_mas_el_margen_sin_uso(self):
+        self.sis.memorias = [MEM_MAL]
+        for minuto in range(210):
+            self.qemu["segundos_cpu"] = 35 * minuto
+            self.tick(60 * minuto)
+        self.assertFalse(self.cierres())
+        self.qemu["segundos_cpu"] += 35
+        self.tick(210 * 60)
+        self.assertEqual(len(self.cierres()), 1)
+
+    def test_trabado_con_cpu_alta_se_cierra(self):
+        self.sis.memorias = [MEM_MAL]
+        self.sis.sondeos[5554] = (False, None, None)
+        for minuto in range(31):
+            self.qemu["segundos_cpu"] = 60 * minuto
+            self.tick(60 * minuto)
+        self.assertEqual(len(self.cierres()), 1)
+
+    def test_dos_emuladores_solo_cierra_el_que_sigue_sin_uso(self):
+        self.sis._procesos[41] = proc(41, QEMU_ANDROID + " @Pixel -port 5556", 3000)
+        self.observar_hasta(3599)
+        self.sis.sondeos[5554] = (True, 12345, 1000)
+        self.tick(3600)
+        self.assertEqual(self.cierres(), [("cerrar_emulador", 41)])
+
+    def test_relee_clientes_adb_sin_ejecutable_entre_decidir_y_cerrar(self):
+        self.observar_hasta(3599)
+        adb = proc(51, "adb -s emulator-5554 shell", ejecutable="/sdk/platform-tools/adb")
+        self.sis.rutas[51] = adb.pop("ejecutable")
+        with patch.object(self.sis, "procesos_ligeros", side_effect=[tabla(self.qemu), tabla(self.qemu, adb)]):
+            self.tick(3600)
+        self.assertFalse(self.cierres())
+
+    def test_relee_el_guest_y_la_identidad_entre_decidir_y_cerrar(self):
+        self.observar_hasta(3599)
+        base = copy.deepcopy(self.estado)
+        for senal in ((True, 3000, 1000), (True, 1000, 1200), (True, 1000, {"50001": 1000}), (False, None, 1000)):
+            with self.subTest(senal=senal):
+                self.estado = copy.deepcopy(base)
+                self.sis.sondeos.clear()
+                def releer(vueltas=[]):
+                    vueltas.append(1)
+                    if len(vueltas) == 2:  # la segunda tabla es la de justo antes de cerrar
+                        self.sis.sondeos[5554] = senal
+                    return tabla(self.qemu)
+                with patch.object(self.sis, "procesos_ligeros", side_effect=releer):
+                    self.tick(3600)
+                self.assertFalse(self.cierres())
+        self.sis.sondeos.clear()
+        self.estado = base
+        with patch.object(self.sis, "identidad_emulador", side_effect=[
+                ("1700000000-123456", QEMU_ANDROID), ("1700000000-123457", QEMU_ANDROID)]):
+            self.tick(3600)
+        self.assertFalse(self.cierres())
+
+    def test_relee_gradle_y_la_ventana_antes_del_cierre(self):
+        self.observar_hasta(3599)
+        base = copy.deepcopy(self.estado)
+        with patch.object(self.sis, "actividad_de_desarrollo", side_effect=[
+                self.sis.actividad, dict(self.sis.actividad, gradle=True)]):
+            self.tick(3600)
+        self.assertFalse(self.cierres())
+        self.estado = base
+        with patch.object(self.sis, "apps", side_effect=[[], [app("Qemu", None, 40, al_frente=True)]]):
+            self.tick(3600)
+        self.assertFalse(self.cierres())
+
+    def test_fallo_se_informa_una_vez_y_espera_media_hora(self):
+        self.sis.cierre_funciona = False
+        self.observar_hasta(3599)
+        informe = self.tick(3600)
+        v.informar(self.sis, self.cfg, informe, self.estado)
+        self.assertEqual((len(self.sis.notas), len(self.sis.avisos)), (1, 1))
+        for texto in [self.sis.notas[0], self.sis.avisos[0][1], v.resumen_amigable(informe)["lineas"][0]["texto"]]:
+            self.assertIn("macOS no lo suelta; solo se va al reiniciar la Mac", texto)
+        self.assertEqual(v.resumen_amigable(informe)["liberado_mb"], 0)
+        self.tick(5399)
+        self.assertEqual(len(self.cierres()), 1)
+        self.tick(5400)
+        self.assertEqual(len(self.cierres()), 2)
+
+    def test_claude_recibe_uso_real_y_solo_puede_avisar(self):
+        self.cfg["emulador_sin_presion"] = False
+        self.observar_hasta(600)
+        self.sis.memorias = [MEM_MAL]
+        self.sis._apps = [app("qemu", "qemu.app", 40)]
+        informe = self.tick(660)
+        candidato, = informe["candidatos"]
+        self.assertEqual((candidato["tipo"], candidato["minutos_sin_usar"]), ("proceso", 11))
+        avisos = v.filtrar_decisiones([decision(candidato["id"], "cerrar")], [candidato], self.cfg)
+        self.assertEqual(avisos[0]["tipo"], "avisar")
+        self.assertTrue(avisos[0]["motivo"].endswith("Puedes cerrarlo en Aligera, con el botón «Cerrar» de su fila."))
+
+
+class OrdenDelEmulador(unittest.TestCase):
+    def setUp(self):
+        carpeta = tempfile.TemporaryDirectory()
+        self.addCleanup(carpeta.cleanup)
+        base = Path(carpeta.name)
+        self.qemu = proc(40, QEMU_ANDROID + " -avd Finanzas -port 5554", 12000)
+        self.sis = SistemaFalso([MEM_BIEN], tabla(self.qemu))
+        self.sis.total_gb = lambda: 16
+        cambios = patch.multiple(v, Sistema=lambda: self.sis, RUTA_ESTADO=base / "estado.json",
+                                 RUTA_CONFIG=base / "config.json", RUTA_PAUSA=base / "pausa.json",
+                                 RUTA_LOG=base / "registro", hay_credencial=lambda: False)
+        cambios.start()
+        self.addCleanup(cambios.stop)
+
+    def orden(self, *args):
+        salida = StringIO()
+        with redirect_stdout(salida):
+            codigo = v.principal(["vigilante.py"] + list(args))
+        return codigo, salida.getvalue().strip()
+
+    def test_ordenes_simuladas_predicen_con_la_ficha_sin_sondear_android(self):
+        v.guardar_json(v.RUTA_CONFIG, {"claude": {"activo": False}})
+        self.sis._procesos[41] = proc(41, QEMU_ANDROID + " @Pixel -port 5556", 600)
+        identidades = {e["nombre"]: e["id"] for e in v.emuladores_android(self.sis, self.sis._procesos)}
+        guardadas = {identidades[nombre]: {"sin_uso": segundos,
+                     "muestra": {"cuando": AHORA - 60, "toque": 1000, "trafico": {"50000": 1000}, "responde": True}}
+                     for nombre, segundos in (("Finanzas", 3600), ("Pixel", 1799))}
+        # Si se extrapola el minuto hasta ahora, Pixel también llegaría al límite de «revisar».
+        v.guardar_json(v.RUTA_ESTADO, {"emuladores": guardadas, "ultimo_error_config": "ya corregido"})
+        contenido = v.RUTA_ESTADO.read_bytes()
+        for orden in (("estado",), ("revisar",), ("liberar", "--simular"), ("tick", "--simular")):
+            with self.subTest(orden=orden):
+                self.sis.llamadas.clear()
+                codigo, salida = self.orden(*orden)
+                self.assertEqual(codigo, 0)
+                self.assertEqual(self.sis.hizo("sondear_emulador"), [])
+                self.assertIn("Cerraría Emulador de Android Finanzas", salida)
+                self.assertNotIn("Cerraría Emulador de Android Pixel", salida)
+                self.assertEqual(self.sis.hizo("cerrar_emulador"), [])
+                self.assertEqual(v.RUTA_ESTADO.read_bytes(), contenido)
+
+    def test_estado_y_revisar_muestran_y_envian_a_claude_el_uso_guardado(self):
+        identidad = v.emuladores_android(self.sis, self.sis._procesos)[0]["id"]
+        ficha = {"sin_uso": 119, "muestra": {"cuando": AHORA - 75, "toque": 1000, "trafico": {"50000": 1000}}}
+        v.guardar_json(v.RUTA_ESTADO, {"emuladores": {identidad: ficha}})
+        self.sis.memorias = [MEM_MAL]
+        for orden in ("estado", "revisar"):
+            cliente = ClienteFalso()
+            sdk = SimpleNamespace(Anthropic=lambda **opciones: cliente)
+            with self.subTest(orden=orden), patch.dict(sys.modules, {"anthropic": sdk}), patch.dict(
+                    os.environ, {"ANTHROPIC_API_KEY": "de-prueba"}):
+                codigo, salida = self.orden(orden, "--consultar")
+                self.assertEqual(codigo, 0)
+                self.assertIn("sin usar: 1 min", salida)
+                cuerpo = json.loads(cliente.pedidos[0][1]["messages"][0]["content"])
+                self.assertEqual(cuerpo["candidatos"][0]["minutos_sin_usar"], 1)
+                self.assertEqual(self.sis.hizo("sondear_emulador"), [])
+
+    def test_manual_con_config_danada_pausa_y_uso_y_sin_pisar_estado(self):
+        v.RUTA_CONFIG.write_text("{")
+        v.guardar_json(v.RUTA_PAUSA, {"hasta": AHORA + 600})
+        v.RUTA_ESTADO.write_text('{"ultima_consulta":42}')
+        self.sis.actividad["gradle"] = True
+        self.orden("tick")
+        self.assertFalse(self.sis.hizo("sondear_emulador"))
+        self.assertFalse(self.sis.hizo("cerrar_emulador"))
+        estado = v.RUTA_ESTADO.read_bytes()
+        self.sis.notas.clear()
+        codigo, salida = self.orden("cerrar", "emulador", "--json")
+        self.assertEqual((codigo, json.loads(salida)["lineas"][0]["tipo"]), (0, "ok"))
+        self.assertEqual(v.RUTA_ESTADO.read_bytes(), estado)
+        self.assertEqual(self.sis.hizo("cerrar_emulador"), [("cerrar_emulador", 40)])
+        self.assertEqual(len(self.sis.notas), 1)
+        self.assertFalse(self.sis.hizo("sondear_emulador"))
+
+    def test_varios_id_obsoleto_id_elegido_y_sin_emuladores(self):
+        self.sis._procesos[41] = proc(41, QEMU_ANDROID + " @Pixel -port 5556")
+        identidades = [e["id"] for e in v.emuladores_android(self.sis, self.sis._procesos)]
+        codigo, salida = self.orden("cerrar", "emulador")
+        self.assertEqual(codigo, 0)
+        for valor in identidades + ["Finanzas", "Pixel"]:
+            self.assertIn(valor, salida)
+        self.assertFalse(self.sis.hizo("cerrar_emulador"))
+        self.sis._procesos[40]["inicio"] = "1700000000-123458"
+        self.assertIn("ya no está abierto", self.orden("cerrar", "emulador", "--id", identidades[0])[1])
+        self.assertFalse(self.sis.hizo("cerrar_emulador"))
+        self.assertEqual(self.orden("cerrar", "emulador", "--id", identidades[1])[0], 0)
+        self.assertEqual(self.sis.hizo("cerrar_emulador"), [("cerrar_emulador", 41)])
+        self.sis._procesos.clear()
+        self.assertIn("ya no está abierto", self.orden("cerrar", "emulador")[1])
+
+    def test_fallo_manual_conserva_el_estado_fresco(self):
+        def no_se_fue(emu):
+            v.guardar_json(v.RUTA_ESTADO, {"ultima_consulta": 7654})
+            return False
+        with patch.object(self.sis, "cerrar_emulador", side_effect=no_se_fue):
+            codigo, salida = self.orden("cerrar", "emulador", "--json")
+        self.assertEqual(codigo, 1)
+        self.assertIn("reiniciar la Mac", json.loads(salida)["lineas"][0]["texto"])
+        estado = v.cargar_json(v.RUTA_ESTADO, {})
+        self.assertEqual(estado.get("ultima_consulta"), 7654)
+        self.assertEqual(next(iter(estado["emuladores"].values()))["reintentar_desde"], AHORA + 1800)
+
+    def test_cerrar_y_liberar_terminan_mientras_el_tick_sigue_ocupado(self):
+        en_el_tick = threading.Event()
+        dejar_terminar = threading.Event()
+        ciclo = v.ciclo
+
+        def revision(sis, cfg, estado, **opciones):
+            if not opciones.get("forzar"):
+                en_el_tick.set()
+                dejar_terminar.wait()
+            return ciclo(sis, cfg, estado, **opciones)
+
+        with patch.object(v, "ciclo", side_effect=revision), redirect_stdout(StringIO()), \
+                ThreadPoolExecutor(max_workers=3) as hilos:
+            tick = hilos.submit(v.principal, ["vigilante.py", "tick"])
+            try:
+                self.assertTrue(en_el_tick.wait(timeout=3))
+                ordenes = {nombre: hilos.submit(v.principal, ["vigilante.py"] + args)
+                           for nombre, args in (("Cerrar", ["cerrar", "emulador"]), ("Liberar", ["liberar"]))}
+                _, pendientes = wait(ordenes.values(), timeout=3)
+                self.assertEqual([nombre for nombre, tarea in ordenes.items() if tarea in pendientes], [],
+                                 "Las dos órdenes deben terminar antes que el tick")
+                self.assertEqual([tarea.result() for tarea in ordenes.values()], [0, 0])
+                self.assertFalse(tick.done())
+            finally:
+                dejar_terminar.set()
+            self.assertEqual(tick.result(), 0)
+
+    def test_tick_y_liberar_respetan_el_uso_y_el_reintento_guardados_mientras_tanto(self):
+        identidad = v.emuladores_android(self.sis, self.sis._procesos)[0]["id"]
+        self.orden("tick")
+        inicial = v.cargar_json(v.RUTA_ESTADO, {})
+        inicial["emuladores"][identidad]["muestra"]["cuando"] -= 60
+        ciclo = v.ciclo
+
+        def revision_con_otro_cierre(*args, **opciones):
+            informe = ciclo(*args, **opciones)
+            fresco = v.cargar_json(v.RUTA_ESTADO, {})
+            ficha = fresco["emuladores"][identidad]
+            ficha["reintentar_desde"] = AHORA + 1801
+            if toque_nuevo:
+                ficha.update(sin_uso=0, ultimo_uso=AHORA + 1)
+                ficha["muestra"].update(cuando=AHORA + 1, toque=9182)
+            v.guardar_json(v.RUTA_ESTADO, fresco)
+            return informe
+
+        for orden in ("tick", "liberar"):
+            for toque_nuevo in (False, True):
+                with self.subTest(orden=orden, toque=toque_nuevo), patch.object(
+                        v, "ciclo", side_effect=revision_con_otro_cierre):
+                    v.guardar_json(v.RUTA_ESTADO, inicial)
+                    self.assertEqual(self.orden(orden)[0], 0)
+                    ficha = v.cargar_json(v.RUTA_ESTADO, {})["emuladores"][identidad]
+                    self.assertEqual(ficha.get("reintentar_desde"), AHORA + 1801)
+                    self.assertEqual((ficha["sin_uso"], ficha["muestra"]["toque"]),
+                                     (0, 9182) if toque_nuevo else (60 if orden == "tick" else 0, 1000))
+
+    def test_liberar_no_hace_que_el_tick_solapado_vea_uso(self):
+        self.orden("tick")
+        identidad, = v.cargar_json(v.RUTA_ESTADO, {})["emuladores"]
+        estado = v.cargar_json(v.RUTA_ESTADO, {})
+        estado["emuladores"][identidad].update(sin_uso=1500)
+        estado["emuladores"][identidad]["muestra"]["cuando"] -= 50
+        v.guardar_json(v.RUTA_ESTADO, estado)
+        self.sis.llamadas.clear()
+        ciclo, dentro = v.ciclo, []
+
+        def con_tick_en_medio(*args, **opciones):
+            informe = ciclo(*args, **opciones)
+            if not dentro:
+                dentro.append(1)
+                self.assertFalse(self.sis.hizo("sondear_emulador"))
+                self.orden("tick")
+            return informe
+        with patch.object(v, "ciclo", side_effect=con_tick_en_medio):
+            self.orden("liberar")
+        self.assertEqual(v.cargar_json(v.RUTA_ESTADO, {})["emuladores"][identidad]["sin_uso"], 1550)
+
+    def test_el_tamano_cerrado_es_la_huella_y_no_lo_que_queda_en_ram(self):
+        self.qemu["mem_mb"] = 210
+        for huella, texto in ((7771, "7,6 GB"), (None, "210 MB")):
+            with self.subTest(huella=huella):
+                self.sis.huellas = {40: huella}
+                resultado = json.loads(self.orden("cerrar", "emulador", "--json")[1])
+                self.assertIn(texto, resultado["lineas"][0]["texto"])
+                self.assertEqual(resultado["liberado_mb"], huella or 210)
+
+    def test_identidad_ilegible_se_explica_sin_pedir_reinicio(self):
+        with patch.object(self.sis, "cerrar_emulador", return_value=None):
+            codigo, salida = self.orden("cerrar", "emulador", "--json")
+        self.assertEqual(codigo, 1)
+        resultado = json.loads(salida)
+        for texto in (resultado["lineas"][0]["texto"], self.sis.notas[0], self.sis.avisos[0][1]):
+            self.assertIn("identidad", texto)
+            self.assertNotIn("reiniciar", texto)
+        self.assertEqual(resultado["liberado_mb"], 0)
+
+    def test_orden_incompleta_y_simulada_no_cierran(self):
+        for args in [(), ("app",), ("emulador", "--id"), ("emulador", "--id", "--json")]:
+            self.assertEqual(self.orden("cerrar", *args)[0], 2)
+        self.assertIn("Cerraría", self.orden("cerrar", "emulador", "--simular")[1])
+        self.assertFalse(self.sis.hizo("cerrar_emulador"))
+
+    def test_panel_y_su_interruptor(self):
+        self.sis._procesos[41] = proc(41, QEMU_ANDROID + " @Pixel -port 5556", 5)
+        identidades = [e["id"] for e in v.emuladores_android(self.sis, self.sis._procesos)]
+        v.guardar_json(v.RUTA_ESTADO, {"emuladores": {
+            identidades[0]: {"sin_uso": 600, "no_responde_desde": AHORA - 120},
+            identidades[1]: {"sin_uso": 0}}})
+        for pid in range(10, 17):
+            self.sis._procesos[pid] = proc(pid, "/opt/bin/herramienta%d" % pid, 500)
+        panel = json.loads(self.orden("panel")[1])
+        filas = [f for f in panel["ocupan"] if "cerrar" in f]
+        self.assertTrue(panel["emulador"])
+        self.assertEqual([(f["nombre"], f["nota"], f["cerrar"]) for f in filas], [
+            ("Emulador de Android Finanzas", "no responde · sin usar hace 10 min", identidades[0]),
+            ("Emulador de Android Pixel", "en uso", identidades[1])])
+        self.assertIn("50 min", filas[0]["detalle"])
+        self.assertFalse(self.sis.hizo("sondear_emulador"))
+        self.assertEqual(self.orden("interruptor", "emulador", "no"), (0, "no"))
+        panel = json.loads(self.orden("panel")[1])
+        self.assertFalse(panel["emulador"])
+        self.assertIn("desactivado", panel["ocupan"][0]["detalle"])
+        self.assertEqual(self.orden("interruptor", "emulador", "si"), (0, "si"))
 
 
 class OrdenDiscoDelMotor(unittest.TestCase):
@@ -993,9 +2150,10 @@ class NombresPrivados(unittest.TestCase):
         self.assertEqual(json.loads(enviado)["candidatos"][0]["nombre"], "Emulador de Android")
         self.assertNotIn("ClientePrivado", enviado)
         self.assertNotIn("contrato.pdf", enviado)
-        self.assertEqual(sis.avisos, [("Aligera: Emulador de Android ocupa 800 MB", "Ocupa memoria")])
+        motivo = "Ocupa memoria. Puedes cerrarlo en Aligera, con el botón «Cerrar» de su fila."
+        self.assertEqual(sis.avisos, [("Aligera: Emulador de Android ocupa 800 MB", motivo)])
         registro = "\n".join("2026-12-12 10:00:00  " + nota for nota in sis.notas)
-        self.assertIn("Aviso: Emulador de Android (800 MB): Ocupa memoria",
+        self.assertIn("Aviso: Emulador de Android (800 MB): " + motivo,
                       [hecho["texto"] for hecho in v.hechos_del_registro(registro)])
 
     def test_el_respaldo_del_emulador_android_distingue_otras_maquinas(self):
@@ -1014,7 +2172,7 @@ class NombresPrivados(unittest.TestCase):
                 self.assertEqual(pedido["candidatos"][0]["nombre"], nombre)
                 fila = v.lo_que_ocupa(procesos, [], {}, cfg(), AHORA)[0]
                 self.assertEqual(fila["nombre"], nombre)
-                self.assertEqual(fila["nota"], "encendido" if nombre == "Emulador de Android" else "en segundo plano")
+                self.assertEqual(fila["nota"], "uso sin medir" if nombre == "Emulador de Android" else "en segundo plano")
 
     def pedido_de_prueba(self, procesos):
         cliente = ClienteFalso()
@@ -4105,6 +5263,9 @@ class AppDeLaBarra(unittest.TestCase):
             '    sys.exit(0)\n'
             'if sys.argv[1] == "interruptor" and os.environ["CASO"] == "guardado":\n'
             '    sys.exit(0)\n'
+            'if sys.argv[1:] == ["cerrar", "emulador", "--id", "42 lunes a las 14", "--json"]:\n'
+            '    print(json.dumps(dict(lineas=[dict(tipo="ok", texto="Se cerró el emulador de prueba.")], liberado_mb=0)))\n'
+            '    sys.exit(0)\n'
             'if sys.argv[1] == "disco":\n'
             '    print(json.dumps({"error": "Mensaje del motor"}))\n'
             'else:\n'
@@ -4136,6 +5297,9 @@ class AppDeLaBarra(unittest.TestCase):
 
     def test_recargar_el_panel_quita_el_aviso_tras_reparar_los_ajustes(self):
         self.ejecutar_modelo("recarga", self.casa)
+
+    def test_panel_con_y_sin_cerrar_y_resultado_del_emulador(self):
+        self.ejecutar_modelo("emulador", self.casa)
 
 
 class PreparacionDeLaApp(unittest.TestCase):

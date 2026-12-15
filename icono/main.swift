@@ -273,7 +273,8 @@ struct Ocupa: Codable, Identifiable {
     var nota: String
     var detalle: String?   // una frase más, solo en «Más detalle» (p. ej., cuándo se apaga un simulador)
     var pct: Double
-    var id: String { nombre + "|" + nota }
+    var cerrar: String?    // identidad del emulador que permite cerrar el vigilante
+    var id: String { cerrar ?? (nombre + "|" + nota) }
 }
 
 struct Hecho: Codable, Identifiable {
@@ -291,6 +292,7 @@ struct DatosPanel: Codable {
     var avisos: Bool
     var simuladores: Bool?            // opcionales: un vigilante viejo no los manda
     var minutos_simuladores: Int?
+    var emulador: Bool?
     var disco: Bool?                  // limpiar el disco de los simuladores apagados
     var error_config: String?
     var ocupan: [Ocupa]
@@ -400,6 +402,7 @@ final class Modelo: ObservableObject {
     @Published var avisos = true
     @Published var simuladores = true
     @Published var minutosSimuladores = 30
+    @Published var emulador = true
     @Published var disco = false
     @Published var hayDisco = false   // el vigilante instalado sabe limpiar el disco de los simuladores
     @Published private(set) var guardandoInterruptor = false
@@ -571,23 +574,36 @@ final class Modelo: ObservableObject {
         cierre = datos.cierre
         avisos = datos.avisos
         simuladores = datos.simuladores ?? true
+        emulador = datos.emulador ?? true
         disco = datos.disco ?? false
     }
 
     func liberar(simular: Bool) {
+        ejecutarRevision(["liberar"] + (simular ? ["--simular"] : []),
+                         ocupacion: simular ? "Mirando qué se podría cerrar…" : "Liberando memoria…") { r in
+            simular ? "Esto es lo que haría"
+                : (r.liberado_mb > 0 ? "Liberé unos \(tamano(r.liberado_mb))"
+                   : ((r.disco_mb ?? 0) > 0 ? "Liberé \(tamano(r.disco_mb ?? 0)) de disco" : "Revisión hecha"))
+        }
+    }
+
+    func cerrarEmulador(_ identidad: String) {
+        ejecutarRevision(["cerrar", "emulador", "--id", identidad, "--json"],
+                         ocupacion: "Cerrando el emulador…") { _ in "Cierre del emulador" }
+    }
+
+    private func ejecutarRevision(_ argumentos: [String], ocupacion: String, titulo: @escaping (Resultado) -> String) {
         guard trabajando == nil else { return }
-        trabajando = simular ? "Mirando qué se podría cerrar…" : "Liberando memoria…"
+        trabajando = ocupacion
         resultado = nil
         DispatchQueue.global(qos: .userInitiated).async {
-            let salida = correr(python, [programa, "liberar"] + (simular ? ["--simular"] : [])).salida
+            let salida = correr(python, [programa] + argumentos).salida
             let r = (try? JSONDecoder().decode(Resultado.self, from: Data(salida.utf8)))
                 ?? Resultado(lineas: [Linea(tipo: "error", texto: "No pude completar la revisión. Mira el registro para ver el detalle.")],
                              liberado_mb: 0)
             DispatchQueue.main.async {
                 self.trabajando = nil
-                self.tituloResultado = simular ? "Esto es lo que haría"
-                    : (r.liberado_mb > 0 ? "Liberé unos \(tamano(r.liberado_mb))"
-                       : ((r.disco_mb ?? 0) > 0 ? "Liberé \(tamano(r.disco_mb ?? 0)) de disco" : "Revisión hecha"))
+                self.tituloResultado = titulo(r)
                 self.resultado = r
                 self.cargar()
             }
@@ -668,7 +684,7 @@ final class Modelo: ObservableObject {
     func cambiar(_ nombre: String, _ valor: Bool) {
         let interruptores: [String: ReferenceWritableKeyPath<Modelo, Bool>] = [
             "claude": \.consulta, "cierre": \.cierre, "avisos": \.avisos,
-            "simuladores": \.simuladores, "disco": \.disco
+            "simuladores": \.simuladores, "emulador": \.emulador, "disco": \.disco
         ]
         guard !guardandoInterruptor, let propiedad = interruptores[nombre] else { return }
         let anterior = self[keyPath: propiedad]
@@ -762,6 +778,7 @@ struct Barra: View {
 struct Panel: View {
     @ObservedObject var m: Modelo
     @State private var claveNueva = ""
+    @State private var emuladorPorConfirmar: String?
     // Versión corta o con detalle; se recuerda entre aperturas.
     @AppStorage("detalle") private var detalle = false
     // Disco: lista abierta o cerrada (se recuerda), lo que espera un «sí» y los grupos que se ven enteros.
@@ -1027,7 +1044,7 @@ struct Panel: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(m.trabajando != nil)
-            .help("Cierra ya lo que es seguro cerrar: ayudantes de compilación y simuladores sin uso, y lo que Claude vea abandonado.")
+            .help("Cierra ayudantes de compilación, simuladores y emuladores sin uso, y lo que Claude vea abandonado.")
 
             Button("Ver antes") { m.liberar(simular: true) }
             .fixedSize()
@@ -1089,22 +1106,30 @@ struct Panel: View {
 
     func tarjetaOcupan(_ filas: [Ocupa], todas: Bool) -> some View {
         let mayor = max(filas.map(\.pct).max() ?? 1, 1)
-        let vistas = todas ? filas : Array(filas.prefix(3))
+        let vistas = todas ? filas : Array(filas.prefix(3)) + filas.dropFirst(3).filter { $0.cerrar != nil }
         return Tarjeta(titulo: "Quién carga más la memoria") {
             ForEach(vistas) { fila in
                 VStack(alignment: .leading, spacing: 3) {
                     let pct = Text(fila.pct < 1 ? "<1 %" : "\(Int(fila.pct)) %")
                         .font(.system(size: 12, design: .rounded)).monospacedDigit()
                     let nombre = Text(fila.nombre).font(.system(size: 12.5, weight: .medium)).lineLimit(1)
+                        .truncationMode(.middle)   // el final distingue a dos emuladores
                     let nota = Text(fila.nota).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     // Si la nota no cabe al lado del nombre, pasa a la línea de abajo.
-                    ViewThatFits(in: .horizontal) {
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            nombre.fixedSize(); nota.fixedSize(); Spacer(minLength: 4); pct
+                    HStack(spacing: 6) {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                nombre.fixedSize(); nota.fixedSize(); Spacer(minLength: 4); pct
+                            }
+                            VStack(alignment: .leading, spacing: 1) {
+                                HStack(alignment: .firstTextBaseline, spacing: 6) { nombre; Spacer(minLength: 4); pct }
+                                nota
+                            }
                         }
-                        VStack(alignment: .leading, spacing: 1) {
-                            HStack(alignment: .firstTextBaseline, spacing: 6) { nombre; Spacer(minLength: 4); pct }
-                            nota
+                        if let id = fila.cerrar, emuladorPorConfirmar != id {
+                            Button("Cerrar") { emuladorPorConfirmar = id }
+                                .controlSize(.small).fixedSize()
+                                .disabled(m.trabajando != nil)
                         }
                     }
                     Barra(parte: fila.pct / mayor,
@@ -1112,6 +1137,19 @@ struct Panel: View {
                     if todas, let detalle = fila.detalle {
                         Text(detalle).font(.caption2).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let id = fila.cerrar, emuladorPorConfirmar == id {
+                        Text("¿Cerrar \(fila.nombre)? Lo que esté haciendo dentro se pierde. Claude y tus proyectos siguen abiertos.")
+                            .font(.callout).fixedSize(horizontal: false, vertical: true)
+                        HStack {
+                            Button("Cerrar", role: .destructive) {
+                                emuladorPorConfirmar = nil
+                                m.cerrarEmulador(id)
+                            }
+                            .disabled(m.trabajando != nil)
+                            Button("Cancelar") { emuladorPorConfirmar = nil }
+                        }
+                        .controlSize(.small)
                     }
                 }
                 .help("Pide \(tamano(fila.mb)) (la columna Memoria del Monitor de Actividad, sumando sus procesos).")
@@ -1367,6 +1405,13 @@ struct Panel: View {
 
     var tarjetaAutomatico: some View {
         Tarjeta(titulo: "Automático") {
+            if m.datos?.emulador != nil {
+                Toggle(isOn: Binding(get: { m.emulador }, set: { m.cambiar("emulador", $0) })) {
+                    Text("Cerrar emuladores de Android sin uso").font(.system(size: 12.5))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .disabled(m.guardandoInterruptor)
+            }
             Toggle(isOn: Binding(get: { m.simuladores }, set: { m.cambiar("simuladores", $0) })) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Apagar simuladores sin uso").font(.system(size: 12.5))
