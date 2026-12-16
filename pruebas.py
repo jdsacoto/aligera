@@ -104,9 +104,23 @@ def solo_en_esta_mac(host, *args, **opciones):
     raise OSError("las pruebas no salen a internet")
 
 
+def fingir_el_sdk():
+    """Aligera se instala sin el SDK de Claude: las pruebas también deben poder correr sin él."""
+    try:
+        import anthropic  # noqa: F401
+    except ImportError:
+        error = type("AnthropicError", (Exception,), {})
+        nombres = ("AuthenticationError", "PermissionDeniedError", "RateLimitError", "APIStatusError", "APIConnectionError")
+        falso = patch.dict(sys.modules, {"anthropic": SimpleNamespace(
+            AnthropicError=error, **{nombre: type(nombre, (error,), {}) for nombre in nombres})})
+        falso.start()
+        unittest.addModuleCleanup(falso.stop)
+
+
 def setUpModule():
     socket.getaddrinfo = solo_en_esta_mac
     aislar_ajustes()
+    fingir_el_sdk()
 
 
 def tearDownModule():
