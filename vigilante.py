@@ -55,6 +55,7 @@ RUTA_ESTADO = DIR / "estado.json"   # solo lo escribe la revisión automática
 RUTA_PAUSA = DIR / "pausa.json"     # lo escribe el comando `pausar`
 RUTA_LOG = Path.home() / "Library" / "Logs" / "vigilante-ram.log"
 RUTA_DIARIO = DIR / "aprendizaje.jsonl"   # qué decidieron las reglas y qué pasó después
+RUTA_FRENTES = DIR / "frentes.json"       # la app de la barra anota aquí cuándo se usó cada app
 # Solo para mejorar las reglas: una clave de API que el usuario guarda por su cuenta (permisos 600).
 # Se usa si no hay sesión de `ant auth login` ni ANTHROPIC_API_KEY.
 RUTA_CLAVE = DIR / "clave-api"
@@ -104,7 +105,7 @@ CONFIG_BASE = {
         "minutos_entre_consultas": 30,
         # Si Claude coincidió con las reglas, espera más la próxima vez.
         "minutos_si_no_hubo_nada": 120,
-        # Desde el 2026-12-15 vale para las reglas de apps: con False solo avisan.
+        # De las versiones hasta la 1.5.1. Ahora el cierre es `apps.cerrar` (ver cargar_config).
         "puede_cerrar_apps": True,
         "candidato_min_mb": 300,
         "minutos_sin_uso_para_cerrar": 30,
@@ -259,6 +260,15 @@ def leer_ajustes_propios(ruta):
         raise ValueError("los ajustes deben estar dentro de llaves")
     if not isinstance(datos.get("disco", {}), dict):
         raise ValueError("los ajustes de disco deben estar dentro de llaves")
+    for seccion in ("apps", "claude", "reglas"):
+        if not isinstance(datos.get(seccion, {}), dict):
+            raise ValueError("los ajustes de «%s» deben estar dentro de llaves" % seccion)
+    for clave, valor in datos.get("apps", {}).items():
+        if clave == "cerrar":
+            if not isinstance(valor, bool):
+                raise ValueError("«cerrar», en «apps», debe ser true o false")
+        elif clave in reglas.AJUSTES and (isinstance(valor, bool) or not isinstance(valor, (int, float)) or valor < 0):
+            raise ValueError("«%s», en «apps», debe ser un número, sin comillas" % clave)
     return datos
 
 
@@ -268,13 +278,19 @@ def cargar_config(ruta=None):
     except ValueError as e:
         return mezclar(CONFIG_BASE, {
             "_error_config": str(e),
-            "claude": {"activo": False, "puede_cerrar_apps": False},
+            "claude": {"activo": False},
+            "apps": {"cerrar": False},
             "reglas": dict.fromkeys(CONFIG_BASE["reglas"], False),
             "simulador_sin_presion": False,
             "emulador_sin_presion": False,
         })
     propio.pop("_error_config", None)  # la marca describe la lectura actual
-    return mezclar(CONFIG_BASE, propio)
+    cfg = mezclar(CONFIG_BASE, propio)
+    if "cerrar" not in propio.get("apps", {}):
+        # Hasta la 1.5.1 cerraba Claude, y sin él no se cerraba ninguna app. Quien lo tenía apagado
+        # no debe encontrarse el cierre encendido al actualizar.
+        cfg["apps"] = dict(cfg["apps"], cerrar=bool(cfg["claude"]["activo"] and cfg["claude"]["puede_cerrar_apps"]))
+    return cfg
 
 
 def mensaje_de_config(error):
@@ -754,6 +770,51 @@ def ruta_del_pid(pid):
     return os.fsdecode(ruta.value) if leer and leer(pid, ruta, len(ruta)) > 0 else ""
 
 
+class Rectangulo(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_double) for n in ("x", "y", "ancho", "alto")]
+
+
+def ventanas_en_pantalla():
+    """(pid, x, y, ancho, alto, opaca) de cada ventana normal que hay en las pantallas, de delante
+    hacia atrás; None si no se pudo saber. No pide permisos: no lee títulos ni contenido."""
+    try:
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        puntero = ctypes.c_void_p
+        cg.CGWindowListCopyWindowInfo.argtypes, cg.CGWindowListCopyWindowInfo.restype = (ctypes.c_uint32,) * 2, puntero
+        cg.CGRectMakeWithDictionaryRepresentation.argtypes = (puntero, puntero)
+        cg.CGRectMakeWithDictionaryRepresentation.restype = ctypes.c_bool
+        cf.CFArrayGetCount.argtypes, cf.CFArrayGetCount.restype = (puntero,), ctypes.c_long
+        cf.CFArrayGetValueAtIndex.argtypes, cf.CFArrayGetValueAtIndex.restype = (puntero, ctypes.c_long), puntero
+        cf.CFDictionaryGetValue.argtypes, cf.CFDictionaryGetValue.restype = (puntero, puntero), puntero
+        cf.CFNumberGetValue.argtypes, cf.CFNumberGetValue.restype = (puntero, ctypes.c_long, puntero), ctypes.c_bool
+        cf.CFRelease.argtypes, cf.CFRelease.restype = (puntero,), None
+        dueno, capa, alfa, marco = (puntero.in_dll(cg, "kCGWindow" + n) for n in ("OwnerPID", "Layer", "Alpha", "Bounds"))
+    except (OSError, AttributeError, ValueError):
+        return None
+
+    def numero(ficha, clave):
+        valor, ref = ctypes.c_double(), cf.CFDictionaryGetValue(ficha, clave)
+        return valor.value if ref and cf.CFNumberGetValue(ref, 13, ctypes.byref(valor)) else None   # 13: double
+
+    lista = cg.CGWindowListCopyWindowInfo(1 | 16, 0)   # solo las que se ven, sin el escritorio
+    if not lista:
+        return None
+    try:
+        ventanas = []
+        for i in range(cf.CFArrayGetCount(lista)):
+            ficha = cf.CFArrayGetValueAtIndex(lista, i)
+            pid, rect, caja = numero(ficha, dueno), Rectangulo(), cf.CFDictionaryGetValue(ficha, marco)
+            if pid is None or numero(ficha, capa) != 0 or not caja:
+                continue
+            transparencia = numero(ficha, alfa)
+            if transparencia and cg.CGRectMakeWithDictionaryRepresentation(caja, ctypes.byref(rect)):
+                ventanas.append((int(pid), rect.x, rect.y, rect.ancho, rect.alto, transparencia >= 0.9))
+        return ventanas
+    finally:
+        cf.CFRelease(lista)
+
+
 class InfoBSD(ctypes.Structure):
     # struct proc_bsdinfo de sys/proc_info.h (MAXCOMLEN = 16).
     _fields_ = ([(n, ctypes.c_uint32) for n in (
@@ -1140,11 +1201,12 @@ def limpieza_de_disco(sis, cfg, estado, ahora, simular, ya, con_pruebas, sin_des
 # ------------------------------------------------------- candidatos y Claude
 
 def armar_candidatos(procesos, apps, estado, cfg, ahora, ya_atendidos=(), emuladores=(), despiertos=None,
-                     categoria_de=lambda ruta: None):
+                     categoria_de=lambda ruta: None, a_la_vista=None):
     """Apps y procesos grandes que no están protegidos ni al frente.
 
     `ya_atendidos`: pids de los que ya se ocuparon las reglas.
     `despiertos`: pids que no dejan dormir la Mac; None si no se pudo saber.
+    `a_la_vista`: pids con una ventana que se ve en alguna pantalla; None si no se pudo saber.
     """
     ccfg = cfg["claude"]
     nunca = set(cfg["nunca_tocar"])
@@ -1187,10 +1249,11 @@ def armar_candidatos(procesos, apps, estado, cfg, ahora, ya_atendidos=(), emulad
             "memoria_mb": round(mem), "cpu_pct": round(sum(p["cpu"] for p in suyos), 1),
             "minutos_sin_usar": min(sin_usar, edad) if edad is not None else None,
             "minutos_abierta": edad,
-            "minutos_presente": reglas.minutos_presente(estado, app["bundle"], edad),
+            "minutos_presente": reglas.minutos_presente(estado, app["bundle"], edad, ahora),
             "minutos_quieta": reglas.minutos_quieta(estado, app["bundle"], edad, ahora),
             "categoria": categoria_de(app["ruta"]),
             "despierta": None if despiertos is None else bool(arboles[app["bundle"]] & despiertos),
+            "a_la_vista": None if a_la_vista is None else bool(arboles[app["bundle"]] & a_la_vista),
             # Una consola, un servidor o una compilación que esta app abrió y que se cortaría con ella.
             "con_otros_dentro": any(ruta_de_app(procesos[pid]["comando"]) != app["ruta"]
                                     for pid in arboles[app["bundle"]] if pid != app["pid"]),
@@ -1249,7 +1312,8 @@ Recibes una lista de candidatos: apps con ventana y procesos de fondo que piden 
 - minutos_quieta: minutos seguidos casi sin CPU.
 - despierta: pide que la Mac no se duerma (suele ser una reproducción, una llamada o una descarga).
 - con_otros_dentro: abrió otros programas (una consola, un servidor) que se cortarían con ella.
-- categoria: la que declara la app.
+- a_la_vista: tiene una ventana visible en alguna pantalla, aunque no esté al frente.
+- categoria: la que declara la app («navegador» y «correo» los reconoce Aligera).
 
 Un dato en null no se pudo medir. Decide para cada candidato una acción:
 
@@ -1257,7 +1321,7 @@ Un dato en null no se pudo medir. Decide para cada candidato una acción:
 - "avisar": probablemente sobra, pero cerrarlo podría interrumpir algo. La persona recibiría una notificación y decidiría.
 - "dejar": está en uso, es pequeño frente al problema, o cerrarlo no vale la molestia.
 
-Criterio: la persona quiere recuperar memoria de lo que ya no usa, pero perder trabajo o que se corte algo que estaba corriendo le cuesta mucho más que tener la Mac lenta un rato. Los avisos que no puede aprovechar también le cuestan. Ante la duda entre cerrar y avisar, avisa. Si con cerrar uno o dos candidatos grandes alcanza, deja el resto en paz.
+Criterio: la persona quiere recuperar memoria de lo que ya no usa, pero perder trabajo o que se corte algo que estaba corriendo le cuesta mucho más que tener la Mac lenta un rato. Los avisos que no puede aprovechar también le cuestan. Ante la duda entre cerrar y avisar, avisa. En cada revisión se cierra como mucho una app; si no alcanza, la siguiente va tres minutos después. Si con cerrar uno o dos candidatos grandes alcanza, deja el resto en paz.
 
 Del emulador de Android se ocupa otra regla.
 
@@ -1369,10 +1433,12 @@ def consultar_claude(cliente, cfg, candidatos, contexto):
         datos = json.loads(texto or "")
     except ValueError:
         raise ConsultaFallida("la respuesta de Claude no fue JSON válido")
+    if not isinstance(datos, dict) or not isinstance(datos.get("decisiones"), list):
+        raise ConsultaFallida("la respuesta de Claude no trae decisiones")
     uso = getattr(respuesta, "usage", None)
     return {
-        "decisiones": datos.get("decisiones", []),
-        "resumen": datos.get("resumen", ""),
+        "decisiones": [d for d in datos["decisiones"] if isinstance(d, dict) and isinstance(d.get("id"), str)],
+        "resumen": str(datos.get("resumen") or "")[:600],
         "regla_sugerida": str(datos.get("regla_sugerida") or "")[:300],
         "uso": {"entrada": getattr(uso, "input_tokens", None), "salida": getattr(uso, "output_tokens", None),
                 "modelo": getattr(respuesta, "model", ccfg["modelo"])},
@@ -1397,7 +1463,7 @@ def filtrar_decisiones(decisiones, candidatos, cfg):
         if accion == "cerrar":
             sin_usar = c["minutos_sin_usar"]
             permitido = (
-                c["tipo"] == "app" and ccfg["puede_cerrar_apps"] and c["bundle"] not in solo_avisar
+                c["tipo"] == "app" and cfg["apps"]["cerrar"] and c["bundle"] not in solo_avisar
                 and sin_usar is not None and sin_usar >= ccfg["minutos_sin_uso_para_cerrar"]
             )
             if not permitido:
@@ -1410,9 +1476,17 @@ def filtrar_decisiones(decisiones, candidatos, cfg):
         acciones.append({
             "tipo": "cerrar_app" if accion == "cerrar" else "avisar",
             "pid": c["pid"], "bundle": c["bundle"], "nombre": c["nombre"],
-            "mem_mb": c["memoria_mb"], "origen": "regla", "motivo": motivo,
+            "mem_mb": c["memoria_mb"], "origen": "regla", "motivo": motivo, "regla": d.get("regla"),
         })
     return acciones
+
+
+def cierre_permitido(sis, bundle, forzar):
+    """Se relee justo antes de cerrar: desde que empezó la revisión la persona pudo pausar o cambiar ajustes."""
+    cfg = cargar_config()
+    return (cfg["reglas"].get("apps") and cfg["apps"]["cerrar"]
+            and bundle not in cfg["nunca_tocar"] and bundle not in cfg["solo_avisar"]
+            and (forzar or cargar_json(RUTA_PAUSA, {}).get("hasta", 0) <= sis.ahora()))
 
 
 # ------------------------------------------------------------------- sistema
@@ -1556,9 +1630,22 @@ class Sistema:
     def categoria_de_app(self, ruta):
         try:
             with open(os.path.join(ruta, "Contents", "Info.plist"), "rb") as f:
-                return plistlib.load(f).get("LSApplicationCategoryType")
+                return reglas.categoria_de_info(plistlib.load(f))
         except Exception:   # sin Info.plist legible no hay categoría: las demás reglas siguen valiendo
             return None
+
+    def a_la_vista(self):
+        """Pids con una ventana que se ve en alguna pantalla; None si no se sabe."""
+        ventanas = ventanas_en_pantalla()
+        return None if ventanas is None else reglas.a_la_vista(ventanas)
+
+    def frentes(self):
+        """{bundle: cuándo} según la app de la barra, que ve cada cambio de app al momento."""
+        return cargar_json(RUTA_FRENTES, {})
+
+    def despierto(self):
+        """Segundos desde que arrancó la Mac, sin contar los que durmió."""
+        return time.clock_gettime(time.CLOCK_UPTIME_RAW)
 
     def en_diario(self, registro):
         reglas.anotar_en_diario(RUTA_DIARIO, dict(registro, cuando=round(self.ahora())))
@@ -1859,7 +1946,8 @@ def ejecutar(sis, accion, simular):
     return False
 
 
-def ciclo(sis, cfg, estado, simular=False, forzar=False, consultar=None, crear=crear_cliente):
+def ciclo(sis, cfg, estado, simular=False, forzar=False, consultar=None, crear=crear_cliente,
+          antes_de_consultar=lambda informe: None):
     """Una revisión completa. Devuelve un informe (dict) de lo visto y lo hecho.
 
     Al simular no cierra nada ni cambia los tiempos de espera guardados.
@@ -1888,9 +1976,12 @@ def ciclo(sis, cfg, estado, simular=False, forzar=False, consultar=None, crear=c
     if seguir_android or cfg["reglas"].get("simulador") or cfg["reglas"].get("apps"):
         ligeros = sis.procesos_ligeros()
     if cfg["reglas"].get("apps") and not simular and not forzar:
-        informe["aprendido"] = reglas.registrar_uso(estado, apps, ligeros, sis.inactividad_min(), ahora, cfg, ruta_de_app)
+        informe["aprendido"] = reglas.registrar_uso(estado, apps, ligeros, sis.inactividad_min(), ahora, cfg, ruta_de_app,
+                                                     sis.despierto())
         for evento in informe["aprendido"]:
             sis.en_diario(evento)
+    frentes = sis.frentes()
+    reglas.sumar_frentes(estado, {a["bundle"]: frentes.get(a["bundle"]) for a in apps if a["bundle"]}, ahora)
     if seguir_android and not en_pausa:
         emuladores = emuladores_android(sis, ligeros)
         # El simulacro y «Liberar ahora» leen el uso observado por el tick. Otro sondeo, sin guardar
@@ -1961,7 +2052,7 @@ def ciclo(sis, cfg, estado, simular=False, forzar=False, consultar=None, crear=c
     atendidos = {a["pid"] for a in hechas + cierres if "pid" in a}
     actuales = emuladores_android(sis, procesos) if emuladores else []
     candidatos = armar_candidatos(procesos, apps, estado, cfg, ahora, atendidos, actuales,
-                                  sis.despiertos(), sis.categoria_de_app)
+                                  sis.despiertos(), sis.categoria_de_app, sis.a_la_vista())
     informe["candidatos"] = candidatos
     juicio = []
     if candidatos and cfg["reglas"].get("apps"):
@@ -1985,13 +2076,17 @@ def ciclo(sis, cfg, estado, simular=False, forzar=False, consultar=None, crear=c
             if not simular:
                 avisados[clave] = ahora
                 estado.setdefault("nombres_avisados", {})[clave] = accion["nombre"]
-                sis.en_diario({"tipo": "aviso", "nombre": accion["nombre"], "mem_mb": accion["mem_mb"]})
+                sis.en_diario({"tipo": "aviso", "nombre": accion["nombre"], "mem_mb": accion["mem_mb"],
+                               "regla": accion["regla"]})
             informe["avisos"].append(accion)
             continue
         if not simular:
             instancias = [a for a in sis.apps() if a["bundle"] == accion["bundle"]]
             actual = next((a for a in instancias if a["pid"] == accion["pid"]), None)
-            if not actual or actual["al_frente"]:
+            if actual and not cierre_permitido(sis, accion["bundle"], forzar):
+                informe["notas"].append("No cerré %s: acabas de pausar o de cambiar los ajustes." % accion["nombre"])
+                continue
+            if not actual or actual["al_frente"] or (sis.frentes().get(accion["bundle"]) or 0) > ahora:
                 motivo = "la volviste a abrir o la estás usando" if instancias else "ya estaba cerrada"
                 nota = "No cerré %s: %s." % (accion["nombre"], motivo)
                 informe["notas"].append(nota)
@@ -2002,21 +2097,29 @@ def ciclo(sis, cfg, estado, simular=False, forzar=False, consultar=None, crear=c
         informe["acciones"].append(accion)
         if simular:
             continue
-        sis.en_diario({"tipo": "cierre", "nombre": accion["nombre"], "mem_mb": accion["mem_mb"], "cerrada": accion["hecho"]})
+        sis.en_diario({"tipo": "cierre", "nombre": accion["nombre"], "mem_mb": accion["mem_mb"], "cerrada": accion["hecho"],
+                       "regla": accion["regla"]})
+        ficha = {"cuando": sis.ahora(), "nombre": accion["nombre"], "regla": accion["regla"],
+                 "quedan": [a["pid"] for a in instancias if a["pid"] != accion["pid"]]}
         if accion["hecho"]:
-            estado.setdefault("cerradas", {})[accion["bundle"]] = {"cuando": sis.ahora(), "nombre": accion["nombre"]}
+            estado.setdefault("cerradas", {})[accion["bundle"]] = ficha
         else:
+            # Con poca memoria puede tardar más de lo que se espera aquí: la próxima revisión lo mira otra vez.
+            antes = deepcopy(estado.get("aprendido", {}).get(accion["bundle"]))
+            estado.setdefault("pendientes", {})[accion["bundle"]] = dict(ficha, pid=accion["pid"], antes=antes)
             # Puede estar preguntando si guarda los cambios: insistir cada pocos minutos sería peor.
             reglas.no_cerrar(estado, accion["bundle"], accion["nombre"],
                              sis.ahora() + ajustes["horas_si_no_se_cerro"] * 3600, "no_se_cerro")
 
     # 3) Para mejorar las reglas: en lo dudoso, qué habría hecho Claude. Ya no cambia nada de esta revisión.
     if juicio:
-        comparar_con_claude(sis, cfg, estado, informe, vistos, juicio, contexto, ahora, simular, forzar, consultar, crear)
+        comparar_con_claude(sis, cfg, estado, informe, vistos, juicio, contexto, ahora, simular, forzar, consultar, crear,
+                            antes_de_consultar)
     return informe
 
 
-def comparar_con_claude(sis, cfg, estado, informe, candidatos, juicio, contexto, ahora, simular, forzar, consultar, crear):
+def comparar_con_claude(sis, cfg, estado, informe, candidatos, juicio, contexto, ahora, simular, forzar, consultar, crear,
+                        antes_de_consultar):
     """Anota la situación en el diario y, si toca, la respuesta de Claude junto a la de las reglas."""
     ccfg = cfg["claude"]
     espera = estado.get("espera_consulta_min", ccfg["minutos_entre_consultas"]) * 60
@@ -2025,28 +2128,34 @@ def comparar_con_claude(sis, cfg, estado, informe, candidatos, juicio, contexto,
                      and ahora - estado.get("ultima_consulta", 0) >= espera)
     de_claude = None
     if consultar and ccfg["activo"]:
+        siguiente = ccfg["minutos_entre_consultas"]
+        if not simular:
+            # La respuesta puede tardar minutos: lo que ya se hizo se avisa y se guarda antes.
+            estado["ultima_consulta"], estado["espera_consulta_min"] = ahora, siguiente
+            antes_de_consultar(informe)
         try:
             resultado = consultar_claude(crear(), cfg, candidatos, contexto)
+            diferencias = reglas.comparar(juicio, resultado["decisiones"], candidatos, cfg["apps"]["cerrar"])
         except ConsultaFallida as e:
             informe["consulta"] = {"error": str(e)}
-            siguiente = ccfg["minutos_entre_consultas"]
+        except Exception as e:   # comparar es un extra: un fallo aquí no puede estropear la revisión
+            informe["consulta"] = {"error": "%s: %s" % (type(e).__name__, str(e)[:160])}
         else:
-            diferencias = reglas.comparar(juicio, resultado["decisiones"], candidatos)
             informe["consulta"] = dict(resultado, diferencias=diferencias)
             de_claude = {k: informe["consulta"][k] for k in ("decisiones", "resumen", "regla_sugerida", "diferencias")}
             siguiente = ccfg["minutos_entre_consultas"] if diferencias else ccfg["minutos_si_no_hubo_nada"]
         if not simular:
-            estado["ultima_consulta"] = ahora
             estado["espera_consulta_min"] = siguiente
     if simular:
         return
     # La misma situación se repite cada 3 minutos: basta con anotarla una vez.
-    firma = sorted("%s|%s|%s" % (c["nombre"], d["regla"], d["accion"]) for c, d in zip(candidatos, juicio))
+    firma = sorted("%s|%s|%s" % (c["nombre"], d["regla"], d["accion"]) for c, d in zip(candidatos, juicio) if not d["clara"])
     if firma != estado.get("ultima_firma") or de_claude:
         estado["ultima_firma"] = firma
         sis.en_diario({"tipo": "revision", "estado": contexto, "al_liberar": forzar,
                        "candidatos": [{k: c[k] for k in reglas.VISIBLES if k in c} for c in candidatos],
-                       "reglas": [{k: d[k] for k in ("id", "regla", "accion")} for d in juicio], "claude": de_claude})
+                       "reglas": [{k: d[k] for k in ("id", "regla", "accion")} for d in juicio], "claude": de_claude,
+                       "con": reglas.huella(cfg["apps"])})
 
 
 def revision_de_disco(sis, cfg, estado, simular=False):
@@ -2123,6 +2232,16 @@ def frase_de_comparacion(consulta):
                                          for d in consulta["diferencias"])
 
 
+def informar_consulta(sis, informe):
+    consulta = informe.get("consulta")
+    if consulta and consulta.get("error"):
+        sis.anotar("Consulta a Claude fallida: %s" % consulta["error"])
+    elif consulta:
+        uso = consulta["uso"]
+        sis.anotar("Consulta a Claude (%s, %s tokens de entrada, %s de salida): %s. %s"
+                   % (uso["modelo"], uso["entrada"], uso["salida"], frase_de_comparacion(consulta), consulta["resumen"]))
+
+
 def informar(sis, cfg, informe, estado):
     """Deja registro y manda las notificaciones de una revisión real."""
     mem = informe["memoria"]
@@ -2134,14 +2253,10 @@ def informar(sis, cfg, informe, estado):
         if evento["tipo"] == "reabierta":
             sis.anotar("[regla] Volviste a abrir %s a los %d min de cerrarla: no la cerraré sola en %d días."
                        % (evento["nombre"], round(evento["minutos"]), evento["dias"]))
-    consulta = informe.get("consulta")
-    if consulta and consulta.get("error"):
-        sis.anotar("Consulta a Claude fallida: %s" % consulta["error"])
-    elif consulta:
-        uso = consulta["uso"]
-        sis.anotar("Consulta a Claude (%s, %s tokens de entrada, %s de salida): %s. %s"
-                   % (uso["modelo"], uso["entrada"], uso["salida"], frase_de_comparacion(consulta), consulta["resumen"]))
-    nada = informe["revisado"] and not informe["acciones"] and not informe["avisos"] and not consulta
+        elif evento["tipo"] == "cierre_tardio":
+            sis.anotar("[regla] %s terminó de cerrarse." % evento["nombre"])
+    informar_consulta(sis, informe)
+    nada = informe["revisado"] and not informe["acciones"] and not informe["avisos"] and not informe.get("consulta")
     if nada and sis.ahora() - estado.get("ultimo_registro_sin_nada", 0) >= 1800:
         estado["ultimo_registro_sin_nada"] = sis.ahora()
         detalle = " (%d %% disponible)" % mem["libre_pct"] if mem.get("medida_ok", True) else ""
@@ -2194,17 +2309,20 @@ def hay_credencial():
     return (Path.home() / ".config" / "anthropic" / "credentials" / "default.json").exists()
 
 
-def modo_mejora():
-    """¿Es la Mac de quien mejora las reglas? Ahí, y solo ahí, se compara con Claude.
+def copia_de_desarrollo():
+    """¿Es la copia donde se programa Aligera, y no una instalada?"""
+    return (DIR / ".git").exists()
 
-    Hace falta una clave guardada a propósito, o la copia de desarrollo con una sesión de la API.
+
+def modo_mejora():
+    """Solo se compara con Claude en la copia de desarrollo y con una clave puesta en Aligera a propósito.
+
+    Una sesión de la API abierta para otra cosa, o la clave que alguien guardó en una versión anterior, no bastan.
     """
     try:
-        if RUTA_CLAVE.stat().st_size > 0:
-            return True
+        return copia_de_desarrollo() and RUTA_CLAVE.stat().st_size > 0
     except OSError:
-        pass
-    return (DIR / ".git").exists() and hay_credencial()
+        return False
 
 
 def fila_de_emulador(emu, estado, cfg, ahora, presion):
@@ -2510,7 +2628,7 @@ def cerrar_a_pedido(sis, args, cfg):
 
 
 # Lo que escriben a la vez la revisión de cada minuto y «Liberar ahora» (una ficha por app).
-DE_LAS_REGLAS = ("cerradas", "aprendido", "ultimo_aviso", "nombres_avisados")
+DE_LAS_REGLAS = ("cerradas", "pendientes", "aprendido", "ultimo_aviso", "nombres_avisados")
 
 
 def combinar_cambios(antes, local, guardado):
@@ -2597,9 +2715,23 @@ def principal(argv):
                 # El ciclo registra cada simulador encendido como recién visto.
                 estado.pop("sim_ultimo_uso", None)
                 estado.pop("emuladores", None)
-            informe = ciclo(sis, cfg, estado, simular=simular)
+            contado = []
+
+            def contar_y_guardar(informe):
+                informar(sis, cfg, informe, estado)
+                guardar_estado()
+                contado.append(True)
+
+            informe = ciclo(sis, cfg, estado, simular=simular, antes_de_consultar=contar_y_guardar)
             if simular:
                 imprimir_informe(informe, cfg)
+                return 0
+            if contado:
+                # Mientras Claude respondía pudo haber otra revisión: solo se añade lo de la consulta.
+                informar_consulta(sis, informe)
+                fresco = cargar_json(RUTA_ESTADO, {})
+                fresco.update({k: estado[k] for k in ("espera_consulta_min", "ultima_firma") if k in estado})
+                guardar_json(RUTA_ESTADO, fresco)
                 return 0
             informar(sis, cfg, informe, estado)
         except Exception as e:  # que un fallo quede anotado en una línea, no en silencio
@@ -2618,7 +2750,7 @@ def principal(argv):
         informe = ciclo(sis, cfg, estado, simular=True, forzar=(orden == "revisar"), consultar=consultar)
         imprimir_informe(informe, cfg)
         if consultar and not cfg["claude"]["activo"]:
-            print("Para comparar con Claude hace falta tu clave de la API y el interruptor «claude» encendido.")
+            print("Para comparar con Claude hace falta la copia de desarrollo, tu clave de la API y el interruptor «claude» encendido.")
         pausa = estado.get("pausado_hasta", 0) - sis.ahora()
         if pausa > 0:
             print("En pausa %d min más." % (pausa / 60 + 1))
@@ -2648,8 +2780,8 @@ def principal(argv):
             "error_config": cfg.get("_error_config"),
             "libre_pct": mem["libre_pct"], "swap_mb": round(mem["swap_mb"]), "nivel": mem["nivel_presion"],
             "total_gb": round(sis.total_gb(), 1), "presion": hay_presion(mem, cfg), "memoria": mem,
-            "credencial": hay_credencial(), "mejora": modo_mejora() or (DIR / ".git").exists(), "consulta": cfg["claude"]["activo"],
-            "cierre": cfg["claude"]["puede_cerrar_apps"], "avisos": cfg["notificaciones"],
+            "credencial": hay_credencial(), "mejora": copia_de_desarrollo(), "consulta": cfg["claude"]["activo"],
+            "cierre": cfg["apps"]["cerrar"], "avisos": cfg["notificaciones"],
             "simuladores": bool(cfg["reglas"].get("simulador") and cfg.get("simulador_sin_presion")),
             "minutos_simuladores": cfg["simulador_minutos_sin_uso"],
             "disco": bool(cfg["reglas"].get("disco_simuladores")),
@@ -2691,7 +2823,8 @@ def principal(argv):
         imprimir_disco(informe, cfg)
         return 0
     if orden == "aprender":  # qué decidieron las reglas, qué pasó después y en qué discrepa Claude
-        resumen = reglas.resumir_diario(reglas.leer_diario(RUTA_DIARIO), estado, sis.ahora())
+        resumen = reglas.resumir_diario(reglas.leer_diario(RUTA_DIARIO), estado, sis.ahora(),
+                                        None if "--todo" in argv else reglas.huella(cfg["apps"]))
         print(json.dumps(resumen, ensure_ascii=False) if "--json" in argv else reglas.texto_del_resumen(resumen))
         return 0
     if orden == "anotar":  # una línea en el registro (la usa el icono)
@@ -2703,7 +2836,7 @@ def principal(argv):
             propio = leer_ajustes_propios(RUTA_CONFIG)
         except ValueError as e:
             return avisar_config_danada(orden, argv[2:], e)
-        donde = {"claude": ("claude", "activo"), "cierre": ("claude", "puede_cerrar_apps"),
+        donde = {"claude": ("claude", "activo"), "cierre": ("apps", "cerrar"),
                  "avisos": (None, "notificaciones"),
                  "simuladores": (None, "simulador_sin_presion"),
                  "emulador": ("reglas", "emulador"),
@@ -2713,6 +2846,8 @@ def principal(argv):
             return 2
         seccion, clave = donde
         if len(argv) > 3:
+            if argv[2] == "claude" and "cerrar" not in propio.get("apps", {}):
+                propio.setdefault("apps", {})["cerrar"] = cargar_config()["apps"]["cerrar"]   # que no cambie con él
             destino = propio.setdefault(seccion, {}) if seccion else propio
             destino[clave] = argv[3].lower() in ("si", "sí", "on", "1", "true")
             guardar_json(RUTA_CONFIG, propio)
@@ -2720,7 +2855,7 @@ def principal(argv):
             cfg = cargar_config()
         print("si" if (cfg[seccion] if seccion else cfg)[clave] else "no")
         return 0
-    print("Uso: vigilante.py tick | estado | revisar [--consultar] | aprender [--json] | disco [--simular] | "
+    print("Uso: vigilante.py tick | estado | revisar [--consultar] | aprender [--todo] [--json] | disco [--simular] | "
           "disco analizar|informe|aplicar|ajustes|ajuste|carpeta … | "
           "cerrar emulador [--id <identidad>] [--json] | pausar [min] | reanudar | interruptor …")
     return 2

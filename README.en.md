@@ -74,26 +74,29 @@ When memory is low and the steps above are not enough, Aligera looks at what use
 
 - you have spent **60 minutes at the Mac without opening it**. Time when nobody touches the keyboard or mouse does not count: if you go to sleep, everything is still open in the morning;
 - it has used almost no CPU for 30 minutes, helpers included;
+- it has no window in view on any screen, even on another monitor or in Split View;
 - it is not keeping the Mac awake, as apps do while playing, recording, calling or downloading;
 - it uses 500 MB or more;
 - it has not opened other programs that would be cut off with it, such as a shell or a server;
-- it is not a browser, mail, chat, player, game, finance app, virtual machine, terminal or development tool. It only warns about those, if they use 1 GB or more.
+- it is not a browser or mail app (recognized by the links they open), nor a chat, player, game, finance app, virtual machine, terminal or development tool that is known or declares itself as such. It only warns about those, if they use 1 GB or more.
 
-It closes one per check, the largest, and continues three minutes later if memory is still low. «Liberar ahora» (Free up now) uses the same rules with 30 minutes instead of 60 and can close several. If 35% or more of the memory is available, it closes no apps.
+It closes one per check, the largest, and continues three minutes later if memory is still low. «Liberar ahora» (Free up now) uses the same rules with 30 minutes instead of 60 and can close several. If 35% or more of the memory is available and macOS does not report memory pressure, it closes no apps.
 
 **It learns from you, on your Mac.** If you reopen an app within 30 minutes, it will not close it on its own for 7 days (14 the second time, and so on). If an app refused to close, for example because it asked about unsaved changes, it does not try again for a day.
 
 It only warns, once a day, about a **background process** that has done nothing for 2 hours and uses 500 MB or more. Running tests or builds are neither touched nor reported. Warnings are not repeated within 4 hours and wait until you are at the Mac.
 
-You can turn closing off under «Más detalle → Automático → Cerrar apps que no estás usando» (Close apps you are not using); it then only warns. The numbers are in `config.json`, under `"apps"` (defaults at the top of `reglas.py`), and `reglas.apps` turns the whole section off.
+You can turn closing off under «Más detalle → Automático → Cerrar apps que no estás usando» (Close apps you are not using); it then only warns. The default numbers are at the top of `reglas.py`. To change one, add it to your `config.json`, for example `"apps": {"minutos_presente": 90}`. `"reglas": {"apps": false}` turns the whole section off.
+
+To know what you use, the menu bar app records when each app was last in front (`frentes.json`, which forgets anything older than two days).
 
 ### Improving the rules
 
-Each situation goes into a diary, `aprendizaje.jsonl`: what was using memory, what each rule decided and what happened next. `vigilante-ram aprender` summarizes it.
+Each situation goes into a diary, `aprendizaje.jsonl`: what was using memory, what each rule decided and what happened next. `vigilante-ram aprender` summarizes it. Each record says which rules and settings decided, so the summary starts over after a change; `--todo` includes the earlier ones.
 
-Whoever develops Aligera can also compare those decisions with Claude’s. This needs the development copy and your own API key, entered under «Más detalle → Mejorar las reglas» (More detail → Improve the rules) and saved in `clave-api`, readable only by your user. **Claude does not close or warn about anything**: its answer is recorded next to the rules’ to see where they differ. It is asked only about unclear cases, at most every 30 minutes (120 if it agreed). The default model is `claude-opus-5-5` with «low» effort.
+Whoever develops Aligera can also compare those decisions with Claude’s. This needs both the development copy (this repository, cloned) and your own API key, entered under «Más detalle → Mejorar las reglas» (More detail → Improve the rules) and saved in `clave-api`, readable only by your user. **Claude does not close or warn about anything**: its answer is recorded next to the rules’ to see where they differ. It is asked only about unclear cases, at most every 30 minutes (120 if it agreed). The default model is `claude-opus-5-5` with «low» effort.
 
-In that case, the API receives app names and, for other processes, the executable name (for an interpreter such as Node or Python, also the script name); memory, CPU and minute figures; each app’s category; the time, the app in front, the minutes without keyboard or mouse, whether Xcode tests are running, and how many Claude Code chats are open and how much they use. No paths, arguments or identifiers are sent.
+In that case, the API receives app names and, for other processes, the executable name (for an interpreter such as Node or Python, also the script name); memory, CPU and minute figures; each app’s category, whether it has a window in view, keeps the Mac awake or has opened other programs; the time, the app in front, the minutes without keyboard or mouse, whether Xcode tests are running, and how many Claude Code chats are open and how much they use. No paths, arguments or identifiers are sent.
 
 ### Safeguards
 
@@ -111,7 +114,7 @@ These override every rule:
 
 ### What leaves your Mac
 
-Nothing about what you use. The rules decide on your Mac, and what they record (`estado.json` and the diary `aprendizaje.jsonl`) stays in the watcher’s folder.
+Nothing about what you use. The rules decide on your Mac, and what they record (`estado.json`, `frentes.json` and the diary `aprendizaje.jsonl`) stays in the watcher’s folder.
 
 The exception is the Mac of whoever improves the rules, with their own key (see “Improving the rules”).
 
@@ -163,7 +166,7 @@ From the terminal:
 | `vigilante-ram estado` | Current memory and whether the service is running |
 | `vigilante-ram cerrar emulador [--id <identity>] [--json]` | Closes the specified emulator. Without an identity, it closes the only emulator running or lists the names and identities if several are running |
 | `vigilante-ram revisar` | Dry run: what it would close now and which rule decides on each item, without closing anything |
-| `vigilante-ram aprender [--json]` | Summary of the diary: what each rule decided, what happened next and where Claude disagrees |
+| `vigilante-ram aprender [--todo] [--json]` | Summary of the diary: what each rule decided, what happened next and where Claude disagrees |
 | `vigilante-ram revisar --consultar` | Dry run that compares the rules with Claude (to improve them; needs your key) |
 | `vigilante-ram disco --simular` | Dry run: which shut-down simulators it would clean and how much disk that would free |
 | `vigilante-ram disco` | Cleans the disk of shut-down simulators now, without waiting for the 6 hours |
@@ -200,7 +203,7 @@ From the terminal:
 | `instalar.sh` | Installer for development |
 | `VERSION` | Version of the app and the watcher |
 
-Not committed: `clave-api`, `estado.json`, `pausa.json`, `aprendizaje.jsonl` (the diary, with your app names), `disco.json` (the disk report, with your own paths) and `venv/`. The log is in `~/Library/Logs/vigilante-ram.log`.
+Not committed: `clave-api`, `estado.json`, `pausa.json`, `aprendizaje.jsonl` (the diary, with your app names), `frentes.json` (when you last used each one), `disco.json` (the disk report, with your own paths) and `venv/`. The log is in `~/Library/Logs/vigilante-ram.log`.
 
 After changing `icono/main.swift` or `icono/disco.swift`:
 

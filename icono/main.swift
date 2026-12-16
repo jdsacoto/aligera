@@ -38,6 +38,7 @@ let rutaPausa = carpeta.appendingPathComponent("pausa.json")
 let rutaEstado = carpeta.appendingPathComponent("estado.json")
 let rutaAjustes = carpeta.appendingPathComponent("config.json")
 let rutaClave = carpeta.appendingPathComponent("clave-api")
+let rutaFrentes = carpeta.appendingPathComponent("frentes.json")   // cuándo se usó cada app; se queda en esta Mac
 let rutaInformeDisco = carpeta.appendingPathComponent("disco.json")            // lo escribe `disco analizar`
 let rutaProgresoDisco = carpeta.appendingPathComponent("disco-progreso.json")  // por dónde va el análisis
 let etiquetaServicio = "local.vigilante-ram"
@@ -202,6 +203,15 @@ func versionEn(_ url: URL?) -> String? {
 
 func servicioEncendido() -> Bool {
     correr("/bin/launchctl", ["print", "gui/\(getuid())/\(etiquetaServicio)"]).codigo == 0
+}
+
+/// Anota que esa app se acaba de usar. Olvida lo de hace más de dos días.
+func anotarFrente(_ bundle: String, en ruta: URL, ahora: Double = Date().timeIntervalSince1970) {
+    let guardados = (try? Data(contentsOf: ruta)).flatMap { try? JSONDecoder().decode([String: Double].self, from: $0) }
+    var frentes = (guardados ?? [:]).filter { $0.value > ahora - 2 * 86400 && $0.value <= ahora }
+    frentes[bundle] = ahora
+    guard let datos = try? JSONEncoder().encode(frentes), (try? datos.write(to: ruta, options: .atomic)) != nil else { return }
+    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: ruta.path)
 }
 
 func hayClaveGuardada() -> Bool {
@@ -901,7 +911,11 @@ struct Panel: View {
             if let datos = m.datos, !datos.ocupan.isEmpty { tarjetaOcupan(datos.ocupan, todas: detalle) }
             if m.hayAnalisisDeDisco { tarjetaDisco }
             if detalle { tarjetaAutomatico }
-            if m.pidiendoClave || (detalle && (m.hayClave || m.datos?.mejora ?? false)) { tarjetaClaude }
+            if m.pidiendoClave || (detalle && (m.datos?.mejora ?? false)) {
+                tarjetaClaude
+            } else if detalle && m.hayClave && m.datos?.mejora == false {
+                tarjetaClaveSobrante
+            }
             // Con el cuadro de la clave abierto se oculta «Lo último», para que el panel no crezca de más.
             if !m.pidiendoClave, let datos = m.datos, !datos.hechos.isEmpty {
                 tarjetaHechos(datos.hechos, cuantos: detalle ? 3 : 1)
@@ -1395,7 +1409,7 @@ struct Panel: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Cerrar apps que no estás usando").font(.system(size: 12.5))
                     Text(m.cierre
-                         ? "Si falta memoria y pasas una hora en la Mac sin abrirlas. Con cambios sin guardar, la app pregunta antes. Navegadores, correo y chats, nunca."
+                         ? "Si falta memoria y pasas una hora en la Mac sin abrirlas. Con cambios sin guardar, la app pregunta antes. Los navegadores y el correo, nunca."
                          : "Solo te avisa y tú decides.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
@@ -1438,6 +1452,18 @@ struct Panel: View {
         .controlSize(.small)
     }
 
+    /// Quien guardó su clave en una versión anterior: ya no se usa para nada.
+    var tarjetaClaveSobrante: some View {
+        Tarjeta(titulo: "Clave de Claude") {
+            HStack(spacing: 8) {
+                Text("Ya no hace falta: Aligera decide sola. Tu clave sigue guardada, pero no la usa.")
+                    .font(.system(size: 12.5)).fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button("Borrarla", role: .destructive) { m.borrarClave() }.controlSize(.small)
+            }
+        }
+    }
+
     var tarjetaClaude: some View {
         Tarjeta(titulo: "Mejorar las reglas") {
             Toggle(isOn: Binding(get: { m.consulta }, set: { m.cambiar("claude", $0) })) {
@@ -1448,13 +1474,12 @@ struct Panel: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .disabled(m.guardandoInterruptor || !(m.hayClave || (m.datos?.credencial ?? false)))
+            .disabled(m.guardandoInterruptor || !m.hayClave)
             Divider()
             HStack(spacing: 6) {
-                let lista = m.hayClave || (m.datos?.credencial ?? false)
-                Image(systemName: lista ? "key.fill" : "key")
-                    .foregroundStyle(lista ? Color.green : Color.orange)
-                Text(m.hayClave ? "Clave de API guardada" : (lista ? "Usa tu sesión de la API" : "Falta tu clave de API"))
+                Image(systemName: m.hayClave ? "key.fill" : "key")
+                    .foregroundStyle(m.hayClave ? Color.green : Color.orange)
+                Text(m.hayClave ? "Clave de API guardada" : "Falta tu clave de API")
                     .font(.system(size: 12.5))
                 Spacer()
                 if !m.pidiendoClave {
@@ -1617,7 +1642,10 @@ final class Icono: NSObject, NSApplicationDelegate {
         if let i = args.firstIndex(of: "--probar-guardado"), i + 1 < args.count {
             exit(guardarClave("texto-de-prueba", en: URL(fileURLWithPath: args[i + 1])) ? 0 : 1)
         }
-        if args.count == 1 { modelo.actualizarSiHaceFalta() }
+        if args.count == 1 {
+            modelo.actualizarSiHaceFalta()
+            vigilarFrentes()
+        }
         // Versiones nuevas: se mira al arrancar y cada 6 horas, pero solo pregunta a GitHub una vez al mes.
         if !args.contains("--abrir") { modelo.buscarVersion(manual: false) }
         relojVersiones = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in
@@ -1656,6 +1684,17 @@ final class Icono: NSObject, NSApplicationDelegate {
         }
         if let i = args.firstIndex(of: "--guion"), i + 1 < args.count {   // solo para pruebas: maneja la ventana «Disco»
             seguirGuion(args[i + 1])
+        }
+    }
+
+    /// El vigilante mira una vez por minuto qué app está delante, y un uso corto se le escapa.
+    /// Además, al abrir este panel la app que se estaba usando deja de estar al frente.
+    func vigilarFrentes() {
+        for aviso in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didDeactivateApplicationNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(forName: aviso, object: nil, queue: .main) { nota in
+                let app = nota.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                if let bundle = app?.bundleIdentifier { anotarFrente(bundle, en: rutaFrentes) }
+            }
         }
     }
 

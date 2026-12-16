@@ -72,26 +72,29 @@ Cuando falta memoria y lo anterior no alcanza, Aligera mira lo que más ocupa. *
 
 - pasaste **60 minutos en la Mac sin abrirla**. El tiempo en que nadie toca el teclado ni el ratón no cuenta: si te vas a dormir, por la mañana todo sigue abierto;
 - lleva 30 minutos casi sin CPU, contando sus ayudantes;
+- no tiene una ventana a la vista en ninguna pantalla, aunque esté en otro monitor o en Split View;
 - no mantiene despierta la Mac, como hace quien reproduce, graba, llama o descarga;
 - ocupa 500 MB o más;
 - no abrió otros programas que se cortarían con ella, como una consola o un servidor;
-- no es un navegador, correo, chat, reproductor, juego, app de finanzas, máquina virtual, terminal ni herramienta de desarrollo. De esas solo avisa, si ocupan 1 GB o más.
+- no es un navegador ni un correo (los reconoce por los enlaces que abren), ni un chat, reproductor, juego, app de finanzas, máquina virtual, terminal o herramienta de desarrollo conocidos o que se declaren así. De esas solo avisa, si ocupan 1 GB o más.
 
-Cierra una por revisión, la más grande, y sigue tres minutos después si todavía falta memoria. «Liberar ahora» usa las mismas reglas con 30 minutos en vez de 60 y puede cerrar varias. Si hay un 35 % o más de memoria disponible, no cierra apps.
+Cierra una por revisión, la más grande, y sigue tres minutos después si todavía falta memoria. «Liberar ahora» usa las mismas reglas con 30 minutos en vez de 60 y puede cerrar varias. Si hay un 35 % o más de memoria disponible y macOS no marca falta de memoria, no cierra apps.
 
 **Aprende de ti, en tu Mac.** Si vuelves a abrir una app antes de 30 minutos, no la cierra sola durante 7 días (14 la segunda vez, y así). Si una no quiso cerrarse, por ejemplo porque preguntó por cambios sin guardar, no insiste en un día.
 
 De un **proceso de fondo** que lleva 2 horas sin hacer nada y ocupa 500 MB o más, solo avisa, una vez al día. Unas pruebas o una compilación en marcha no se tocan ni se avisan. Los avisos no se repiten antes de 4 horas y esperan a que estés delante.
 
-El cierre se apaga en «Más detalle → Automático → Cerrar apps que no estás usando»; entonces solo avisa. Los números están en `config.json`, dentro de `"apps"` (los de fábrica, al principio de `reglas.py`), y `reglas.apps` apaga todo el apartado.
+El cierre se apaga en «Más detalle → Automático → Cerrar apps que no estás usando»; entonces solo avisa. Los números de fábrica están al principio de `reglas.py`. Para cambiar uno, añádelo a tu `config.json`, por ejemplo `"apps": {"minutos_presente": 90}`. Con `"reglas": {"apps": false}` se apaga todo el apartado.
+
+Para saber qué usas, la app de la barra anota cuándo estuvo al frente cada app (`frentes.json`, que olvida lo de hace más de dos días).
 
 ### Mejorar las reglas
 
-Cada situación queda en un diario, `aprendizaje.jsonl`: qué ocupaba la memoria, qué decidió cada regla y qué pasó después. `vigilante-ram aprender` lo resume.
+Cada situación queda en un diario, `aprendizaje.jsonl`: qué ocupaba la memoria, qué decidió cada regla y qué pasó después. `vigilante-ram aprender` lo resume. Cada registro dice con qué reglas y ajustes se decidió, así que tras un cambio el resumen empieza de nuevo; con `--todo` cuenta también los anteriores.
 
-Quien desarrolla Aligera puede comparar además esas decisiones con las de Claude. Hace falta la copia de desarrollo y una clave propia de la API, que se pone en «Más detalle → Mejorar las reglas» y se guarda en `clave-api`, con permisos solo para tu usuario. **Claude no cierra ni avisa nada**: su respuesta se anota junto a la de las reglas para ver en qué no coinciden. Solo se le consulta en los casos dudosos, como mucho cada 30 minutos (120 si coincidió). El modelo por defecto es `claude-opus-5-5` con esfuerzo «low».
+Quien desarrolla Aligera puede comparar además esas decisiones con las de Claude. Hacen falta las dos cosas: la copia de desarrollo (este repositorio clonado) y una clave propia de la API, que se pone en «Más detalle → Mejorar las reglas» y se guarda en `clave-api`, con permisos solo para tu usuario. **Claude no cierra ni avisa nada**: su respuesta se anota junto a la de las reglas para ver en qué no coinciden. Solo se le consulta en los casos dudosos, como mucho cada 30 minutos (120 si coincidió). El modelo por defecto es `claude-opus-5-5` con esfuerzo «low».
 
-En ese caso, a la API van los nombres de las apps y, de los demás procesos, el del ejecutable (de un intérprete como Node o Python, también el nombre del guion); cifras de memoria, CPU y minutos; la categoría de cada app; la hora, la app que está al frente, los minutos sin teclado ni ratón, si hay pruebas de Xcode y cuántos chats de Claude Code hay y cuánto ocupan. No van rutas, argumentos ni identificadores.
+En ese caso, a la API van los nombres de las apps y, de los demás procesos, el del ejecutable (de un intérprete como Node o Python, también el nombre del guion); cifras de memoria, CPU y minutos; la categoría de cada app, si tiene una ventana a la vista, si mantiene despierta la Mac y si abrió otros programas; la hora, la app que está al frente, los minutos sin teclado ni ratón, si hay pruebas de Xcode y cuántos chats de Claude Code hay y cuánto ocupan. No van rutas, argumentos ni identificadores.
 
 ### Protecciones
 
@@ -109,7 +112,7 @@ Mandan sobre todas las reglas:
 
 ### Qué sale de la Mac
 
-Nada de lo que usas. Las reglas deciden en tu Mac, y lo que anotan (`estado.json` y el diario `aprendizaje.jsonl`) se queda en la carpeta del vigilante.
+Nada de lo que usas. Las reglas deciden en tu Mac, y lo que anotan (`estado.json`, `frentes.json` y el diario `aprendizaje.jsonl`) se queda en la carpeta del vigilante.
 
 La excepción es la Mac de quien mejora las reglas, con su propia clave (ver «Mejorar las reglas»).
 
@@ -161,7 +164,7 @@ Desde la terminal:
 | `vigilante-ram estado` | Memoria actual y si el servicio corre |
 | `vigilante-ram cerrar emulador [--id <identidad>] [--json]` | Cierra el emulador indicado. Sin identidad cierra el único abierto o, si hay varios, muestra sus nombres e identidades para elegir |
 | `vigilante-ram revisar` | Simulacro: qué cerraría ahora y qué regla decide sobre cada cosa, sin cerrar nada |
-| `vigilante-ram aprender [--json]` | Resumen del diario: qué decidió cada regla, qué pasó después y en qué discrepa Claude |
+| `vigilante-ram aprender [--todo] [--json]` | Resumen del diario: qué decidió cada regla, qué pasó después y en qué discrepa Claude |
 | `vigilante-ram revisar --consultar` | Simulacro que compara las reglas con Claude (para mejorarlas; pide tu clave) |
 | `vigilante-ram disco --simular` | Simulacro: qué simuladores apagados limpiaría y cuánto disco liberaría |
 | `vigilante-ram disco` | Limpia ya el disco de los simuladores apagados, sin esperar las 6 horas |
@@ -198,7 +201,7 @@ Desde la terminal:
 | `instalar.sh` | Instalador para desarrollo |
 | `VERSION` | Versión de la app y del vigilante |
 
-No se suben: `clave-api`, `estado.json`, `pausa.json`, `aprendizaje.jsonl` (el diario, con los nombres de tus apps), `disco.json` (el informe del disco, con rutas tuyas) y `venv/`. El registro está en `~/Library/Logs/vigilante-ram.log`.
+No se suben: `clave-api`, `estado.json`, `pausa.json`, `aprendizaje.jsonl` (el diario, con los nombres de tus apps), `frentes.json` (cuándo usaste cada una), `disco.json` (el informe del disco, con rutas tuyas) y `venv/`. El registro está en `~/Library/Logs/vigilante-ram.log`.
 
 Después de cambiar `icono/main.swift` o `icono/disco.swift`:
 

@@ -24,6 +24,14 @@ func probarModelo() {
         print(r.salida.trimmingCharacters(in: .whitespacesAndNewlines))
         return
     }
+    if caso == "frentes" {
+        let dia = 86400.0
+        anotarFrente("a.vieja", en: rutaFrentes, ahora: 10 * dia)
+        anotarFrente("b.usada", en: rutaFrentes, ahora: 12 * dia - 5)
+        anotarFrente("c.ahora", en: rutaFrentes, ahora: 12 * dia + 5)
+        anotarFrente("b.usada", en: rutaFrentes, ahora: 12 * dia + 9)
+        return
+    }
     let m = Modelo(servicio: { false })
     switch caso {
     case "emulador":

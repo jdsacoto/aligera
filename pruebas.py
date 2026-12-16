@@ -145,6 +145,7 @@ class SistemaFalso:
         self.sin_puerto = set()  # pids cuyo puerto tiene otro emulador
         self.rutas = {}  # rutas del núcleo cuando el ps ligero solo trae el título
         self.diario, self.en_vela, self.categorias = [], set(), {}
+        self.visibles, self.usadas, self.encendida = set(), {}, 5000.0
 
     def actividad_de_desarrollo(self):
         return self.actividad
@@ -212,6 +213,15 @@ class SistemaFalso:
 
     def categoria_de_app(self, ruta):
         return self.categorias.get(ruta)
+
+    def a_la_vista(self):
+        return self.visibles
+
+    def frentes(self):
+        return self.usadas
+
+    def despierto(self):
+        return self.encendida
 
     def en_diario(self, registro):
         self.diario.append(json.loads(json.dumps(registro)))   # también comprueba que se pueda guardar
@@ -1291,7 +1301,7 @@ class Protecciones(unittest.TestCase):
         self.assertEqual(self.tipos(decisiones), [("Notion", "cerrar_app")])
 
     def test_interruptor_de_cierre(self):
-        self.assertEqual(self.tipos([decision("c1", "cerrar")], claude={"puede_cerrar_apps": False}), [("Notion", "avisar")])
+        self.assertEqual(self.tipos([decision("c1", "cerrar")], apps={"cerrar": False}), [("Notion", "avisar")])
 
 
 # ------------------------------------------------------------------ consulta
@@ -1534,7 +1544,7 @@ class Ciclo(unittest.TestCase):
 
     def test_con_el_cierre_apagado_solo_avisa_y_no_lo_repite_enseguida(self):
         sis, estado = self.escena([MEM_MAL], con_gradle=False)
-        ajustes = cfg(claude={"puede_cerrar_apps": False, "activo": False})
+        ajustes = cfg(claude={"activo": False}, apps={"cerrar": False})
         informe = v.ciclo(sis, ajustes, estado)
         self.assertEqual([a["nombre"] for a in informe["avisos"]], ["Notion"])
         v.informar(sis, ajustes, informe, estado)
@@ -1546,7 +1556,7 @@ class Ciclo(unittest.TestCase):
             self.assertEqual(len(v.ciclo(sis, ajustes, estado)["avisos"]), veces, hace)
 
     def test_sin_nadie_delante_no_avisa_pero_liberar_si(self):
-        ajustes = cfg(claude={"puede_cerrar_apps": False, "activo": False})
+        ajustes = cfg(claude={"activo": False}, apps={"cerrar": False})
         for ausente, forzar, veces in ((9, False, 1), (10, False, 0), (600, False, 0), (600, True, 1), (None, False, 1)):
             with self.subTest(ausente=ausente, forzar=forzar):
                 sis, estado = self.escena([MEM_MAL], con_gradle=False)
@@ -1720,15 +1730,16 @@ class SenalesDeUso(unittest.TestCase):
         self.notion = app("Notion", "notion.id", 10)
         self.safari = app("Safari", "com.apple.Safari", 20)
 
-    def minuto(self, t, frente="com.apple.Safari", quieto=0, cpu=0.0, apps=None, procesos=None):
+    def minuto(self, t, frente="com.apple.Safari", quieto=0, cpu=0.0, apps=None, procesos=None, despierto=None):
         apps = [dict(a, al_frente=a["bundle"] == frente) for a in (apps if apps is not None else [self.notion, self.safari])]
         if procesos is None:
             procesos = tabla(proc(10, "/Applications/Notion.app/Contents/MacOS/Notion", cpu=cpu),
                              proc(11, "/Applications/Notion.app/Contents/Frameworks/Ayudante.app/Contents/MacOS/Ayudante", cpu=cpu, ppid=10))
-        return reglas.registrar_uso(self.estado, apps, procesos, quieto, AHORA + t * 60, cfg(), v.ruta_de_app)
+        return reglas.registrar_uso(self.estado, apps, procesos, quieto, AHORA + t * 60, cfg(), v.ruta_de_app,
+                                    t * 60 if despierto is None else despierto)
 
     def presente(self, bundle="notion.id", edad=10_000):
-        return reglas.minutos_presente(self.estado, bundle, edad)
+        return reglas.minutos_presente(self.estado, bundle, edad, self.estado.get("uso", {}).get("cuando", AHORA))
 
     def test_solo_cuenta_el_rato_en_que_la_persona_esta(self):
         for t in range(31):
@@ -1759,17 +1770,78 @@ class SenalesDeUso(unittest.TestCase):
         self.assertEqual(self.presente(edad=7), 7)
         self.assertIsNone(self.presente(edad=None))
         self.assertIsNone(self.presente("otra.id"))
-        self.assertIsNone(reglas.minutos_presente({}, "notion.id", 50))
+        self.assertIsNone(reglas.minutos_presente({}, "notion.id", 50, AHORA))
 
     def test_la_mac_dormida_no_suma_ni_da_por_quieto(self):
         for t in range(40):
             self.minuto(t)
-        self.assertEqual(reglas.minutos_quieta(self.estado, "notion.id", 10_000, AHORA + 39 * 60), 39)
-        self.minuto(39 + 5.1)                # más de 5 min sin revisiones
+        quieta = lambda t: reglas.minutos_quieta(self.estado, "notion.id", 10_000, AHORA + t * 60)
+        self.assertEqual(quieta(39), 39)
+        self.minuto(500, despierto=40 * 60)      # 461 min de reloj, 1 despierta
+        self.assertEqual((self.presente(), quieta(500)), (39, 0))
+        self.minuto(20, despierto=41 * 60)       # el reloj fue hacia atrás
         self.assertEqual(self.presente(), 39)
-        self.assertEqual(reglas.minutos_quieta(self.estado, "notion.id", 10_000, AHORA + 44.1 * 60), 0)
-        self.minuto(20)                      # el reloj fue hacia atrás
-        self.assertEqual(self.presente(), 39)
+
+    def test_si_el_vigilante_estuvo_parado_se_cuenta_desde_cero(self):
+        for nombre, despierto in (("estuvo despierta", 220 * 60), ("se reinició", 30), ("no se sabe", None)):
+            with self.subTest(nombre):
+                self.estado = {}
+                for t in range(40):
+                    self.minuto(t)
+                self.estado["uso"]["despierto"] = None if despierto is None else 39 * 60
+                self.minuto(220, despierto=despierto if despierto is not None else 220 * 60)
+                self.assertEqual(self.presente(), 0)
+
+    def test_con_datos_viejos_no_se_decide(self):
+        for t in range(90):
+            self.minuto(t)
+        for pasado, hay in ((0, True), (300, True), (301, False), (-60, False)):
+            ahora = AHORA + 89 * 60 + pasado
+            self.assertEqual(reglas.minutos_presente(self.estado, "notion.id", 10_000, ahora) is not None, hay, pasado)
+            self.assertEqual(reglas.minutos_quieta(self.estado, "notion.id", 10_000, ahora) is not None, hay, pasado)
+
+    def test_lo_que_anota_la_app_de_la_barra_ve_los_usos_cortos(self):
+        for t in range(61):
+            self.minuto(t)
+        for hace, esperado in ((20, 0), (10 * 60, 10), (3 * 3600, 60)):
+            with self.subTest(hace=hace):
+                estado = json.loads(json.dumps(self.estado))
+                reglas.sumar_frentes(estado, {"notion.id": AHORA + 3600 - hace, "otra.id": None}, AHORA + 3600)
+                self.assertEqual(reglas.minutos_presente(estado, "notion.id", 10_000, AHORA + 3600), esperado)
+                self.assertEqual(estado["ultimo_frente"], {"notion.id": AHORA + 3600 - hace})
+        for raro in (True, "ayer", None, -3, AHORA + 9999, [1]):
+            reglas.sumar_frentes(self.estado, {"notion.id": raro}, AHORA + 3600)
+        self.assertEqual(self.presente(), 60)
+
+    def test_si_lsappinfo_falla_un_minuto_no_se_olvida_quien_trabajaba(self):
+        self.minuto(0, cpu=30.0)
+        self.minuto(1, apps=[])
+        self.assertIn("notion.id", self.estado["uso"]["activo"])
+
+    def test_otra_copia_de_la_misma_app_no_es_una_reapertura(self):
+        segunda = app("Notion", "notion.id", 12)
+        self.minuto(0, apps=[self.notion, segunda, self.safari])
+        self.estado["cerradas"] = {"notion.id": {"cuando": AHORA, "nombre": "Notion", "quedan": [12]}}
+        self.assertEqual(self.minuto(1, apps=[segunda, self.safari]), [])
+        evento, = self.minuto(2, apps=[segunda, app("Notion", "notion.id", 15), self.safari])
+        self.assertEqual(evento["tipo"], "reabierta")
+
+    def test_una_app_que_tardo_en_cerrarse_si_se_cerro(self):
+        antes = {"veces": 1, "motivo": "reabierta", "hasta": 5, "nombre": "Notion"}
+        for previo in (None, antes):
+            with self.subTest(previo=previo):
+                self.estado = {"pendientes": {"notion.id": {"pid": 10, "cuando": AHORA, "nombre": "Notion", "regla": "sin_uso",
+                                                            "quedan": [], "antes": previo}},
+                               "aprendido": {"notion.id": {"motivo": "no_se_cerro", "hasta": AHORA + 86400, "veces": 0}}}
+                self.assertEqual(self.minuto(1), [])        # sigue abierta
+                evento, = self.minuto(2, apps=[self.safari])
+                self.assertEqual(evento, {"tipo": "cierre_tardio", "nombre": "Notion", "regla": "sin_uso"})
+                self.assertEqual(self.estado["aprendido"], {"notion.id": antes} if previo else {})
+                self.assertEqual((self.estado["pendientes"], list(self.estado["cerradas"])), ({}, ["notion.id"]))
+        self.estado["pendientes"] = {"notion.id": {"pid": 10, "cuando": AHORA, "nombre": "Notion", "regla": "sin_uso",
+                                                   "quedan": [], "antes": None}}
+        self.minuto(13)     # tres minutos después del plazo: de verdad no quiso
+        self.assertEqual(self.estado["pendientes"], {})
 
     def test_la_cpu_se_suma_entre_la_app_y_sus_ayudantes(self):
         self.minuto(0, cpu=2.0)              # 4 % entre los dos: quieta
@@ -1852,7 +1924,8 @@ class JuicioDeLasReglas(unittest.TestCase):
     def app(self, **cambios):
         return dict({"id": "c1", "tipo": "app", "nombre": "Editor", "bundle": "editor.id", "pid": 10, "memoria_mb": 2400,
                      "cpu_pct": 0.4, "minutos_sin_usar": 300, "minutos_abierta": 900, "minutos_presente": 90,
-                     "minutos_quieta": 90, "categoria": None, "despierta": False, "con_otros_dentro": False}, **cambios)
+                     "minutos_quieta": 90, "categoria": None, "despierta": False, "con_otros_dentro": False,
+                     "a_la_vista": False}, **cambios)
 
     def proceso(self, **cambios):
         return dict({"id": "c1", "tipo": "proceso", "nombre": "java", "bundle": None, "pid": 60, "memoria_mb": 1898,
@@ -1872,6 +1945,12 @@ class JuicioDeLasReglas(unittest.TestCase):
             ({"minutos_quieta": None}, ("dejar", "sin_datos")),
             ({"memoria_mb": 499}, ("dejar", "pequena")),
             ({"memoria_mb": 500}, ("cerrar", "sin_uso")),
+            ({"a_la_vista": True}, ("dejar", "a_la_vista")),
+            ({"a_la_vista": None}, ("dejar", "a_la_vista")),          # no se pudo saber
+            ({"bundle": "com.duckduckgo.macos.browser"}, ("avisar", "protegida")),
+            ({"bundle": "com.apple.ScreenSharing"}, ("avisar", "protegida")),
+            ({"categoria": "navegador"}, ("avisar", "protegida")),
+            ({"categoria": "correo"}, ("avisar", "protegida")),
             ({"despierta": True}, ("dejar", "despierta")),
             ({"despierta": None}, ("dejar", "despierta")),            # no se pudo saber
             ({"cpu_pct": 5.1}, ("dejar", "trabajando")),
@@ -1912,6 +1991,33 @@ class JuicioDeLasReglas(unittest.TestCase):
         self.assertEqual(self.decide(*tres), [("cerrar", "sin_uso")] + [("dejar", "de_una_en_una")] * 2)
         self.assertEqual(self.decide(*tres, al_liberar=True, presion=True), [("cerrar", "sin_uso")] * 3)
 
+    def test_con_el_cierre_apagado_avisa_de_todas_no_solo_de_la_mas_grande(self):
+        dos = [self.app(id="c%d" % i, bundle="app.%d" % i) for i in range(2)]
+        self.assertEqual(self.decide(*dos, ajustes=cfg(apps={"cerrar": False})), [("avisar", "sin_uso")] * 2)
+
+    def test_a_la_vista(self):
+        pantalla = (0, 0, 1000, 800, True)
+        for ventanas, esperado in (
+            ([], set()),
+            ([(1, *pantalla), (2, *pantalla)], {1}),                                  # tapada del todo
+            ([(1, *pantalla), (2, 1000, 0, 1000, 800, True)], {1, 2}),                # en otro monitor
+            ([(1, 0, 0, 500, 800, True), (2, 500, 0, 500, 800, True)], {1, 2}),       # Split View
+            ([(1, 0, 0, 760, 800, True), (2, *pantalla)], {1}),                       # asoma un 24 %
+            ([(1, 0, 0, 750, 800, True), (2, *pantalla)], {1, 2}),                    # asoma un 25 %
+            ([(1, 0, 0, 1000, 800, False), (2, *pantalla)], {1, 2}),                  # la de encima es transparente
+            ([(1, 250, 200, 500, 400, True), (2, *pantalla)], {1, 2}),                # una pequeña en el centro
+            ([(1, 0, 0, 500, 800, True), (3, 500, 0, 500, 800, True), (2, *pantalla)], {1, 3}),   # entre dos la tapan
+            ([(1, 0, 0, 99, 800, True)], set()),                                      # una tira no es una ventana
+        ):
+            with self.subTest(ventanas=ventanas):
+                self.assertEqual(reglas.a_la_vista(ventanas), esperado)
+
+    def test_un_navegador_se_reconoce_por_los_enlaces_que_abre(self):
+        tipos = lambda *e: {"CFBundleURLTypes": [{"CFBundleURLSchemes": list(e)}], "LSApplicationCategoryType": "x.productivity"}
+        for info, esperado in ((tipos("HTTP", "https", "mailto"), "navegador"), (tipos("mailto"), "correo"),
+                               (tipos("notion"), "x.productivity"), ({}, None), ({"CFBundleURLTypes": ["raro", {}]}, None)):
+            self.assertEqual(reglas.categoria_de_info(info), esperado)
+
     def test_liberar_ahora_pide_menos_rato_pero_no_cierra_si_sobra_memoria(self):
         for minutos, libre, presion, esperado in ((30, 20, False, "cerrar"), (29, 20, False, "dejar"), (90, 35, False, "dejar"),
                                                   (90, 34, False, "cerrar"), (90, 60, True, "cerrar"), (90, None, False, "dejar")):
@@ -1947,9 +2053,21 @@ class JuicioDeLasReglas(unittest.TestCase):
         juicio = reglas.juzgar(candidatos, cfg(), {}, AHORA)
         self.assertEqual([d["accion"] for d in juicio], ["cerrar", "avisar", "dejar"])
         self.assertEqual(reglas.comparar(juicio, [decision("c1", "cerrar"), decision("c2", "avisar")], candidatos), [])
-        raras = ["texto", {"id": "c9", "accion": "cerrar"}, {"id": "c3", "accion": "formatear"}, decision("c3", "cerrar", "Sobra")]
+        raras = ["texto", {"accion": "cerrar"}, {"id": ["c1"], "accion": "cerrar"}, {"id": "c9", "accion": "cerrar"},
+                 {"id": "c1", "accion": "formatear"}, decision("c3", "cerrar", "Sobra")]
+        # c3 se usó hace un minuto: las reglas no lo discuten y no cuenta como diferencia.
         self.assertEqual([(d["nombre"], d["reglas"], d["claude"]) for d in reglas.comparar(juicio, raras, candidatos)],
-                         [("Editor", "cerrar", "dejar"), ("java", "avisar", "dejar"), ("Editor", "dejar", "cerrar")])
+                         [("Editor", "cerrar", "dejar"), ("java", "avisar", "dejar")])
+
+    def test_no_se_le_reprocha_a_claude_lo_que_no_puede_saber(self):
+        dos = [self.app(id="c1"), self.app(id="c2", bundle="b")]
+        ambas = [decision("c1", "cerrar"), decision("c2", "cerrar")]
+        self.assertEqual(reglas.comparar(reglas.juzgar(dos, cfg(), {}, AHORA), ambas, dos), [])
+        aprendido = {"aprendido": {"editor.id": {"hasta": AHORA + 9}, "b": {"hasta": AHORA + 9}}}
+        self.assertEqual(reglas.comparar(reglas.juzgar(dos, cfg(), aprendido, AHORA), ambas, dos), [])
+        solo_avisa = cfg(apps={"cerrar": False})
+        self.assertEqual(reglas.comparar(reglas.juzgar(dos, solo_avisa, {}, AHORA), ambas, dos, False), [])
+        self.assertEqual(len(reglas.comparar(reglas.juzgar(dos, solo_avisa, {}, AHORA), [], dos, False)), 2)
 
     def test_senales_de_cada_app_en_los_candidatos(self):
         ruta = "/Applications/Editor.app"
@@ -1959,13 +2077,15 @@ class JuicioDeLasReglas(unittest.TestCase):
         def candidato(despiertos=(), **extra):
             todos = {**procesos, **tabla(*extra.get("mas", ()))}
             c, = v.armar_candidatos(todos, [app("Editor", "editor.id", 10)], estado, cfg(), AHORA,
-                                    despiertos=None if despiertos is None else set(despiertos), categoria_de={ruta: "x.musica"}.get)
+                                    despiertos=None if despiertos is None else set(despiertos), categoria_de={ruta: "x.musica"}.get,
+                                    a_la_vista=extra.get("vista", {10}))
             return c
         c = candidato()
         self.assertEqual((c["minutos_presente"], c["minutos_quieta"], c["categoria"], c["despierta"], c["con_otros_dentro"]),
                          (70, 45, "x.musica", False, False))
         self.assertIs(candidato(despiertos=[11])["despierta"], True)     # el sonido lo pide un ayudante
         self.assertIsNone(candidato(despiertos=None)["despierta"])
+        self.assertEqual([candidato(vista=x)["a_la_vista"] for x in ({10}, {11}, {99}, None)], [True, True, False, None])
         consola = proc(12, "/bin/zsh -l", ppid=11)
         self.assertIs(candidato(mas=[consola])["con_otros_dentro"], True)
 
@@ -1985,15 +2105,49 @@ class DiarioDeLasReglas(unittest.TestCase):
         self.assertEqual([r["cuando"] for r in reglas.leer_diario(self.ruta)], [1, 3])
         self.assertEqual(reglas.leer_diario(self.ruta.with_name("no-existe")), [])
 
-    def test_no_crece_sin_tope(self):
-        with patch.object(reglas, "TOPE_DEL_DIARIO", 2000):
-            for i in range(300):
-                reglas.anotar_en_diario(self.ruta, {"cuando": i, "relleno": "x" * 40})
-                self.assertLess(self.ruta.stat().st_size, 2200)
-        cuandos = [r["cuando"] for r in reglas.leer_diario(self.ruta)]
-        self.assertEqual(cuandos, list(range(cuandos[0], 300)))   # queda lo último, sin huecos
+    def test_no_crece_sin_tope_y_guarda_lo_que_ensena(self):
+        with patch.object(reglas, "TOPE_DEL_DIARIO", 6000):
+            for i in range(400):
+                tipo = {"tipo": "cierre"} if i in (0, 5) else {"tipo": "revision", "claude": {"resumen": "x"} if i == 3 else None}
+                reglas.anotar_en_diario(self.ruta, dict(tipo, cuando=i, relleno="x" * 40))
+                self.assertLess(self.ruta.stat().st_size, 6200)
+            cuandos = [r["cuando"] for r in reglas.leer_diario(self.ruta)]
+            self.assertEqual(cuandos[:3], [0, 3, 5])                         # cierres y lo que dijo Claude
+            self.assertEqual(cuandos[3:], list(range(cuandos[3], 400)))      # y lo último, sin huecos
+            for i in range(400, 800):
+                reglas.anotar_en_diario(self.ruta, {"tipo": "cierre", "cuando": i, "relleno": "x" * 40})
+                self.assertLess(self.ruta.stat().st_size, 6200)              # ni siquiera los cierres crecen sin fin
         self.assertEqual(self.ruta.stat().st_mode & 0o777, 0o600)
         self.assertEqual([p.name for p in self.ruta.parent.iterdir()], [self.ruta.name])
+
+    def test_ni_un_corte_ni_un_separador_raro_pierden_registros(self):
+        reglas.anotar_en_diario(self.ruta, {"cuando": 1, "resumen": "a\u2028b\u2029c\x85d\r"})
+        with self.ruta.open("a") as f:
+            f.write('{"cuando": 2, "ti')
+        reglas.anotar_en_diario(self.ruta, {"cuando": 3})
+        self.assertEqual([r["cuando"] for r in reglas.leer_diario(self.ruta)], [1, 3])
+
+    def test_un_registro_raro_no_rompe_el_resumen(self):
+        for raro in ({"tipo": "revision", "reglas": [{"id": "c1"}]}, {"tipo": "revision", "reglas": None}, {"tipo": ["x"]},
+                     {"tipo": "revision", "claude": "x"}, {"tipo": "revision", "claude": {"diferencias": [{"nombre": "x"}]}},
+                     {"tipo": "revision", "claude": {"diferencias": 3, "regla_sugerida": 4}}):
+            reglas.anotar_en_diario(self.ruta, dict(raro, cuando=5))
+        with self.ruta.open("a") as f:
+            f.write('{"cuando": null}\n{"cuando": "x"}\n{"cuando": true}\n')
+        reglas.anotar_en_diario(self.ruta, {"tipo": "cierre", "cerrada": True, "cuando": 6})
+        r = reglas.resumir_diario(reglas.leer_diario(self.ruta), {}, AHORA)
+        self.assertEqual((r["cerradas"], r["desde"], r["hasta"]), (1, 5, 6))
+        self.assertIn("Apps cerradas: 1", reglas.texto_del_resumen(r))
+
+    def test_las_reglas_de_antes_se_cuentan_aparte(self):
+        self.assertNotEqual(reglas.huella(cfg()["apps"]), reglas.huella(cfg(apps={"max_cpu": 8})["apps"]))
+        self.assertEqual(reglas.huella(cfg()["apps"]), reglas.huella(cfg()["apps"]))
+        registros = [{"cuando": i + 1, "tipo": "revision", "con": con, "reglas": [{"regla": con, "accion": "dejar"}]}
+                     for i, con in enumerate("vvvn")]
+        r = reglas.resumir_diario(registros, {}, AHORA, "n")
+        self.assertEqual((r["revisiones"], r["de_reglas_anteriores"], r["reglas"]), (1, 3, [{"regla": "n", "accion": "dejar", "veces": 1}]))
+        self.assertIn("Otras 3 situaciones", reglas.texto_del_resumen(r))
+        self.assertEqual(reglas.resumir_diario(registros, {}, AHORA)["revisiones"], 4)
 
     def test_un_disco_que_falla_no_detiene_la_revision(self):
         reglas.anotar_en_diario(self.ruta.parent, {"cuando": 1})   # es una carpeta
@@ -2051,25 +2205,115 @@ class SinClaveDeLaApi(unittest.TestCase):
         return salida.getvalue()
 
     def test_una_mac_cualquiera_nunca_consulta_aunque_tenga_una_sesion_de_la_api(self):
-        self.assertIn("hace falta tu clave", self.orden("revisar", "--consultar"))
+        self.assertIn("hace falta la copia de desarrollo", self.orden("revisar", "--consultar"))
         self.orden("tick")
         self.assertEqual(self.cliente.pedidos, [])
         self.assertEqual(self.sis.hizo("cerrar_app"), [("cerrar_app", 10)])   # y las reglas trabajan igual
         self.assertNotIn("Claude", "\n".join(self.sis.notas))
 
-    def test_con_clave_guardada_o_en_la_copia_de_desarrollo_compara(self):
-        for crear in (lambda: v.RUTA_CLAVE.write_text("sk-de-prueba"), lambda: (self.base / ".git").write_text("")):
-            with self.subTest():
-                v.RUTA_CLAVE.unlink(missing_ok=True)
-                crear()
+    def desarrollo(self):
+        (self.base / ".git").write_text("")
+        v.RUTA_CLAVE.write_text("sk-de-prueba")
+
+    def test_solo_compara_la_copia_de_desarrollo_con_su_clave(self):
+        for git, clave, pedidos in ((False, None, 0), (False, "sk-de-prueba", 0), (True, None, 0), (True, "", 0), (True, "sk-de-prueba", 1)):
+            with self.subTest(git=git, clave=clave):
+                for ruta, texto in ((self.base / ".git", "" if git else None), (v.RUTA_CLAVE, clave)):
+                    ruta.unlink(missing_ok=True)
+                    if texto is not None:
+                        ruta.write_text(texto)
                 self.cliente.pedidos.clear()
                 guardado = v.RUTA_ESTADO.read_bytes()
                 self.orden("tick")
-                self.assertEqual(len(self.cliente.pedidos), 1)
+                self.assertEqual(len(self.cliente.pedidos), pedidos)
                 v.RUTA_ESTADO.write_bytes(guardado)
 
+    def test_lo_hecho_se_avisa_y_se_guarda_antes_de_esperar_a_claude(self):
+        self.desarrollo()
+        visto = []
+        crear = self.cliente.beta.messages.create
+        def lento(**pedido):
+            visto.append((v.cargar_json(v.RUTA_ESTADO, {}), list(self.sis.notas), list(self.sis.avisos)))
+            fresco = v.cargar_json(v.RUTA_ESTADO, {})          # «Liberar ahora» mientras tanto
+            fresco["ultimo_aviso"] = {"otra.id": AHORA}
+            v.guardar_json(v.RUTA_ESTADO, fresco)
+            return crear(**pedido)
+        self.cliente.beta.messages.create = lento
+        self.orden("tick")
+        (estado, notas, avisos), = visto
+        self.assertIn("notion.id", estado["cerradas"])
+        self.assertEqual(estado["ultima_consulta"], AHORA)
+        self.assertTrue(any("Cerré Notion" in n for n in notas) and avisos)
+        final = v.cargar_json(v.RUTA_ESTADO, {})
+        self.assertEqual((final["ultimo_aviso"], list(final["cerradas"])), ({"otra.id": AHORA}, ["notion.id"]))
+        self.assertEqual(sum("Cerré Notion" in n for n in self.sis.notas), 1)
+        self.assertEqual(sum("Consulta a Claude" in n for n in self.sis.notas), 1)
+
+    def test_una_respuesta_malformada_no_estropea_la_revision(self):
+        self.desarrollo()
+        for texto in ("null", "[]", '{"decisiones":null}', '{"decisiones":5}', '{"decisiones":[{"accion":"cerrar"}]}',
+                      '{"decisiones":[{"id":["c1"],"accion":"cerrar"}],"resumen":7}', "x"):
+            with self.subTest(texto=texto):
+                guardado = v.RUTA_ESTADO.read_bytes()
+                self.sis.notas.clear()
+                self.cliente.respuesta.content[1].text = texto
+                self.orden("tick")
+                self.assertTrue(any("Cerré Notion" in n for n in self.sis.notas))
+                self.assertFalse(any("ERROR" in n for n in self.sis.notas))
+                self.assertEqual(v.cargar_json(v.RUTA_ESTADO, {})["ultima_consulta"], AHORA)
+                v.RUTA_ESTADO.write_bytes(guardado)
+
+    def test_al_actualizar_no_se_enciende_un_cierre_que_estaba_apagado(self):
+        for claude, cierra in (({}, True), ({"activo": True}, True), ({"activo": False}, False),
+                               ({"activo": False, "puede_cerrar_apps": True}, False), ({"puede_cerrar_apps": False}, False)):
+            with self.subTest(claude=claude):
+                v.guardar_json(v.RUTA_CONFIG, {"claude": claude})
+                self.assertIs(v.cargar_config()["apps"]["cerrar"], cierra)
+        v.guardar_json(v.RUTA_CONFIG, {"claude": {"activo": True}})
+        self.orden("interruptor", "claude", "no")                # dejar de comparar no apaga el cierre
+        self.assertIs(v.cargar_config()["apps"]["cerrar"], True)
+        self.orden("interruptor", "cierre", "no")
+        self.orden("interruptor", "claude", "si")
+        self.assertIs(v.cargar_config()["apps"]["cerrar"], False)
+
+    def test_pausar_o_apagar_el_cierre_a_mitad_de_revision_vale(self):
+        def pausar():
+            v.guardar_json(v.RUTA_PAUSA, {"hasta": AHORA + 7200})
+        def apagar():
+            v.guardar_json(v.RUTA_CONFIG, {"apps": {"cerrar": False}})
+        def proteger():
+            v.guardar_json(v.RUTA_CONFIG, {"nunca_tocar": ["notion.id"]})
+        def solo_avisar():
+            v.guardar_json(v.RUTA_CONFIG, {"solo_avisar": ["notion.id"]})
+        def danar():
+            v.RUTA_CONFIG.write_text("{")
+        def abrirla():
+            self.sis.usadas = {"notion.id": AHORA + 1}
+        for cambio in (pausar, apagar, proteger, solo_avisar, danar, abrirla):
+            with self.subTest(cambio.__name__):
+                for ruta in (v.RUTA_PAUSA, v.RUTA_CONFIG):
+                    ruta.unlink(missing_ok=True)
+                guardado = v.RUTA_ESTADO.read_bytes()
+                self.sis.a_la_vista = lambda: cambio() or set()      # lo último que se mira antes de decidir
+                self.orden("tick")
+                self.assertEqual(self.sis.hizo("cerrar_app"), [])
+                v.RUTA_ESTADO.write_bytes(guardado)
+
+    def test_liberar_no_cierra_la_que_se_usaba_al_abrir_el_panel(self):
+        self.sis.usadas = {"notion.id": AHORA - 20}
+        self.orden("liberar")
+        self.assertEqual(self.sis.hizo("cerrar_app"), [])
+
+    def test_ajustes_raros_de_apps_avisan_en_vez_de_detenerlo_todo(self):
+        for mal in ({"apps": False}, {"apps": None}, {"apps": {"minutos_presente": "60"}}, {"apps": {"max_cpu": True}},
+                    {"apps": {"cerrar": 1}}, {"apps": {"min_mb": -1}}, {"claude": 3}, {"reglas": []}):
+            v.guardar_json(v.RUTA_CONFIG, mal)
+            self.assertIn("_error_config", v.cargar_config(), mal)
+        v.guardar_json(v.RUTA_CONFIG, {"apps": {"minutos_presente": 90.5, "nota": "mía"}})
+        self.assertEqual(v.cargar_config()["apps"]["minutos_presente"], 90.5)
+
     def test_el_interruptor_de_claude_sigue_valiendo(self):
-        v.RUTA_CLAVE.write_text("sk-de-prueba")
+        self.desarrollo()
         v.guardar_json(v.RUTA_CONFIG, {"claude": {"activo": False}})
         self.orden("tick")
         self.assertEqual(self.cliente.pedidos, [])
@@ -2080,7 +2324,7 @@ class SinClaveDeLaApi(unittest.TestCase):
                 guardado = v.RUTA_ESTADO.read_bytes()
                 self.orden(orden)
                 estado = v.cargar_json(v.RUTA_ESTADO, {})
-                self.assertEqual(estado["cerradas"], {"notion.id": {"cuando": AHORA, "nombre": "Notion"}})
+                self.assertEqual(estado["cerradas"], {"notion.id": {"cuando": AHORA, "nombre": "Notion", "regla": "sin_uso", "quedan": []}})
                 self.assertIn("uso", estado)
                 v.RUTA_ESTADO.write_bytes(guardado)
 
@@ -2093,7 +2337,7 @@ class SinClaveDeLaApi(unittest.TestCase):
 
 class InstaladorSinClave(unittest.TestCase):
     @unittest.skipUnless((Path(__file__).resolve().parent / "instalacion/instalar-motor.sh").exists(), "requiere el instalador")
-    def test_copia_las_reglas_y_solo_instala_el_sdk_si_ya_habia_clave(self):
+    def test_copia_las_reglas_y_nunca_instala_el_sdk(self):
         raiz = Path(__file__).resolve().parent
         for clave in (False, True):
             with self.subTest(clave=clave), tempfile.TemporaryDirectory() as temporal:
@@ -2115,7 +2359,7 @@ class InstaladorSinClave(unittest.TestCase):
                                     "--sin-arranque"], env=dict(os.environ, HOME=str(base)), capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
                 self.assertEqual((destino / "reglas.py").read_bytes(), (raiz / "reglas.py").read_bytes())
-                self.assertEqual((base / "pip").exists(), clave)
+                self.assertFalse((base / "pip").exists())
 
     @unittest.skipUnless((Path(__file__).resolve().parent / "icono/compilar.sh").exists(), "requiere la copia de desarrollo")
     def test_la_app_lleva_todos_los_modulos_que_importa_el_vigilante(self):
@@ -3110,7 +3354,7 @@ class ConfigConError(unittest.TestCase):
                 if "\n" in contenido:
                     self.assertIn("sobra una coma al final de la línea 2", ajustes["_error_config"])
                 self.assertFalse(ajustes["claude"]["activo"])
-                self.assertFalse(ajustes["claude"]["puede_cerrar_apps"])
+                self.assertFalse(ajustes["apps"]["cerrar"])
                 self.assertFalse(any(ajustes["reglas"].values()))
                 self.assertFalse(ajustes["simulador_sin_presion"])
         self.config.write_text("{}")
@@ -5773,7 +6017,7 @@ class PrivacidadDelRepositorio(unittest.TestCase):
             git_de_prueba(carpeta, "init", "-q")
             shutil.copyfile(Path(__file__).with_name(".gitignore"), Path(carpeta) / ".gitignore")
             nombres = [".clave-abcdef", ".build/Aligera", ".disco.json.abc.tmp", ".config.json.abc.tmp",
-                       "config.json.abc.tmp", "estado.json.abc.tmp", ".disco-progreso.json.abc.tmp", "aprendizaje.jsonl", "aprendizaje.jsonl.tmp"]
+                       "config.json.abc.tmp", "estado.json.abc.tmp", ".disco-progreso.json.abc.tmp", "aprendizaje.jsonl", "aprendizaje.jsonl.tmp", "frentes.json"]
             ignorados = git_de_prueba(carpeta, "-c", "core.excludesFile=" + os.devnull, "check-ignore", *nombres)
             self.assertCountEqual(ignorados.splitlines(), nombres)
 
@@ -5845,6 +6089,9 @@ class AppDeLaBarra(unittest.TestCase):
                 self.assertEqual(self.ejecutar_modelo("hogar", indicado), str(esperado))
 
     def test_interruptor_inmediato_bloqueo_y_respuesta_del_motor(self):
+        self.ejecutar_modelo("frentes")
+        self.assertEqual(json.loads((self.motor / "frentes.json").read_text()), {"b.usada": 12 * 86400 + 9, "c.ahora": 12 * 86400 + 5})
+        self.assertEqual((self.motor / "frentes.json").stat().st_mode & 0o777, 0o600)
         for caso in ("interruptor", "guardado", "disco"):
             with self.subTest(caso=caso):
                 self.ejecutar_modelo(caso, self.casa)

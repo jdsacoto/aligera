@@ -36,7 +36,7 @@ case "${1:-estado}" in
 Uso: vigilante-ram [orden]
   estado               cómo está la memoria ahora y si el servicio corre
   revisar              simulacro: qué cerraría ahora (no cierra nada)
-  aprender [--json]    el diario: qué decidió cada regla, qué pasó después y en qué discrepa Claude
+  aprender [--todo]    el diario: qué decidió cada regla, qué pasó después y en qué discrepa Claude (--todo: también con reglas anteriores)
   revisar --consultar  para mejorar las reglas: simulacro que las compara con Claude (gasta API; pide tu clave)
   disco --simular      simulacro: qué simuladores apagados limpiaría y cuánto disco liberaría
   disco                limpiar ya el disco de los simuladores apagados (fondos de pantalla y registros)

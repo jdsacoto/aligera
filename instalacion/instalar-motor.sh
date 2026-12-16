@@ -44,13 +44,6 @@ if [[ ! -x "$DESTINO/venv/bin/python" ]]; then
   fi
   /usr/bin/python3 -m venv "$DESTINO/venv" || exit 1
 fi
-# Aligera decide con sus reglas y no necesita nada más. El SDK de Claude solo sirve para comparar
-# las reglas con Claude, a quien ya había guardado su clave de la API.
-if [[ -s "$DESTINO/clave-api" ]]; then
-  "$DESTINO/venv/bin/python" -c "import anthropic" 2>/dev/null \
-    || "$DESTINO/venv/bin/pip" install --quiet --disable-pip-version-check anthropic \
-    || echo "Aviso: no pude instalar el SDK de Claude; las reglas funcionan igual. Se reintenta en la próxima actualización."
-fi
 
 echo "3/4  Comando vigilante-ram"
 mkdir -p "$HOME/.local/bin"
