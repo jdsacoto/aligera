@@ -144,10 +144,10 @@ func sensoresDelChip(_ chip: String, _ nombres: [String]) -> (cpu: [String], gpu
     return (rapidos.isEmpty ? [] : rapidos + con("Te"), grafica)
 }
 
-/// Media y punto más caliente de un grupo de sensores. Un núcleo apagado dice 0 y otros dan valores
-/// imposibles: no cuentan.
-func resumirTemperaturas(_ grados: [Double]) -> (media: Double, maxima: Double)? {
-    let buenas = grados.filter { $0 >= 10 && $0 <= 130 }
+/// Media y punto más caliente de un grupo de sensores. Los valores imposibles no cuentan.
+/// En el chip el mínimo es 20: un núcleo apagado no calla, marca 0 o un resto de hasta unos 14 grados.
+func resumirTemperaturas(_ grados: [Double], minimo: Double = 20) -> (media: Double, maxima: Double)? {
+    let buenas = grados.filter { $0 >= minimo && $0 <= 130 }
     guard let maxima = buenas.max() else { return nil }
     return (buenas.reduce(0, +) / Double(buenas.count), maxima)
 }
@@ -362,8 +362,8 @@ final class LectorDeLaMac {
         m.cpuGrados = cpu?.media
         m.cpuMaxima = cpu?.maxima
         m.gpuGrados = gpu?.media
-        m.discoGrados = resumirTemperaturas(leer(["TH0x", "TH0a", "TH0P"]))?.maxima
-        m.bateriaGrados = resumirTemperaturas(leer(deBateria))?.maxima
+        m.discoGrados = resumirTemperaturas(leer(["TH0x", "TH0a", "TH0P"]), minimo: 1)?.maxima
+        m.bateriaGrados = resumirTemperaturas(leer(deBateria), minimo: 1)?.maxima
         m.ventiladores = (0..<min(8, Int(smc?.leer("FNum") ?? 0))).compactMap { smc?.leer("F\($0)Ac") }
             .filter { $0 >= 0 && $0 < 20_000 }
         m.vatios = smc?.leer("PSTR").flatMap { $0 > 0 && $0 < 1000 ? $0 : nil }
@@ -476,6 +476,11 @@ func puntoSenalado(_ puntos: [Punto], fin: Date, parte: Double) -> Punto? {
 /// La palabra junto a la temperatura: lo que dice macOS. Sin sensores y sin calor, se dice que no hay dato.
 func notaDeTemperatura(hayGrados: Bool, _ calor: ProcessInfo.ThermalState) -> String {
     hayGrados || calor != .nominal ? textoDelCalor(calor) : "esta Mac no la da"
+}
+
+/// Cuando la gráfica no trabaja, macOS la apaga y sus sensores callan: no es que falte el dato.
+func notaDeGrafica(uso: Double?, grados g: Double?) -> String {
+    g != nil ? grados(g) : ((uso ?? 100) < 1 ? "en reposo" : "")
 }
 
 #if !PRUEBAS
@@ -601,7 +606,7 @@ struct TarjetaMedidores: View {
                         ayuda: "Cuánto trabajan todos los núcleos juntos (100 % es la Mac entera) y su temperatura.",
                         cierres: medidores.cierres, texto: porciento)
                 Medidor(nombre: "Gráfica", simbolo: "display", valor: porciento(u?.gpu),
-                        nota: u?.gpuGrados != nil ? grados(u?.gpuGrados) : "", puntos: puntos(\.gpu), fin: fin,
+                        nota: notaDeGrafica(uso: u?.gpu, grados: u?.gpuGrados), puntos: puntos(\.gpu), fin: fin,
                         ayuda: "Cuánto trabaja la tarjeta gráfica (GPU) y su temperatura.",
                         cierres: medidores.cierres, texto: porciento)
             }

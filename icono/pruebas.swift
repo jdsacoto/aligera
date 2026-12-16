@@ -109,7 +109,7 @@ private func probarMedidores() {
     comprobar(valorDeSMC(tipo: "flt ", bytes: [1, 2]) == nil && valorDeSMC(tipo: "ch8*", bytes: [1, 2, 3, 4]) == nil
               && valorDeSMC(tipo: "flt ", bytes: [0, 0, 0x80, 0x7F]) == nil, "Un valor ilegible debe quedar sin dato.")
     // Temperaturas: un núcleo apagado (0) o un sensor roto (-12, 900) no mueven la media.
-    let t = resumirTemperaturas([60, 80, 0, -12, 900])
+    let t = resumirTemperaturas([60, 80, 0, 8.4, 13.4, -12, 900])
     comprobar(casi(t?.media, 70) && casi(t?.maxima, 80), "La media cuenta solo los sensores creíbles.")
     comprobar(resumirTemperaturas([0, 0]) == nil && resumirTemperaturas([]) == nil, "Sin sensores no hay temperatura.")
     // Procesador: entre dos lecturas, también cuando el contador da la vuelta.
@@ -148,6 +148,9 @@ private func probarMedidores() {
     comprobar(puntoSenalado(puntos, fin: cero.addingTimeInterval(600), parte: 0.04)?.valor == 30
               && puntoSenalado(puntos, fin: cero.addingTimeInterval(600), parte: 1)?.valor == 302 && puntoSenalado([], fin: cero, parte: 1) == nil,
               "El ratón señala el punto más cercano.")
+    comprobar(notaDeGrafica(uso: 0, grados: nil) == "en reposo" && notaDeGrafica(uso: 40, grados: nil) == ""
+              && notaDeGrafica(uso: nil, grados: nil) == "" && notaDeGrafica(uso: 0, grados: 49) == "49°", "La gráfica apagada está en reposo.")
+    comprobar(casi(resumirTemperaturas([12], minimo: 1)?.media, 12), "Una batería puede estar a 12 grados.")
     comprobar(notaDeTemperatura(hayGrados: true, .nominal) == "Normal" && notaDeTemperatura(hayGrados: false, .nominal) == "esta Mac no la da"
               && notaDeTemperatura(hayGrados: false, .serious) == "Alta", "El aviso de calor de macOS se ve aunque no haya sensores.")
     // Historia: diez minutos, en orden y sin repetir aunque el reloj vuelva atrás.
@@ -170,7 +173,7 @@ private func probarMedidores() {
     let real = lector.medir(ram: 50)
     comprobar(real.cpu.map { $0 >= 0 && $0 <= 100 } ?? false, "El uso del procesador se puede leer en cualquier Mac.")
     for g in [real.cpuGrados, real.cpuMaxima, real.gpuGrados, real.discoGrados, real.bateriaGrados].compactMap({ $0 }) {
-        comprobar(g >= 10 && g <= 130, "Temperatura imposible: \(g)")
+        comprobar(g >= 1 && g <= 130, "Temperatura imposible: \(g)")
     }
     comprobar(real.gpu.map { $0 >= 0 && $0 <= 100 } ?? true, "Uso imposible de la gráfica.")
     comprobar((real.cpuMaxima ?? 1) >= (real.cpuGrados ?? 0), "El punto más caliente no puede estar por debajo de la media.")
