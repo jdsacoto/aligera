@@ -1,5 +1,5 @@
 #!/bin/zsh
-# vigilante-ram: libera memoria de lo que ya no se usa (reglas + consulta a Claude).
+# vigilante-ram: libera memoria de lo que ya no se usa, con reglas que deciden en esta Mac.
 # El programa (vigilante.py) está en la carpeta de arriba de este archivo, aunque se llame por un enlace.
 DIR="${0:A:h:h}"
 PY="$DIR/venv/bin/python"
@@ -18,7 +18,7 @@ servicio() {
 case "${1:-estado}" in
   estado)   servicio; exec "$PY" "$DIR/vigilante.py" estado ;;
   revisar)  exec "$PY" "$DIR/vigilante.py" "$@" ;;
-  pausar|reanudar|tick|interruptor|anotar|disco|cerrar) exec "$PY" "$DIR/vigilante.py" "$@" ;;
+  pausar|reanudar|tick|interruptor|anotar|disco|cerrar|aprender) exec "$PY" "$DIR/vigilante.py" "$@" ;;
   icono)
     ICONO="local.vigilante-ram-icono"
     case "${2:-abrir}" in
@@ -36,7 +36,8 @@ case "${1:-estado}" in
 Uso: vigilante-ram [orden]
   estado               cómo está la memoria ahora y si el servicio corre
   revisar              simulacro: qué cerraría ahora (no cierra nada)
-  revisar --consultar  simulacro que además le pregunta a Claude (gasta unos céntimos de API)
+  aprender [--json]    el diario: qué decidió cada regla, qué pasó después y en qué discrepa Claude
+  revisar --consultar  para mejorar las reglas: simulacro que las compara con Claude (gasta API; pide tu clave)
   disco --simular      simulacro: qué simuladores apagados limpiaría y cuánto disco liberaría
   disco                limpiar ya el disco de los simuladores apagados (fondos de pantalla y registros)
   disco analizar [--todo]  analizar qué ocupa el disco y qué se puede limpiar (tarda unos minutos).
@@ -54,8 +55,8 @@ Uso: vigilante-ram [orden]
   registro [líneas]    lo último que hizo
   ajustes              abrir los ajustes (umbrales, apps protegidas, modelo)
   iniciar | parar      encender o apagar el servicio
-  interruptor claude|cierre|avisos|simuladores|emulador|disco [si|no]   ver o cambiar: consultar a Claude, dejarle cerrar
-                       apps, notificaciones, apagar simuladores sin uso aunque sobre memoria, cerrar emuladores sin uso, limpiar el disco
+  interruptor claude|cierre|avisos|simuladores|emulador|disco [si|no]   ver o cambiar: comparar las reglas con Claude, cerrar
+                       apps sin uso, notificaciones, apagar simuladores sin uso aunque sobre memoria, cerrar emuladores sin uso, limpiar el disco
                        de los simuladores apagados
   icono abrir|quitar   el icono de la barra de menús
   pruebas              correr las pruebas del programa

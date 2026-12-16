@@ -33,7 +33,7 @@ rm -rf "$TMP"
 MOTOR="$APP/Contents/Resources/motor"
 rm -rf "$MOTOR"
 mkdir -p "$MOTOR/instalacion"
-cp "$RAIZ/vigilante.py" "$RAIZ/disco.py" "$RAIZ/pruebas.py" "$RAIZ/VERSION" "$MOTOR/"
+cp "$RAIZ/vigilante.py" "$RAIZ/reglas.py" "$RAIZ/disco.py" "$RAIZ/pruebas.py" "$RAIZ/VERSION" "$MOTOR/"
 if [[ -e "$RAIZ/.git" ]]; then
   # La app lleva los ajustes de fábrica, aunque aquí se usen otros.
   git -C "$RAIZ" show HEAD:config.json > "$MOTOR/config.json"

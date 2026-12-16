@@ -2,7 +2,7 @@
 
 **Español** · [English](README.en.md)
 
-Un vigilante para macOS que libera memoria de lo que ya no se usa. Tiene reglas fijas para lo que es seguro cerrar y consulta a Claude (API) en los casos dudosos. Se maneja desde **Aligera**, una app pequeña en la barra de menús.
+Un vigilante para macOS que libera memoria de lo que ya no se usa. Decide con reglas fijas, en tu Mac: no necesita cuenta, clave ni internet. Se maneja desde **Aligera**, una app pequeña en la barra de menús.
 
 ![Logo de Aligera](icono/logo.png)
 
@@ -15,7 +15,7 @@ macOS ejecuta `vigilante.py tick` cada minuto, con el panel abierto o cerrado.
    - detiene los ayudantes de Gradle y Kotlin sin compilación reciente;
    - apaga los simuladores de iOS sin pruebas recientes y casi sin actividad;
    - cierra cada emulador de Android que lleve **30 minutos observados sin uso**. «Liberar ahora» usa también este límite, salvo durante una pausa.
-3. **Si sigue la presión, consulta a Claude:** le manda la lista de lo que más ocupa y Claude decide para cada cosa: cerrar, avisar o dejar. Como mucho una consulta cada 30 minutos (120 si no hubo nada que hacer).
+3. **Si sigue la presión, las reglas de apps:** cierra la app más grande que llevas una hora en la Mac sin abrir y avisa de lo que no debe cerrar sola (ver «Apps y procesos de fondo»).
 
 Aparte de la memoria, **limpia el disco de los simuladores apagados**. El sistema de cada simulador de iOS acumula fondos de pantalla (`PRBPosterExtensionDataStore`) y registros (`diagnostics`) que pueden sumar decenas de GB, y que él mismo vuelve a crear al encender. Cada 6 horas Aligera mide esas dos carpetas en los simuladores que llevan 30 minutos o más apagados y las borra donde pasan de 1 GB. Las apps instaladas y sus datos quedan igual. Se puede apagar en «Más detalle → Automático».
 
@@ -66,14 +66,41 @@ Se abre con «Abrir la ventana de Disco», en la tarjeta «Disco» del panel. Ti
 
 Los umbrales (días y tamaños) y las carpetas donde busca proyectos se cambian ahí o con `vigilante-ram disco ajuste` y `disco carpeta`. Quedan en `config.json`, dentro de `"disco"`; un valor igual al de fábrica no se guarda. Los de fábrica están al principio de `disco.py`.
 
+### Apps y procesos de fondo
+
+Cuando falta memoria y lo anterior no alcanza, Aligera mira lo que más ocupa. **Cierra una app sola** si se cumple todo esto:
+
+- pasaste **60 minutos en la Mac sin abrirla**. El tiempo en que nadie toca el teclado ni el ratón no cuenta: si te vas a dormir, por la mañana todo sigue abierto;
+- lleva 30 minutos casi sin CPU, contando sus ayudantes;
+- no mantiene despierta la Mac, como hace quien reproduce, graba, llama o descarga;
+- ocupa 500 MB o más;
+- no abrió otros programas que se cortarían con ella, como una consola o un servidor;
+- no es un navegador, correo, chat, reproductor, juego, app de finanzas, máquina virtual, terminal ni herramienta de desarrollo. De esas solo avisa, si ocupan 1 GB o más.
+
+Cierra una por revisión, la más grande, y sigue tres minutos después si todavía falta memoria. «Liberar ahora» usa las mismas reglas con 30 minutos en vez de 60 y puede cerrar varias. Si hay un 35 % o más de memoria disponible, no cierra apps.
+
+**Aprende de ti, en tu Mac.** Si vuelves a abrir una app antes de 30 minutos, no la cierra sola durante 7 días (14 la segunda vez, y así). Si una no quiso cerrarse, por ejemplo porque preguntó por cambios sin guardar, no insiste en un día.
+
+De un **proceso de fondo** que lleva 2 horas sin hacer nada y ocupa 500 MB o más, solo avisa, una vez al día. Unas pruebas o una compilación en marcha no se tocan ni se avisan. Los avisos no se repiten antes de 4 horas y esperan a que estés delante.
+
+El cierre se apaga en «Más detalle → Automático → Cerrar apps que no estás usando»; entonces solo avisa. Los números están en `config.json`, dentro de `"apps"` (los de fábrica, al principio de `reglas.py`), y `reglas.apps` apaga todo el apartado.
+
+### Mejorar las reglas
+
+Cada situación queda en un diario, `aprendizaje.jsonl`: qué ocupaba la memoria, qué decidió cada regla y qué pasó después. `vigilante-ram aprender` lo resume.
+
+Quien desarrolla Aligera puede comparar además esas decisiones con las de Claude. Hace falta la copia de desarrollo y una clave propia de la API, que se pone en «Más detalle → Mejorar las reglas» y se guarda en `clave-api`, con permisos solo para tu usuario. **Claude no cierra ni avisa nada**: su respuesta se anota junto a la de las reglas para ver en qué no coinciden. Solo se le consulta en los casos dudosos, como mucho cada 30 minutos (120 si coincidió). El modelo por defecto es `claude-opus-5-5` con esfuerzo «low».
+
+En ese caso, a la API van los nombres de las apps y, de los demás procesos, el del ejecutable (de un intérprete como Node o Python, también el nombre del guion); cifras de memoria, CPU y minutos; la categoría de cada app; la hora, la app que está al frente, los minutos sin teclado ni ratón, si hay pruebas de Xcode y cuántos chats de Claude Code hay y cuánto ocupan. No van rutas, argumentos ni identificadores.
+
 ### Protecciones
 
-Mandan sobre lo que diga Claude:
+Mandan sobre todas las reglas:
 
-- Si `config.json` tiene un error, el panel te avisa. Aligera conserva el archivo sin sobrescribirlo y suspende todas las acciones automáticas, incluidas las consultas a Claude, hasta que lo arregles.
+- Si `config.json` tiene un error, el panel te avisa. Aligera conserva el archivo sin sobrescribirlo y suspende todas las acciones automáticas hasta que lo arregles.
 - Nunca toca las apps de `nunca_tocar` (Claude, Finder, Terminal, Energiza, Monitor de Actividad, Ajustes del Sistema).
 - Solo cierra apps con ventana que llevan 30 minutos o más sin usarse, y con el cierre normal de macOS: una app con cambios sin guardar pregunta antes.
-- Claude solo puede avisar sobre Xcode, Android Studio, el Simulador y los procesos de fondo. El cierre automático del emulador de Android depende de la regla local de Aligera.
+- Solo avisa, y nunca cierra, Xcode, Android Studio, el Simulador, lo que añadas a `solo_avisar` y los procesos de fondo. El emulador de Android tiene su propia regla.
 - No toca un simulador mientras tenga pruebas, ni justo después; si unas pruebas no dicen en qué simulador corren, no toca ninguno. Tampoco detiene los ayudantes de Gradle durante una compilación ni justo después.
 - La limpieza de disco solo entra en simuladores apagados, nunca en uno encendido ni en uno que Xcode esté por encender, y vuelve a comprobarlo justo antes de borrar. Solo borra esas dos carpetas: no sigue enlaces ni sale de la carpeta del simulador.
 - El análisis del disco no borra nada. Si el análisis cambió desde que lo viste, Aligera cancela el borrado. También vuelve a comprobar cada cosa justo antes de borrarla. Si ha cambiado, la deja donde está.
@@ -82,13 +109,13 @@ Mandan sobre lo que diga Claude:
 
 ### Qué sale de la Mac
 
-A la API de Claude van los nombres de las apps. De los demás procesos se envía el nombre del ejecutable. Si es un intérprete como Node o Python, se añade solo el nombre del guion. También se envían cifras de memoria, CPU, minutos sin usar y minutos abierta. No van rutas, argumentos ni identificadores.
+Nada de lo que usas. Las reglas deciden en tu Mac, y lo que anotan (`estado.json` y el diario `aprendizaje.jsonl`) se queda en la carpeta del vigilante.
 
-Claude recibe además la hora, la app que está al frente y los minutos desde que usaste el teclado o el ratón. Sabe si hay pruebas o compilaciones de Xcode en marcha, cuántos chats de Claude Code están abiertos y cuánta memoria usan.
+La excepción es la Mac de quien mejora las reglas, con su propia clave (ver «Mejorar las reglas»).
 
 Una vez al mes, Aligera pregunta a GitHub cuál es la última versión publicada (se puede apagar; ver abajo). Esa consulta no lleva ningún dato tuyo.
 
-El informe del disco queda en `disco.json`, en la carpeta del vigilante. No se envía a Claude ni a ningún servicio. Para comprobar los proyectos viejos, Aligera solo se conecta a sus repositorios en internet con las credenciales de git que ya tengas.
+El informe del disco queda en `disco.json`, en la carpeta del vigilante. No se envía a ningún servicio. Para comprobar los proyectos viejos, Aligera solo se conecta a sus repositorios en internet con las credenciales de git que ya tengas.
 
 ## Instalar
 
@@ -99,10 +126,7 @@ Requisitos: macOS 14 (Sonoma) o más nuevo, en Apple Silicon o Intel, y Python d
 3. Abre Aligera desde Aplicaciones. La app no está firmada por Apple, así que la primera vez macOS la bloquea:
    ve a **Ajustes del Sistema → Privacidad y seguridad**, baja hasta el aviso de Aligera y pulsa **Abrir igualmente**.
 4. Aparece el chip de memoria en la barra de menús y se abre el panel. Pulsa **Instalar**.
-   Aligera instala su vigilante en `~/Library/Application Support/Aligera`, crea el entorno de Python con el SDK `anthropic` y deja dos arranques automáticos en `~/Library/LaunchAgents`. No pide contraseña.
-5. Opcional: en «Más detalle → Claude», pon tu clave de API de Claude para que opine en los casos dudosos. Sin clave, Aligera funciona igual con sus reglas.
-
-La clave se guarda en `clave-api`, con permisos solo para tu usuario, y **nunca va al repositorio** (está en `.gitignore`).
+   Aligera instala su vigilante en `~/Library/Application Support/Aligera`, crea su entorno de Python y deja dos arranques automáticos en `~/Library/LaunchAgents`. No pide contraseña ni clave.
 
 ### Versiones nuevas
 
@@ -128,7 +152,7 @@ Para armar el .dmg: `icono/hacer-dmg.sh` (deja `dist/Aligera-<versión>.dmg`). L
 
 ## Usar
 
-Desde Aligera: «Liberar ahora», «Ver antes» (simulacro), «Pausar», la tarjeta «Disco» («Analizar», «Limpiar lo seguro» y un botón por cada recomendación) y su ventana «Disco» (listas, borrado con confirmación, historial y ajustes), los interruptores de «Automático» (cerrar emuladores de Android sin uso, apagar simuladores de iOS sin uso y limpiar su disco), los de Claude y el cuadro de la clave.
+Desde Aligera: «Liberar ahora», «Ver antes» (simulacro), «Pausar», la tarjeta «Disco» («Analizar», «Limpiar lo seguro» y un botón por cada recomendación), su ventana «Disco» (listas, borrado con confirmación, historial y ajustes) y los interruptores de «Automático» (cerrar apps que no usas, cerrar emuladores de Android sin uso, apagar simuladores de iOS sin uso y limpiar su disco).
 
 Desde la terminal:
 
@@ -136,8 +160,9 @@ Desde la terminal:
 |---|---|
 | `vigilante-ram estado` | Memoria actual y si el servicio corre |
 | `vigilante-ram cerrar emulador [--id <identidad>] [--json]` | Cierra el emulador indicado. Sin identidad cierra el único abierto o, si hay varios, muestra sus nombres e identidades para elegir |
-| `vigilante-ram revisar` | Simulacro: qué cerraría ahora, sin cerrar nada |
-| `vigilante-ram revisar --consultar` | Simulacro que además pregunta a Claude |
+| `vigilante-ram revisar` | Simulacro: qué cerraría ahora y qué regla decide sobre cada cosa, sin cerrar nada |
+| `vigilante-ram aprender [--json]` | Resumen del diario: qué decidió cada regla, qué pasó después y en qué discrepa Claude |
+| `vigilante-ram revisar --consultar` | Simulacro que compara las reglas con Claude (para mejorarlas; pide tu clave) |
 | `vigilante-ram disco --simular` | Simulacro: qué simuladores apagados limpiaría y cuánto disco liberaría |
 | `vigilante-ram disco` | Limpia ya el disco de los simuladores apagados, sin esperar las 6 horas |
 | `vigilante-ram disco analizar` | Analiza el disco (solo mira) y guarda el informe |
@@ -149,7 +174,7 @@ Desde la terminal:
 | `vigilante-ram disco carpeta agregar\|quitar <carpeta>` | Agrega o quita una carpeta donde buscar proyectos |
 | `vigilante-ram pausar [min]` / `reanudar` | Pausa (120 minutos si no se dice) |
 | `vigilante-ram registro [líneas]` | Lo último que hizo |
-| `vigilante-ram interruptor claude\|cierre\|avisos\|simuladores\|emulador\|disco [si\|no]` | Ver o cambiar: consultar a Claude, dejarle cerrar apps, notificaciones, apagar simuladores sin uso aunque sobre memoria, cerrar emuladores de Android sin uso, limpiar el disco de los simuladores apagados |
+| `vigilante-ram interruptor claude\|cierre\|avisos\|simuladores\|emulador\|disco [si\|no]` | Ver o cambiar: comparar las reglas con Claude, cerrar apps sin uso, notificaciones, apagar simuladores sin uso aunque sobre memoria, cerrar emuladores de Android sin uso, limpiar el disco de los simuladores apagados |
 | `vigilante-ram ajustes` | Abre `config.json` (umbrales, apps protegidas, modelo) |
 | `vigilante-ram iniciar` / `parar` | Enciende o apaga el servicio |
 | `vigilante-ram icono abrir\|quitar` | La app de la barra de menús |
@@ -159,7 +184,8 @@ Desde la terminal:
 
 | Archivo | Para qué |
 |---|---|
-| `vigilante.py` | El programa: reglas, consulta a Claude, protecciones y órdenes |
+| `vigilante.py` | El programa: medidas, reglas de desarrollo, protecciones y órdenes |
+| `reglas.py` | Las reglas de apps y procesos de fondo, lo que aprende y el diario |
 | `disco.py` | El análisis del disco: qué ocupa, qué es cada cosa y qué se puede borrar. Solo se carga con las órdenes `disco analizar`, `informe`, `aplicar`, `ajustes`, `ajuste` y `carpeta` |
 | `pruebas.py` | Pruebas con dobles; no tocan la Mac ni la API (las de disco borran solo en una carpeta temporal) |
 | `config.json` | Ajustes |
@@ -172,7 +198,7 @@ Desde la terminal:
 | `instalar.sh` | Instalador para desarrollo |
 | `VERSION` | Versión de la app y del vigilante |
 
-No se suben: `clave-api`, `estado.json`, `pausa.json`, `disco.json` (el informe del disco, con rutas tuyas) y `venv/`. El registro está en `~/Library/Logs/vigilante-ram.log`.
+No se suben: `clave-api`, `estado.json`, `pausa.json`, `aprendizaje.jsonl` (el diario, con los nombres de tus apps), `disco.json` (el informe del disco, con rutas tuyas) y `venv/`. El registro está en `~/Library/Logs/vigilante-ram.log`.
 
 Después de cambiar `icono/main.swift` o `icono/disco.swift`:
 
@@ -190,7 +216,7 @@ Después de cambiar `icono/main.swift` o `icono/disco.swift`:
 - El análisis del disco busca proyectos en `~/Developer`, `~/Documents`, `~/Desktop` y otras carpetas habituales, hasta tres niveles. Lo que está en otro sitio no lo ve. Tampoco analiza fotos, música, correo ni los datos de otras apps.
 - macOS no deja a la vista cuándo se abrió cada app. Aligera junta pistas (Spotlight, lo que ella misma anota y la fecha de lo que la app deja en `~/Library`), así que de una app solo dice «sin señales de uso». Nunca la borra por su cuenta: solo la lleva a la Papelera si tú lo pides. Una app que instaló el sistema o un instalador con permisos de administrador puede no dejarse mover; esa se arrastra a mano desde el Finder.
 - Lo que va a la Papelera no libera espacio hasta que la vacías. Los tamaños del análisis van como en el Finder (1 GB = 1000 MB).
-- El modelo por defecto es `claude-opus-5-5` con esfuerzo «low». Cada consulta cuesta unos céntimos de API.
+- Una app con cambios sin guardar pregunta antes de cerrarse, y hasta que respondas sigue ocupando memoria. Aligera no puede saber de antemano si los hay.
 
 ## Quitar
 

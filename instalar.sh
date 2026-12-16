@@ -10,7 +10,7 @@ if [[ "$AQUI" != "$DESTINO" ]]; then
   exit 1
 fi
 
-echo "1/5  Entorno de Python con el SDK de Claude"
+echo "1/5  Entorno de Python, con el SDK de Claude para comparar las reglas"
 [[ -x "$DESTINO/venv/bin/python" ]] || python3 -m venv "$DESTINO/venv"
 "$DESTINO/venv/bin/python" -c "import anthropic" 2>/dev/null || "$DESTINO/venv/bin/pip" install --quiet anthropic
 
@@ -35,4 +35,4 @@ for nombre in local.vigilante-ram local.vigilante-ram-icono; do
   launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/$nombre.plist"
 done
 
-echo "Listo. Abre Aligera desde el chip de la barra de menús y pon ahí tu clave de API de Claude."
+echo "Listo. Abre Aligera desde el chip de la barra de menús. No necesita ninguna clave."

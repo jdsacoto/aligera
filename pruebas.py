@@ -27,6 +27,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
+import reglas
 import vigilante as v
 import disco as dk
 
@@ -47,12 +48,13 @@ OTRO_UDID = "5B1E2C3D-4F50-4A6B-8C7D-9E0F1A2B3C4D"
 LAUNCHD_SIM = "launchd_sim /Users/x/Library/Developer/CoreSimulator/Devices/%s/data/var/run/launchd_bootstrap.plist" % UDID
 
 
-def setUpModule():
+def aislar_ajustes():
     # La limpieza relee la pausa antes de cada borrado, incluso en los simuladores de prueba.
     temporal = tempfile.TemporaryDirectory()
     unittest.addModuleCleanup(temporal.cleanup)
     ajustes = patch.multiple(v, RUTA_PAUSA=Path(temporal.name) / "pausa.json",
-                              RUTA_CONFIG=Path(temporal.name) / "config.json")
+                              RUTA_CONFIG=Path(temporal.name) / "config.json",
+                              RUTA_DIARIO=Path(temporal.name) / "aprendizaje.jsonl")
     ajustes.start()
     unittest.addModuleCleanup(ajustes.stop)
 
@@ -104,6 +106,7 @@ def solo_en_esta_mac(host, *args, **opciones):
 
 def setUpModule():
     socket.getaddrinfo = solo_en_esta_mac
+    aislar_ajustes()
 
 
 def tearDownModule():
@@ -127,6 +130,7 @@ class SistemaFalso:
         self.ausente_min = 3
         self.sin_puerto = set()  # pids cuyo puerto tiene otro emulador
         self.rutas = {}  # rutas del núcleo cuando el ps ligero solo trae el título
+        self.diario, self.en_vela, self.categorias = [], set(), {}
 
     def actividad_de_desarrollo(self):
         return self.actividad
@@ -188,6 +192,15 @@ class SistemaFalso:
 
     def inactividad_min(self):
         return self.ausente_min
+
+    def despiertos(self):
+        return self.en_vela
+
+    def categoria_de_app(self, ruta):
+        return self.categorias.get(ruta)
+
+    def en_diario(self, registro):
+        self.diario.append(json.loads(json.dumps(registro)))   # también comprueba que se pueda guardar
 
     def terminar_pid(self, pid):
         self.llamadas.append(("terminar_pid", pid))
@@ -428,6 +441,12 @@ class CierreDelEmulador(unittest.TestCase):
         self.al_dormir = ilegible
         self.assertIsNone(self.cerrar())
         self.assertEqual(self.pasos, [("consola", 0), (v.signal.SIGTERM, 30), (v.signal.SIGKILL, 40)])
+
+
+def uso(presentes, activo=None, desde=AHORA - 10 * 3600):
+    """Lo que el vigilante observó: minutos en la Mac sin abrir cada app y quién trabajó."""
+    return {"cuando": AHORA, "desde": desde, "presente": 1000.0, "activo": activo or {},
+            "frente": {bundle: 1000.0 - minutos for bundle, minutos in presentes.items()}}
 
 
 class ClienteFalso:
@@ -1221,8 +1240,8 @@ class Candidatos(unittest.TestCase):
         self.assertEqual(cuerpo["estado"]["chats_de_claude_code_abiertos"], 1)
         self.assertEqual(cuerpo["estado"]["memoria_de_esos_chats_mb"], 340)
         self.assertEqual(cuerpo["estado"]["app_al_frente"], "Safari")
-        self.assertEqual(sorted(cuerpo["candidatos"][0]), ["cpu_pct", "id", "memoria_mb", "minutos_abierta",
-                                                           "minutos_sin_usar", "nombre", "tipo"])
+        self.assertEqual(sorted(cuerpo["candidatos"][0]), sorted(reglas.VISIBLES))
+        self.assertTrue({"pid", "bundle"}.isdisjoint(reglas.VISIBLES))
 
 
 # ------------------------------------------------------------- protecciones
@@ -1259,11 +1278,6 @@ class Protecciones(unittest.TestCase):
 
     def test_interruptor_de_cierre(self):
         self.assertEqual(self.tipos([decision("c1", "cerrar")], claude={"puede_cerrar_apps": False}), [("Notion", "avisar")])
-
-    def test_respaldo_sin_claude_avisa_de_una_sola(self):
-        r = v.respaldo_sin_claude(self.cands(), cfg())
-        self.assertEqual([(a["nombre"], a["tipo"]) for a in r], [("Notion", "avisar")])
-        self.assertEqual(v.respaldo_sin_claude(self.cands()[1:2], cfg()), [])
 
 
 # ------------------------------------------------------------------ consulta
@@ -1328,11 +1342,12 @@ class Ciclo(unittest.TestCase):
                          proc(20, "/Applications/Safari.app/Contents/MacOS/Safari", 2000, 5.0),
                          *([proc(1, GRADLE, 1800, 0.1, 45)] if con_gradle else []))
         apps = [app("Notion", "notion.id", 10), app("Safari", "com.apple.Safari", 20, al_frente=True)]
-        estado = {"ultimo_frente": {"notion.id": AHORA - 95 * 60}}
+        estado = {"ultimo_frente": {"notion.id": AHORA - 95 * 60}, "uso": uso({"notion.id": 70})}
         return SistemaFalso(memorias, procesos, apps), estado
 
-    def cerrar_notion(self):
-        return ClienteFalso({"decisiones": [decision("c1", "cerrar", "Lleva 95 min sin usarse")], "resumen": "Cerrar Notion"})
+    def de_claude(self, accion="cerrar", **mas):
+        return ClienteFalso(dict({"decisiones": [decision("c1", accion, "Lleva 95 min sin usarse")],
+                                  "resumen": "Notion sobra", "regla_sugerida": ""}, **mas))
 
     def nunca(self):
         self.fail("no debía consultar a Claude")
@@ -1393,36 +1408,67 @@ class Ciclo(unittest.TestCase):
         self.assertEqual(sis.hizo("cerrar_app"), [])
         self.assertEqual(informe["memoria_despues_de_reglas"], MEM_BIEN)
 
-    def test_si_no_alcanzan_consulta_y_cierra_lo_que_claude_dice(self):
+    def test_si_no_alcanzan_las_reglas_cierran_la_app_sin_clave_ni_claude(self):
         sis, estado = self.escena([MEM_MAL, MEM_MAL])
-        cliente = self.cerrar_notion()
-        informe = v.ciclo(sis, cfg(), estado, crear=lambda: cliente)
+        informe = v.ciclo(sis, cfg(claude={"activo": False}), estado, crear=self.nunca)
         self.assertEqual(sis.hizo("terminar_pid"), [("terminar_pid", 1)])
         self.assertEqual(sis.hizo("cerrar_app"), [("cerrar_app", 10)])
-        self.assertEqual(len(cliente.pedidos), 1)
-        self.assertEqual(estado["ultima_consulta"], AHORA)
-        self.assertEqual(estado["espera_consulta_min"], 30)
         v.informar(sis, cfg(), informe, estado)
         self.assertEqual(len(sis.avisos), 1)
         self.assertIn("2700 MB", sis.avisos[0][0])
-        self.assertTrue(any("Consulta a Claude (claude-opus-5-5, 900 tokens" in n for n in sis.notas))
+        self.assertIn("[regla] Cerré Notion (900 MB): Estuviste 70 min en la Mac sin usarla.", sis.notas)
+        self.assertEqual(estado["cerradas"]["notion.id"]["cuando"], AHORA)
+        self.assertEqual([r["tipo"] for r in sis.diario], ["cierre", "revision"])
+        self.assertIsNone(sis.diario[-1]["claude"])
+
+    def test_claude_solo_se_anota_y_no_cambia_lo_que_hacen_las_reglas(self):
+        for accion, coincide, espera in (("cerrar", True, 120), ("dejar", False, 30), ("avisar", False, 30)):
+            with self.subTest(claude=accion):
+                sis, estado = self.escena([MEM_MAL], con_gradle=False)
+                cliente = self.de_claude(accion, regla_sugerida="Cerrar a la hora")
+                informe = v.ciclo(sis, cfg(), estado, crear=lambda: cliente)
+                self.assertEqual(len(cliente.pedidos), 1)
+                self.assertEqual(sis.hizo("cerrar_app"), [("cerrar_app", 10)])
+                self.assertEqual(informe["avisos"], [])
+                self.assertEqual((estado["ultima_consulta"], estado["espera_consulta_min"]), (AHORA, espera))
+                anotado = sis.diario[-1]["claude"]
+                self.assertEqual(anotado["regla_sugerida"], "Cerrar a la hora")
+                self.assertEqual(anotado["diferencias"], [] if coincide else [
+                    {"nombre": "Notion", "regla": "sin_uso", "reglas": "cerrar", "claude": accion,
+                     "motivo": "Lleva 95 min sin usarse"}])
+                v.informar(sis, cfg(), informe, estado)
+                linea, = [n for n in sis.notas if n.startswith("Consulta a Claude (claude-opus-5-5, 900 tokens")]
+                self.assertIn("coincide con las reglas" if coincide else
+                              "no coincide en Notion (reglas: cerrar, Claude: %s)" % accion, linea)
+
+    def test_claude_no_puede_cerrar_lo_que_las_reglas_dejan(self):
+        sis, estado = self.escena([MEM_MAL], con_gradle=False)
+        estado["uso"] = uso({"notion.id": 45})
+        informe = v.ciclo(sis, cfg(), estado, crear=lambda: self.de_claude("cerrar"))
+        self.assertEqual(sis.hizo("cerrar_app"), [])
+        self.assertEqual((informe["acciones"], informe["avisos"]), ([], []))
+        self.assertEqual(informe["consulta"]["diferencias"][0]["regla"], "uso_reciente")
 
     def test_respeta_la_espera_entre_consultas(self):
-        sis, estado = self.escena([MEM_MAL], con_gradle=False)
-        estado["ultima_consulta"] = AHORA - 10 * 60
-        informe = v.ciclo(sis, cfg(), estado, crear=self.nunca)
-        self.assertIn("próxima consulta a Claude en 21 min", informe["notas"])
-        estado["ultima_consulta"] = AHORA - 31 * 60
-        cliente = self.cerrar_notion()
-        estado["ultima_revision"] = 0
-        v.ciclo(sis, cfg(), estado, crear=lambda: cliente)
-        self.assertEqual(len(cliente.pedidos), 1)
+        for hace, espera, pedidos in ((10, None, 0), (31, None, 1), (31, 120, 0), (121, 120, 1)):
+            with self.subTest(hace=hace, espera=espera):
+                sis, estado = self.escena([MEM_MAL], con_gradle=False)
+                estado["ultima_consulta"] = AHORA - hace * 60
+                if espera:
+                    estado["espera_consulta_min"] = espera
+                cliente = self.de_claude()
+                v.ciclo(sis, cfg(), estado, crear=lambda: cliente)
+                self.assertEqual(len(cliente.pedidos), pedidos)
 
-    def test_si_claude_no_propone_nada_espera_mas(self):
-        sis, estado = self.escena([MEM_MAL], con_gradle=False)
-        v.ciclo(sis, cfg(), estado, crear=lambda: ClienteFalso({"decisiones": [decision("c1", "dejar")], "resumen": "Todo en uso"}))
-        self.assertEqual(estado["espera_consulta_min"], 120)
-        self.assertEqual(sis.hizo("cerrar_app"), [])
+    def test_lo_que_esta_claro_no_gasta_una_consulta(self):
+        # Como casi todas las del 7 al 15 de diciembre: unas pruebas de Xcode en marcha y una app recién usada.
+        procesos = tabla(proc(60, "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test", 11264, 12.0, 180),
+                         proc(10, "/Applications/Notion.app/Contents/MacOS/Notion", 900, 0.1, 300))
+        sis = SistemaFalso([MEM_MAL], procesos, [app("Notion", "notion.id", 10)])
+        estado = {"uso": uso({"notion.id": 4}, activo={"60": AHORA})}
+        informe = v.ciclo(sis, cfg(), estado, crear=self.nunca)
+        self.assertEqual([d["regla"] for d in informe["juicio"]], ["proceso_trabajando", "uso_reciente"])
+        self.assertEqual((informe["acciones"], informe["avisos"]), ([], []))
 
     def test_revision_completa_como_mucho_cada_tanto(self):
         sis, estado = self.escena([MEM_MAL], con_gradle=False)
@@ -1437,51 +1483,93 @@ class Ciclo(unittest.TestCase):
         self.assertEqual(sis.llamadas, [])
         self.assertEqual(informe["notas"], ["en pausa"])
 
-    def test_simular_no_cierra_ni_cambia_las_esperas(self):
+    def test_simular_no_cierra_ni_cambia_nada_ni_gasta_api(self):
         sis, estado = self.escena([MEM_MAL])
-        cliente = self.cerrar_notion()
-        informe = v.ciclo(sis, cfg(), estado, simular=True, forzar=True, crear=lambda: cliente)
+        antes = copy.deepcopy(estado["uso"])
+        informe = v.ciclo(sis, cfg(), estado, simular=True, forzar=True, crear=self.nunca)
         self.assertEqual(sis.llamadas, [("procesos",)])
         self.assertEqual([a["tipo"] for a in informe["acciones"]], ["terminar_pid", "cerrar_app"])
-        for clave in ("ultima_consulta", "ultima_revision", "espera_consulta_min"):
+        self.assertEqual((sis.diario, estado["uso"]), ([], antes))
+        for clave in ("ultima_consulta", "ultima_revision", "espera_consulta_min", "cerradas", "aprendido", "ultima_firma"):
             self.assertNotIn(clave, estado)
 
-    def test_simular_sin_permiso_no_consulta(self):
+    def test_liberar_ahora_no_espera_a_claude(self):
         sis, estado = self.escena([MEM_MAL])
-        informe = v.ciclo(sis, cfg(), estado, simular=True, forzar=True, permitir_consulta=False, crear=self.nunca)
-        self.assertEqual([c["nombre"] for c in informe["candidatos"]], ["Notion"])
+        v.ciclo(sis, cfg(), estado, forzar=True, crear=self.nunca)
+        self.assertEqual(sis.hizo("cerrar_app"), [("cerrar_app", 10)])
 
-    def test_sin_credenciales_solo_avisa(self):
+    def test_un_simulacro_compara_con_claude_solo_si_se_le_pide(self):
+        sis, estado = self.escena([MEM_MAL])
+        estado["ultima_consulta"] = AHORA - 60   # a pedido no espera
+        cliente = self.de_claude()
+        informe = v.ciclo(sis, cfg(), estado, simular=True, forzar=True, consultar=True, crear=lambda: cliente)
+        self.assertEqual(len(cliente.pedidos), 1)
+        self.assertEqual(informe["consulta"]["diferencias"], [])
+        self.assertEqual((sis.diario, estado["ultima_consulta"]), ([], AHORA - 60))
+
+    def test_si_falla_la_consulta_las_reglas_ya_actuaron(self):
         sis, estado = self.escena([MEM_MAL], con_gradle=False)
 
         def sin_sesion():
             raise v.ConsultaFallida("falta iniciar sesión en la API de Claude (ant auth login)")
         informe = v.ciclo(sis, cfg(), estado, crear=sin_sesion)
-        self.assertEqual(sis.hizo("cerrar_app"), [])
-        self.assertEqual([a["nombre"] for a in informe["avisos"]], ["Notion"])
+        self.assertEqual(sis.hizo("cerrar_app"), [("cerrar_app", 10)])
+        self.assertEqual(sis.diario[-1]["tipo"], "revision")
         v.informar(sis, cfg(), informe, estado)
-        self.assertIn("Notion ocupa 900 MB", sis.avisos[0][0])
         self.assertTrue(any("fallida: falta iniciar sesión" in n for n in sis.notas))
 
-    def test_no_repite_el_mismo_aviso_enseguida(self):
+    def test_con_el_cierre_apagado_solo_avisa_y_no_lo_repite_enseguida(self):
         sis, estado = self.escena([MEM_MAL], con_gradle=False)
-        crear = lambda: ClienteFalso({"decisiones": [decision("c1", "avisar", "Quizá sobra")], "resumen": "Avisar"})
-        self.assertEqual(len(v.ciclo(sis, cfg(), estado, crear=crear)["avisos"]), 1)
-        estado["ultima_consulta"] = estado["ultima_revision"] = 0
-        self.assertEqual(len(v.ciclo(sis, cfg(), estado, crear=crear)["avisos"]), 0)
+        ajustes = cfg(claude={"puede_cerrar_apps": False, "activo": False})
+        informe = v.ciclo(sis, ajustes, estado)
+        self.assertEqual([a["nombre"] for a in informe["avisos"]], ["Notion"])
+        v.informar(sis, ajustes, informe, estado)
+        self.assertIn("Notion ocupa 900 MB", sis.avisos[0][0])
+        self.assertTrue(sis.notas[0].startswith("[regla] Aviso: Notion (900 MB)"))
+        for hace, veces in ((1, 0), (3.9, 0), (4.1, 1)):
+            estado["ultima_revision"] = 0
+            estado["ultimo_aviso"]["notion.id"] = AHORA - hace * 3600
+            self.assertEqual(len(v.ciclo(sis, ajustes, estado)["avisos"]), veces, hace)
 
-    def test_app_que_no_se_cierra_se_avisa_sin_decir_que_libero(self):
+    def test_sin_nadie_delante_no_avisa_pero_liberar_si(self):
+        ajustes = cfg(claude={"puede_cerrar_apps": False, "activo": False})
+        for ausente, forzar, veces in ((9, False, 1), (10, False, 0), (600, False, 0), (600, True, 1), (None, False, 1)):
+            with self.subTest(ausente=ausente, forzar=forzar):
+                sis, estado = self.escena([MEM_MAL], con_gradle=False)
+                sis.ausente_min = ausente
+                self.assertEqual(len(v.ciclo(sis, ajustes, estado, forzar=forzar)["avisos"]), veces)
+                self.assertEqual("notion.id" in estado["ultimo_aviso"], bool(veces))
+
+    def test_app_que_no_se_cierra_se_avisa_y_no_se_insiste(self):
         sis, estado = self.escena([MEM_MAL], con_gradle=False)
         sis.cierre_funciona = False
-        cliente = self.cerrar_notion()
-        informe = v.ciclo(sis, cfg(), estado, crear=lambda: cliente)
+        informe = v.ciclo(sis, cfg(claude={"activo": False}), estado)
         v.informar(sis, cfg(), informe, estado)
         self.assertEqual([t for t, _ in sis.avisos], ["Aligera: Notion sigue abierto"])
+        self.assertNotIn("cerradas", {k for k, val in estado.items() if val})
+        estado["ultima_revision"] = 0
+        informe = v.ciclo(sis, cfg(claude={"activo": False}), estado)
+        self.assertEqual(len(sis.hizo("cerrar_app")), 1)
+        self.assertEqual(informe["juicio"][0]["regla"], "aprendida")
+        estado["aprendido"]["notion.id"]["hasta"] = AHORA   # pasó un día
+        estado["ultima_revision"] = 0
+        v.ciclo(sis, cfg(claude={"activo": False}), estado)
+        self.assertEqual(len(sis.hizo("cerrar_app")), 2)
 
-    def test_claude_apagado_en_los_ajustes(self):
+    def test_reglas_de_apps_apagadas(self):
         sis, estado = self.escena([MEM_MAL], con_gradle=False)
-        v.ciclo(sis, cfg(claude={"activo": False}), estado, crear=self.nunca)
-        self.assertEqual(sis.hizo("cerrar_app"), [])
+        informe = v.ciclo(sis, cfg(reglas={"apps": False}), estado, crear=self.nunca)
+        self.assertEqual((sis.hizo("cerrar_app"), informe["avisos"], informe["juicio"], sis.diario), ([], [], [], []))
+
+    def test_la_misma_situacion_va_una_sola_vez_al_diario(self):
+        sis, estado = self.escena([MEM_MAL], con_gradle=False)
+        estado["uso"] = uso({"notion.id": 4})
+        for _ in range(3):
+            estado["ultima_revision"] = 0
+            v.ciclo(sis, cfg(), estado, crear=self.nunca)
+        self.assertEqual([r["tipo"] for r in sis.diario], ["revision"])
+        self.assertNotIn("pid", json.dumps(sis.diario))
+        self.assertNotIn("/Applications", json.dumps(sis.diario))
 
     def test_registro_de_presion_sin_nada_que_hacer_no_se_repite(self):
         sis = SistemaFalso([MEM_MAL], tabla(proc(20, "/Applications/Safari.app/Contents/MacOS/Safari", 2000)),
@@ -1599,10 +1687,429 @@ class Panel(unittest.TestCase):
         self.assertEqual(r["lineas"][0]["texto"], "Detuve Ayudante de Gradle (1,8 GB)")
         r = v.resumen_amigable(dict(base, simulacion=True, acciones=[gradle]))
         self.assertEqual((r["liberado_mb"], r["lineas"][0]["texto"]), (0, "Detendría Ayudante de Gradle (1,8 GB): inactivo"))
-        r = v.resumen_amigable(dict(base, acciones=[], consulta={"error": "falta iniciar sesión"}))
-        self.assertEqual([l["tipo"] for l in r["lineas"]], ["info", "error"])
-        r = v.resumen_amigable(dict(base, acciones=[], consulta={"resumen": "Todo está en uso", "uso": {}}))
-        self.assertEqual(r["lineas"][-1], {"tipo": "claude", "texto": "Claude: Todo está en uso"})
+
+    def test_el_resumen_dice_por_que_sigue_abierto_lo_mas_grande(self):
+        candidatos = [{"id": "c%d" % i, "nombre": "App %d" % i, "memoria_mb": 2048 - i} for i in range(1, 6)]
+        juicio = [{"id": c["id"], "accion": "dejar", "motivo": "La usaste hace poco."} for c in candidatos]
+        juicio[1]["accion"] = "avisar"
+        r = v.resumen_amigable({"simulacion": False, "avisos": [], "consulta": None, "acciones": [],
+                                "candidatos": candidatos, "juicio": juicio})
+        self.assertEqual([l["texto"] for l in r["lineas"][1:]],
+                         ["Dejo App %d (2,0 GB). La usaste hace poco." % i for i in (1, 3, 4)])
+
+
+class SenalesDeUso(unittest.TestCase):
+    """Lo que el vigilante anota cada minuto y de lo que dependen las reglas de apps."""
+
+    def setUp(self):
+        self.estado = {}
+        self.notion = app("Notion", "notion.id", 10)
+        self.safari = app("Safari", "com.apple.Safari", 20)
+
+    def minuto(self, t, frente="com.apple.Safari", quieto=0, cpu=0.0, apps=None, procesos=None):
+        apps = [dict(a, al_frente=a["bundle"] == frente) for a in (apps if apps is not None else [self.notion, self.safari])]
+        if procesos is None:
+            procesos = tabla(proc(10, "/Applications/Notion.app/Contents/MacOS/Notion", cpu=cpu),
+                             proc(11, "/Applications/Notion.app/Contents/Frameworks/Ayudante.app/Contents/MacOS/Ayudante", cpu=cpu, ppid=10))
+        return reglas.registrar_uso(self.estado, apps, procesos, quieto, AHORA + t * 60, cfg(), v.ruta_de_app)
+
+    def presente(self, bundle="notion.id", edad=10_000):
+        return reglas.minutos_presente(self.estado, bundle, edad)
+
+    def test_solo_cuenta_el_rato_en_que_la_persona_esta(self):
+        for t in range(31):
+            self.minuto(t)
+        self.assertEqual(self.presente(), 30)
+        for t in range(31, 300):             # se fue a dormir
+            self.minuto(t, quieto=5 + t)
+        self.assertEqual(self.presente(), 30)
+        for t in range(300, 310):            # pantalla bloqueada, aunque mueva el ratón
+            self.minuto(t, frente="com.apple.loginwindow", apps=[self.notion, app("loginwindow", "com.apple.loginwindow", 1)])
+        self.assertEqual(self.presente(), 30)
+        self.minuto(310, quieto=None)        # sin lectura no se supone que está
+        self.assertEqual(self.presente(), 30)
+        self.minuto(311)
+        self.assertEqual(self.presente(), 31)
+
+    def test_usarla_un_momento_pone_el_rato_a_cero(self):
+        for t in range(50):
+            self.minuto(t)
+        self.minuto(50, frente="notion.id")
+        self.assertEqual(self.presente(), 0)
+        self.minuto(51)
+        self.assertEqual(self.presente(), 1)
+
+    def test_el_rato_no_pasa_de_la_edad_ni_se_inventa(self):
+        for t in range(50):
+            self.minuto(t)
+        self.assertEqual(self.presente(edad=7), 7)
+        self.assertIsNone(self.presente(edad=None))
+        self.assertIsNone(self.presente("otra.id"))
+        self.assertIsNone(reglas.minutos_presente({}, "notion.id", 50))
+
+    def test_la_mac_dormida_no_suma_ni_da_por_quieto(self):
+        for t in range(40):
+            self.minuto(t)
+        self.assertEqual(reglas.minutos_quieta(self.estado, "notion.id", 10_000, AHORA + 39 * 60), 39)
+        self.minuto(39 + 5.1)                # más de 5 min sin revisiones
+        self.assertEqual(self.presente(), 39)
+        self.assertEqual(reglas.minutos_quieta(self.estado, "notion.id", 10_000, AHORA + 44.1 * 60), 0)
+        self.minuto(20)                      # el reloj fue hacia atrás
+        self.assertEqual(self.presente(), 39)
+
+    def test_la_cpu_se_suma_entre_la_app_y_sus_ayudantes(self):
+        self.minuto(0, cpu=2.0)              # 4 % entre los dos: quieta
+        self.minuto(1, cpu=2.6)              # 5,2 %: trabajando
+        self.minuto(2)
+        quieta = lambda clave, t: reglas.minutos_quieta(self.estado, clave, 10_000, AHORA + t * 60)
+        self.assertEqual((quieta("notion.id", 2), quieta(10, 2), quieta(99, 2)), (1, 1, 2))
+        self.assertIsNone(reglas.minutos_quieta(self.estado, 10, None, AHORA))
+        self.assertIsNone(reglas.minutos_quieta({}, 10, 50, AHORA))
+
+    def test_un_fallo_de_lectura_no_borra_lo_observado(self):
+        for t in range(20):
+            self.minuto(t, cpu=3.0)
+        self.assertEqual(self.minuto(20, apps=[], procesos={}), [])
+        self.assertEqual(self.presente(), 20)
+        self.assertIn("notion.id", self.estado["uso"]["activo"])
+
+    def test_se_olvida_de_lo_que_ya_no_esta(self):
+        self.minuto(0, cpu=3.0)
+        self.minuto(1, apps=[self.safari], procesos=tabla(proc(20, "/Applications/Safari.app/Contents/MacOS/Safari")))
+        self.assertEqual((list(self.estado["uso"]["frente"]), self.estado["uso"]["activo"]), (["com.apple.Safari"], {}))
+
+    def test_volver_a_abrirla_enseguida_la_protege_cada_vez_mas(self):
+        self.minuto(0, apps=[self.safari])
+        for vez, (cerrada, abierta, dias) in enumerate(((0, 29, 7), (100, 101, 14)), 1):
+            self.estado["cerradas"] = {"notion.id": {"cuando": AHORA + cerrada * 60, "nombre": "Notion"}}
+            self.estado["uso"]["cuando"] = AHORA + (abierta - 1) * 60
+            evento, = self.minuto(abierta)
+            self.assertEqual((evento["tipo"], evento["nombre"], evento["dias"]), ("reabierta", "Notion", dias))
+            self.assertEqual(self.estado["aprendido"]["notion.id"],
+                             {"veces": vez, "nombre": "Notion", "motivo": "reabierta", "hasta": AHORA + abierta * 60 + dias * 86400})
+            self.assertEqual(self.estado["cerradas"], {})
+
+    def test_abrirla_mas_tarde_no_ensena_nada(self):
+        self.estado["cerradas"] = {"notion.id": {"cuando": AHORA, "nombre": "Notion"}}
+        self.assertEqual(self.minuto(31), [])
+        self.assertEqual((self.estado["cerradas"], self.estado.get("aprendido")), ({}, None))
+
+    def test_aviso_atendido_si_la_cierra_la_persona(self):
+        for cerrada_por_aligera, minutos, esperado in ((False, 20, 1), (False, 31, 0), (True, 20, 0)):
+            with self.subTest(aligera=cerrada_por_aligera, minutos=minutos):
+                self.estado = {"ultimo_aviso": {"notion.id": AHORA}, "nombres_avisados": {"notion.id": "Notion"}}
+                self.minuto(minutos - 1)
+                if cerrada_por_aligera:
+                    self.estado["cerradas"] = {"notion.id": {"cuando": AHORA + minutos * 60, "nombre": "Notion"}}
+                eventos = self.minuto(minutos, apps=[self.safari])
+                self.assertEqual(eventos, [{"tipo": "aviso_atendido", "nombre": "Notion"}] * esperado)
+                self.assertEqual(self.minuto(minutos + 1, apps=[self.safari]), [])
+
+    def test_aserciones_de_energia(self):
+        texto = """Assertion status system-wide:
+   PreventUserIdleSystemSleep     1
+Listed by owning process:
+   pid 570(powerd): [0x000069b50001a015] 00:05:42 PreventUserIdleSystemSleep named: "Powerd - Prevent sleep while display is on"
+   pid 3954(Mi App (Beta)): [0x00001b6b00019185] 05:39:44 NoIdleSleepAssertion named: "Electron"
+   pid 412(coreaudiod): [0x00001b6b00019186] 00:39:44 PreventUserIdleSystemSleep named: "com.apple.audio.context.preventuseridlesleep"
+	Created for PID: 7001.
+   pid 628(WindowServer): [0x000069b40009a014] 00:00:00 UserIsActive named: "com.apple.iohideventsystem"
+"""
+        self.assertEqual(reglas.interpretar_aserciones(texto), {570, 412, 7001} | {3954})
+        self.assertIsNone(reglas.interpretar_aserciones(""))
+
+    def test_el_tick_guarda_lo_observado_y_liberar_no_lo_pisa(self):
+        sis = SistemaFalso([MEM_BIEN], tabla(), [dict(self.safari, al_frente=True)])
+        estado = {}
+        v.ciclo(sis, cfg(), estado)
+        self.assertEqual(estado["uso"]["frente"], {"com.apple.Safari": 0.0})
+        otro = {}
+        v.ciclo(sis, cfg(), otro, forzar=True)
+        self.assertNotIn("uso", otro)
+
+    def test_se_combina_lo_que_cambiaron_dos_revisiones_a_la_vez(self):
+        antes = {"a": 1, "b": 1, "c": 1}
+        #              cambió a, quitó b, agregó d           otra: cambió c, agregó e, quitó nada
+        self.assertEqual(v.combinar_cambios(antes, {"a": 2, "c": 1, "d": 4}, {"a": 1, "b": 1, "c": 3, "e": 5}),
+                         {"a": 2, "c": 3, "d": 4, "e": 5})
+
+
+class JuicioDeLasReglas(unittest.TestCase):
+    def app(self, **cambios):
+        return dict({"id": "c1", "tipo": "app", "nombre": "Editor", "bundle": "editor.id", "pid": 10, "memoria_mb": 2400,
+                     "cpu_pct": 0.4, "minutos_sin_usar": 300, "minutos_abierta": 900, "minutos_presente": 90,
+                     "minutos_quieta": 90, "categoria": None, "despierta": False, "con_otros_dentro": False}, **cambios)
+
+    def proceso(self, **cambios):
+        return dict({"id": "c1", "tipo": "proceso", "nombre": "java", "bundle": None, "pid": 60, "memoria_mb": 1898,
+                     "cpu_pct": 0.1, "minutos_sin_usar": None, "minutos_abierta": 900, "minutos_quieta": 300}, **cambios)
+
+    def decide(self, *candidatos, estado=None, ajustes=None, **opciones):
+        return [(d["accion"], d["regla"]) for d in
+                reglas.juzgar(list(candidatos), ajustes or cfg(), estado or {}, AHORA, **opciones)]
+
+    def test_apps(self):
+        for cambios, esperado in (
+            ({}, ("cerrar", "sin_uso")),
+            ({"minutos_presente": 60}, ("cerrar", "sin_uso")),
+            ({"minutos_presente": 59}, ("dejar", "uso_reciente")),
+            ({"minutos_presente": 0, "minutos_sin_usar": 900}, ("dejar", "uso_reciente")),   # toda la noche sin nadie
+            ({"minutos_presente": None}, ("dejar", "sin_datos")),
+            ({"minutos_quieta": None}, ("dejar", "sin_datos")),
+            ({"memoria_mb": 499}, ("dejar", "pequena")),
+            ({"memoria_mb": 500}, ("cerrar", "sin_uso")),
+            ({"despierta": True}, ("dejar", "despierta")),
+            ({"despierta": None}, ("dejar", "despierta")),            # no se pudo saber
+            ({"cpu_pct": 5.1}, ("dejar", "trabajando")),
+            ({"minutos_quieta": 29}, ("dejar", "trabajando")),
+            ({"minutos_quieta": 30, "cpu_pct": 5.0}, ("cerrar", "sin_uso")),
+            ({"con_otros_dentro": True}, ("avisar", "protegida")),
+            ({"con_otros_dentro": True, "memoria_mb": 1023}, ("dejar", "protegida_pequena")),
+            ({"bundle": "com.apple.dt.Xcode"}, ("avisar", "protegida")),
+            ({"bundle": "com.google.Chrome"}, ("avisar", "protegida")),
+            ({"bundle": "com.apple.mail"}, ("avisar", "protegida")),
+            ({"bundle": "com.googleotra.app"}, ("cerrar", "sin_uso")),
+            ({"categoria": "public.app-category.social-networking", "memoria_mb": 600}, ("dejar", "protegida_pequena")),
+            ({"categoria": "public.app-category.action-games"}, ("avisar", "protegida")),
+            ({"categoria": "public.app-category.productivity"}, ("cerrar", "sin_uso")),
+        ):
+            with self.subTest(**cambios):
+                self.assertEqual(self.decide(self.app(**cambios)), [esperado])
+
+    def test_procesos(self):
+        for cambios, esperado in (
+            ({}, ("avisar", "proceso_quieto")),
+            ({"minutos_quieta": 119}, ("dejar", "proceso_trabajando")),
+            ({"minutos_quieta": None}, ("dejar", "proceso_trabajando")),
+            ({"cpu_pct": 1.1}, ("dejar", "proceso_trabajando")),
+            ({"memoria_mb": 499}, ("dejar", "pequena")),
+            ({"nombre": "xcodebuild test", "memoria_mb": 15360, "minutos_quieta": 0}, ("dejar", "proceso_trabajando")),
+            ({"nombre": "Emulador de Android", "minutos_sin_usar": 600}, ("dejar", "emulador")),
+        ):
+            with self.subTest(**cambios):
+                self.assertEqual(self.decide(self.proceso(**cambios)), [esperado])
+        sin_regla = cfg(reglas={"emulador": False})
+        for minutos, accion in ((None, "dejar"), (29, "dejar"), (30, "avisar")):
+            emulador = self.proceso(nombre="Emulador de Android", minutos_sin_usar=minutos)
+            self.assertEqual(self.decide(emulador, ajustes=sin_regla)[0][0], accion)
+
+    def test_cierra_de_una_en_una_empezando_por_la_mas_grande(self):
+        tres = [self.app(id="c%d" % i, bundle="app.%d" % i, memoria_mb=3000 - i) for i in range(3)]
+        self.assertEqual(self.decide(*tres), [("cerrar", "sin_uso")] + [("dejar", "de_una_en_una")] * 2)
+        self.assertEqual(self.decide(*tres, al_liberar=True, presion=True), [("cerrar", "sin_uso")] * 3)
+
+    def test_liberar_ahora_pide_menos_rato_pero_no_cierra_si_sobra_memoria(self):
+        for minutos, libre, presion, esperado in ((30, 20, False, "cerrar"), (29, 20, False, "dejar"), (90, 35, False, "dejar"),
+                                                  (90, 34, False, "cerrar"), (90, 60, True, "cerrar"), (90, None, False, "dejar")):
+            with self.subTest(minutos=minutos, libre=libre, presion=presion):
+                (accion, regla), = self.decide(self.app(minutos_presente=minutos), al_liberar=True, libre_pct=libre, presion=presion)
+                self.assertEqual(accion, esperado)
+
+    def test_lo_aprendido_manda_hasta_que_caduca(self):
+        for hasta, esperado in ((AHORA + 1, ("dejar", "aprendida")), (AHORA, ("cerrar", "sin_uso"))):
+            estado = {"aprendido": {"editor.id": {"hasta": hasta, "motivo": "reabierta"}}}
+            self.assertEqual(self.decide(self.app(), estado=estado), [esperado])
+            self.assertEqual(self.decide(self.app(), estado=estado, al_liberar=True, presion=True), [esperado])
+
+    def test_las_protecciones_mandan_sobre_las_reglas(self):
+        # El tiempo de reloj y «nunca_tocar» se vuelven a comprobar después del juicio.
+        for cambios, esperado in (({}, ["cerrar_app"]), ({"minutos_sin_usar": 29}, ["avisar"]),
+                                  ({"bundle": "com.apple.finder"}, [])):
+            c = self.app(**cambios)
+            acciones = v.filtrar_decisiones(reglas.juzgar([c], cfg(), {}, AHORA), [c], cfg())
+            self.assertEqual([a["tipo"] for a in acciones], esperado)
+
+    def test_solo_lo_dudoso_merece_una_consulta(self):
+        clara = lambda c: reglas.juzgar([c], cfg(), {}, AHORA)[0]["clara"]
+        for c in (self.app(minutos_presente=29), self.app(memoria_mb=337), self.app(minutos_presente=None),
+                  self.proceso(nombre="xcodebuild test", minutos_quieta=0), self.proceso(nombre="Emulador de Android")):
+            self.assertTrue(clara(c), c)
+        for c in (self.app(), self.app(minutos_presente=30), self.app(despierta=True), self.app(minutos_quieta=3),
+                  self.app(bundle="com.google.Chrome"), self.proceso()):
+            self.assertFalse(clara(c), c)
+
+    def test_comparar_con_claude(self):
+        candidatos = [self.app(id="c1"), self.proceso(id="c2"), self.app(id="c3", bundle="b", minutos_presente=1)]
+        juicio = reglas.juzgar(candidatos, cfg(), {}, AHORA)
+        self.assertEqual([d["accion"] for d in juicio], ["cerrar", "avisar", "dejar"])
+        self.assertEqual(reglas.comparar(juicio, [decision("c1", "cerrar"), decision("c2", "avisar")], candidatos), [])
+        raras = ["texto", {"id": "c9", "accion": "cerrar"}, {"id": "c3", "accion": "formatear"}, decision("c3", "cerrar", "Sobra")]
+        self.assertEqual([(d["nombre"], d["reglas"], d["claude"]) for d in reglas.comparar(juicio, raras, candidatos)],
+                         [("Editor", "cerrar", "dejar"), ("java", "avisar", "dejar"), ("Editor", "dejar", "cerrar")])
+
+    def test_senales_de_cada_app_en_los_candidatos(self):
+        ruta = "/Applications/Editor.app"
+        procesos = tabla(proc(10, ruta + "/Contents/MacOS/Editor", 900),
+                         proc(11, ruta + "/Contents/Frameworks/Ayudante.app/Contents/MacOS/Ayudante", 100, ppid=10))
+        estado = {"uso": uso({"editor.id": 70}, activo={"editor.id": AHORA - 45 * 60})}
+        def candidato(despiertos=(), **extra):
+            todos = {**procesos, **tabla(*extra.get("mas", ()))}
+            c, = v.armar_candidatos(todos, [app("Editor", "editor.id", 10)], estado, cfg(), AHORA,
+                                    despiertos=None if despiertos is None else set(despiertos), categoria_de={ruta: "x.musica"}.get)
+            return c
+        c = candidato()
+        self.assertEqual((c["minutos_presente"], c["minutos_quieta"], c["categoria"], c["despierta"], c["con_otros_dentro"]),
+                         (70, 45, "x.musica", False, False))
+        self.assertIs(candidato(despiertos=[11])["despierta"], True)     # el sonido lo pide un ayudante
+        self.assertIsNone(candidato(despiertos=None)["despierta"])
+        consola = proc(12, "/bin/zsh -l", ppid=11)
+        self.assertIs(candidato(mas=[consola])["con_otros_dentro"], True)
+
+
+class DiarioDeLasReglas(unittest.TestCase):
+    def setUp(self):
+        carpeta = tempfile.TemporaryDirectory()
+        self.addCleanup(carpeta.cleanup)
+        self.ruta = Path(carpeta.name) / "aprendizaje.jsonl"
+
+    def test_solo_lo_lee_el_usuario_y_aguanta_lineas_rotas(self):
+        reglas.anotar_en_diario(self.ruta, {"cuando": 1, "tipo": "aviso", "nombre": "Ñandú"})
+        self.assertEqual(self.ruta.stat().st_mode & 0o777, 0o600)
+        with self.ruta.open("a") as f:
+            f.write('{"cuando": 2, "ti\n[]\n"x"\n{}\n')
+        reglas.anotar_en_diario(self.ruta, {"cuando": 3})
+        self.assertEqual([r["cuando"] for r in reglas.leer_diario(self.ruta)], [1, 3])
+        self.assertEqual(reglas.leer_diario(self.ruta.with_name("no-existe")), [])
+
+    def test_no_crece_sin_tope(self):
+        with patch.object(reglas, "TOPE_DEL_DIARIO", 2000):
+            for i in range(300):
+                reglas.anotar_en_diario(self.ruta, {"cuando": i, "relleno": "x" * 40})
+                self.assertLess(self.ruta.stat().st_size, 2200)
+        cuandos = [r["cuando"] for r in reglas.leer_diario(self.ruta)]
+        self.assertEqual(cuandos, list(range(cuandos[0], 300)))   # queda lo último, sin huecos
+        self.assertEqual(self.ruta.stat().st_mode & 0o777, 0o600)
+        self.assertEqual([p.name for p in self.ruta.parent.iterdir()], [self.ruta.name])
+
+    def test_un_disco_que_falla_no_detiene_la_revision(self):
+        reglas.anotar_en_diario(self.ruta.parent, {"cuando": 1})   # es una carpeta
+        reglas.anotar_en_diario(self.ruta.parent / "no" / "existe", {"cuando": 1})
+
+    def test_resumen_para_mejorar_las_reglas(self):
+        difiere = {"nombre": "Editor", "regla": "trabajando", "reglas": "dejar", "claude": "cerrar", "motivo": "Sobra"}
+        revision = lambda t, claude: {"cuando": t, "tipo": "revision", "claude": claude,
+                                      "reglas": [{"id": "c1", "regla": "trabajando", "accion": "dejar"}]}
+        for registro in (revision(AHORA, None), revision(AHORA + 1, {"diferencias": [], "regla_sugerida": ""}),
+                         revision(AHORA + 2, {"diferencias": [difiere], "regla_sugerida": "Subir el tope de CPU"}),
+                         revision(AHORA + 3, {"diferencias": [difiere], "regla_sugerida": ""}),
+                         {"cuando": AHORA + 4, "tipo": "cierre", "cerrada": True}, {"cuando": AHORA + 5, "tipo": "cierre", "cerrada": False},
+                         {"cuando": AHORA + 6, "tipo": "reabierta"}, {"cuando": AHORA + 7, "tipo": "aviso"},
+                         {"cuando": AHORA + 8, "tipo": "aviso_atendido"}):
+            reglas.anotar_en_diario(self.ruta, registro)
+        estado = {"aprendido": {"a": {"nombre": "Editor", "motivo": "reabierta", "hasta": AHORA + 99},
+                                "b": {"nombre": "Vieja", "motivo": "reabierta", "hasta": AHORA - 1}}}
+        r = reglas.resumir_diario(reglas.leer_diario(self.ruta), estado, AHORA)
+        self.assertEqual([r[k] for k in ("revisiones", "cerradas", "no_se_cerraron", "reabiertas", "avisos",
+                                         "avisos_atendidos", "consultas", "coincidencias")], [4, 1, 1, 1, 1, 1, 3, 1])
+        self.assertEqual(r["reglas"], [{"regla": "trabajando", "accion": "dejar", "veces": 4}])
+        self.assertEqual(r["diferencias"], [dict(difiere, veces=2)])
+        self.assertEqual(r["sugeridas"], ["Subir el tope de CPU"])
+        self.assertEqual([a["nombre"] for a in r["aprendido"]], ["Editor"])
+        texto = reglas.texto_del_resumen(r)
+        for parte in ("Consultas a Claude: 3 · coincidió en todo en 1", "Subir el tope de CPU", "la volviste a abrir"):
+            self.assertIn(parte, texto)
+        self.assertIn("vacío", reglas.texto_del_resumen(reglas.resumir_diario([], {}, AHORA)))
+
+
+class SinClaveDeLaApi(unittest.TestCase):
+    def setUp(self):
+        carpeta = tempfile.TemporaryDirectory()
+        self.addCleanup(carpeta.cleanup)
+        self.base = Path(carpeta.name)
+        self.sis = SistemaFalso([MEM_MAL], tabla(proc(10, "/Applications/Notion.app/Contents/MacOS/Notion", 900, 0.1, 300)),
+                                [app("Notion", "notion.id", 10)])
+        self.cliente = ClienteFalso()
+        for parche in (patch.multiple(v, Sistema=lambda: self.sis, DIR=self.base, RUTA_ESTADO=self.base / "estado.json",
+                                      RUTA_CONFIG=self.base / "config.json", RUTA_PAUSA=self.base / "pausa.json",
+                                      RUTA_LOG=self.base / "registro", RUTA_CLAVE=self.base / "clave-api",
+                                      RUTA_DIARIO=self.base / "aprendizaje.jsonl"),
+                       patch.dict(sys.modules, {"anthropic": SimpleNamespace(Anthropic=lambda **o: self.cliente)}),
+                       patch.dict(os.environ, {"ANTHROPIC_API_KEY": "de-prueba"})):
+            parche.start()
+            self.addCleanup(parche.stop)
+        v.guardar_json(v.RUTA_ESTADO, {"uso": uso({"notion.id": 90}), "ultimo_frente": {"notion.id": AHORA - 9000}})
+
+    def orden(self, *args):
+        salida = StringIO()
+        with redirect_stdout(salida):
+            codigo = v.principal(["vigilante.py", *args])
+        self.assertEqual(codigo, 0)
+        return salida.getvalue()
+
+    def test_una_mac_cualquiera_nunca_consulta_aunque_tenga_una_sesion_de_la_api(self):
+        self.assertIn("hace falta tu clave", self.orden("revisar", "--consultar"))
+        self.orden("tick")
+        self.assertEqual(self.cliente.pedidos, [])
+        self.assertEqual(self.sis.hizo("cerrar_app"), [("cerrar_app", 10)])   # y las reglas trabajan igual
+        self.assertNotIn("Claude", "\n".join(self.sis.notas))
+
+    def test_con_clave_guardada_o_en_la_copia_de_desarrollo_compara(self):
+        for crear in (lambda: v.RUTA_CLAVE.write_text("sk-de-prueba"), lambda: (self.base / ".git").write_text("")):
+            with self.subTest():
+                v.RUTA_CLAVE.unlink(missing_ok=True)
+                crear()
+                self.cliente.pedidos.clear()
+                guardado = v.RUTA_ESTADO.read_bytes()
+                self.orden("tick")
+                self.assertEqual(len(self.cliente.pedidos), 1)
+                v.RUTA_ESTADO.write_bytes(guardado)
+
+    def test_el_interruptor_de_claude_sigue_valiendo(self):
+        v.RUTA_CLAVE.write_text("sk-de-prueba")
+        v.guardar_json(v.RUTA_CONFIG, {"claude": {"activo": False}})
+        self.orden("tick")
+        self.assertEqual(self.cliente.pedidos, [])
+
+    def test_los_cierres_de_liberar_y_del_tick_quedan_en_el_estado(self):
+        for orden in ("tick", "liberar"):
+            with self.subTest(orden=orden):
+                guardado = v.RUTA_ESTADO.read_bytes()
+                self.orden(orden)
+                estado = v.cargar_json(v.RUTA_ESTADO, {})
+                self.assertEqual(estado["cerradas"], {"notion.id": {"cuando": AHORA, "nombre": "Notion"}})
+                self.assertIn("uso", estado)
+                v.RUTA_ESTADO.write_bytes(guardado)
+
+    def test_aprender_resume_el_diario(self):
+        self.assertIn("vacío", self.orden("aprender"))
+        reglas.anotar_en_diario(v.RUTA_DIARIO, {"cuando": AHORA, "tipo": "cierre", "cerrada": True})
+        self.assertIn("Apps cerradas: 1", self.orden("aprender"))
+        self.assertEqual(json.loads(self.orden("aprender", "--json"))["cerradas"], 1)
+
+
+class InstaladorSinClave(unittest.TestCase):
+    @unittest.skipUnless((Path(__file__).resolve().parent / "instalacion/instalar-motor.sh").exists(), "requiere el instalador")
+    def test_copia_las_reglas_y_solo_instala_el_sdk_si_ya_habia_clave(self):
+        raiz = Path(__file__).resolve().parent
+        for clave in (False, True):
+            with self.subTest(clave=clave), tempfile.TemporaryDirectory() as temporal:
+                base = Path(temporal)
+                motor, destino = base / "motor", base / "destino"
+                (motor / "instalacion").mkdir(parents=True)
+                for nombre in ("vigilante.py", "reglas.py", "disco.py", "pruebas.py", "config.json", "VERSION"):
+                    shutil.copy(raiz / nombre, motor / nombre)
+                for archivo in (raiz / "instalacion").iterdir():
+                    shutil.copy(archivo, motor / "instalacion" / archivo.name)
+                entorno = destino / "venv/bin"
+                entorno.mkdir(parents=True)
+                for nombre, cuerpo in (("python", "exit 1"), ("pip", 'echo "$@" >> "%s"' % (base / "pip"))):
+                    (entorno / nombre).write_text("#!/bin/sh\n%s\n" % cuerpo)
+                    (entorno / nombre).chmod(0o755)
+                if clave:
+                    (destino / "clave-api").write_text("sk-de-prueba")
+                r = subprocess.run(["/bin/zsh", str(motor / "instalacion/instalar-motor.sh"), str(destino), "/Applications/Aligera.app",
+                                    "--sin-arranque"], env=dict(os.environ, HOME=str(base)), capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+                self.assertEqual((destino / "reglas.py").read_bytes(), (raiz / "reglas.py").read_bytes())
+                self.assertEqual((base / "pip").exists(), clave)
+
+    @unittest.skipUnless((Path(__file__).resolve().parent / "icono/compilar.sh").exists(), "requiere la copia de desarrollo")
+    def test_la_app_lleva_todos_los_modulos_que_importa_el_vigilante(self):
+        raiz = Path(__file__).resolve().parent
+        for guion in ("icono/compilar.sh", "instalacion/instalar-motor.sh"):
+            texto = (raiz / guion).read_text()
+            for modulo in raiz.glob("*.py"):
+                self.assertIn("/%s" % modulo.name, texto, guion)
 
 
 class ReglaDelEmulador(unittest.TestCase):
@@ -1892,7 +2399,7 @@ class OrdenDelEmulador(unittest.TestCase):
             cliente = ClienteFalso()
             sdk = SimpleNamespace(Anthropic=lambda **opciones: cliente)
             with self.subTest(orden=orden), patch.dict(sys.modules, {"anthropic": sdk}), patch.dict(
-                    os.environ, {"ANTHROPIC_API_KEY": "de-prueba"}):
+                    os.environ, {"ANTHROPIC_API_KEY": "de-prueba"}), patch.object(v, "modo_mejora", lambda: True):
                 codigo, salida = self.orden(orden, "--consultar")
                 self.assertEqual(codigo, 0)
                 self.assertIn("sin usar: 1 min", salida)
@@ -2094,10 +2601,9 @@ class CierreTrasLaConsulta(unittest.TestCase):
         fotos = app("Fotos", "fotos.id", 20)
         procesos = tabla(proc(20, fotos["ruta"] + "/Contents/MacOS/Fotos", 800))
         sis = SistemaFalso([MEM_MAL], procesos, [fotos])
-        cliente = ClienteFalso({"decisiones": [decision("c1", "cerrar")], "resumen": "Cerrar Fotos"})
-        estado = {"ultimo_frente": {"fotos.id": AHORA - 90 * 60}}
+        estado = {"ultimo_frente": {"fotos.id": AHORA - 90 * 60}, "uso": uso({"fotos.id": 90})}
         with patch.object(sis, "apps", side_effect=[[fotos], [dict(fotos, al_frente=True)]]):
-            informe = v.ciclo(sis, cfg(), estado, forzar=True, crear=lambda: cliente)
+            informe = v.ciclo(sis, cfg(), estado, forzar=True)
         resumen = v.resumen_amigable(informe)
         textos = [linea["texto"] for linea in resumen["lineas"]]
         self.assertIn("No cerré Fotos: la volviste a abrir o la estás usando.", textos)
@@ -2109,8 +2615,7 @@ class CierreTrasLaConsulta(unittest.TestCase):
         apps = [app("Notas", "notas.id", 10), app("Fotos", "fotos.id", 20)]
         procesos = tabla(proc(10, apps[0]["ruta"] + "/Contents/MacOS/Notas", 900),
                          proc(20, apps[1]["ruta"] + "/Contents/MacOS/Fotos", 800))
-        cliente = ClienteFalso({"decisiones": [decision("c1", "cerrar"), decision("c2", "cerrar")],
-                                "resumen": "Cerrar dos apps"})
+        ajustes = cfg(apps={"max_por_revision": 2}, claude={"activo": False})
         en_uso = "No cerré Fotos: la volviste a abrir o la estás usando."
         cerrada = "No cerré Fotos: ya estaba cerrada."
         for cambio, nota in (([dict(apps[1], al_frente=True)], en_uso),
@@ -2119,13 +2624,14 @@ class CierreTrasLaConsulta(unittest.TestCase):
                              ([], cerrada)):
             with self.subTest(cambio=cambio):
                 sis = SistemaFalso([MEM_MAL], procesos, apps)
-                estado = {"ultimo_frente": {a["bundle"]: AHORA - 90 * 60 for a in apps}}
+                estado = {"ultimo_frente": {a["bundle"]: AHORA - 90 * 60 for a in apps},
+                          "uso": uso({a["bundle"]: 90 for a in apps})}
                 with patch.object(sis, "apps", side_effect=[apps, apps, cambio]):
-                    informe = v.ciclo(sis, cfg(), estado, crear=lambda: cliente)
+                    informe = v.ciclo(sis, ajustes, estado)
                 self.assertEqual(sis.hizo("cerrar_app"), [("cerrar_app", 10)])
                 self.assertEqual([a["pid"] for a in informe["acciones"]], [10])
                 self.assertEqual(estado["ultimo_frente"]["fotos.id"], AHORA)
-                self.assertEqual(sis.notas[-1], "[claude] " + nota)
+                self.assertEqual(sis.notas[-1], "[regla] " + nota)
                 self.assertIn({"tipo": "info", "texto": nota}, v.resumen_amigable(informe)["lineas"])
 
 
@@ -2170,21 +2676,25 @@ class MedidaDeMemoria(unittest.TestCase):
 
 class NombresPrivados(unittest.TestCase):
     def test_el_aviso_del_emulador_android_con_titulo_cambiado(self):
-        procesos = tabla(proc(60, "servidor ClientePrivado contrato.pdf", 800, ejecutable=QEMU_ANDROID))
-        sis, estado = SistemaFalso([MEM_MAL], procesos), {}
-        cliente = ClienteFalso({"decisiones": [decision("c1", "avisar", "Ocupa memoria")]})
+        # Con su regla apagada, Aligera solo avisa. Ni el registro ni el diario ni la API ven el título.
+        qemu = proc(60, "servidor ClientePrivado contrato.pdf", 800, ejecutable=QEMU_ANDROID)
+        sis = SistemaFalso([MEM_MAL], tabla(qemu))
+        ajustes = cfg(reglas={"emulador": False})
+        cliente = ClienteFalso()
+        candidato = {"tipo": "proceso", "nombre": "Emulador de Android", "minutos_sin_usar": 45, "bundle": None,
+                     "id": "c1", "pid": 60, "memoria_mb": 800, "cpu_pct": 12.0}
         with patch.dict(sys.modules, {"anthropic": SimpleNamespace()}):
-            informe = v.ciclo(sis, cfg(), estado, crear=lambda: cliente)
-        v.informar(sis, cfg(), informe, estado)
+            informe = v.ciclo(sis, ajustes, {}, simular=True, forzar=True, consultar=True, crear=lambda: cliente)
+        self.assertEqual([(c["nombre"], d["regla"]) for c, d in zip(informe["candidatos"], informe["juicio"])],
+                         [("Emulador de Android", "emulador")])
         enviado = cliente.pedidos[0][1]["messages"][0]["content"]
         self.assertEqual(json.loads(enviado)["candidatos"][0]["nombre"], "Emulador de Android")
-        self.assertNotIn("ClientePrivado", enviado)
-        self.assertNotIn("contrato.pdf", enviado)
-        motivo = "Ocupa memoria. Puedes cerrarlo en Aligera, con el botón «Cerrar» de su fila."
-        self.assertEqual(sis.avisos, [("Aligera: Emulador de Android ocupa 800 MB", motivo)])
-        registro = "\n".join("2026-12-12 10:00:00  " + nota for nota in sis.notas)
-        self.assertIn("Aviso: Emulador de Android (800 MB): " + motivo,
-                      [hecho["texto"] for hecho in v.hechos_del_registro(registro)])
+        for privado in ("ClientePrivado", "contrato.pdf"):
+            self.assertNotIn(privado, enviado)
+            self.assertNotIn(privado, json.dumps(informe["juicio"]))
+        aviso, = v.filtrar_decisiones(reglas.juzgar([candidato], ajustes, {}, AHORA), [candidato], ajustes)
+        self.assertEqual((aviso["tipo"], aviso["motivo"]),
+                         ("avisar", "Lleva 45 min sin uso. Puedes cerrarlo en Aligera, con el botón «Cerrar» de su fila."))
 
     def test_el_respaldo_del_emulador_android_distingue_otras_maquinas(self):
         corto = "qemu-system-aar"  # ucomm puede estar recortado
@@ -3041,11 +3551,11 @@ class LimpiezaDeDisco(unittest.TestCase):
         # «Liberar ahora» y «Ver antes» fuerzan la revisión de memoria; el disco sigue su horario.
         sis = SistemaFalso([MEM_BIEN], apagados=[apagado()])
         estado = {"ultima_limpieza_disco": AHORA - 60}
-        informe = v.ciclo(sis, cfg(), estado, forzar=True, permitir_consulta=False)
+        informe = v.ciclo(sis, cfg(), estado, forzar=True)
         self.assertEqual((sis.mediciones_de_disco, sis.hizo("limpiar_simulador")), (0, []))
         self.assertEqual([a["tipo"] for a in informe["acciones"]], [])
         # pero si ya tocaba, la hace en esa misma revisión
-        informe = v.ciclo(sis, cfg(), {}, forzar=True, permitir_consulta=False)
+        informe = v.ciclo(sis, cfg(), {}, forzar=True)
         self.assertEqual(sis.hizo("limpiar_simulador"), [("limpiar_simulador", UDID)])
 
     def test_la_orden_disco_no_espera_las_horas_pero_respeta_las_protecciones(self):
@@ -4483,7 +4993,7 @@ class DiscoInformeYOrdenes(CasoDeDisco):
     def test_disco_py_ajustes_json_entrega_lo_que_lee_la_app(self):
         motor = self.d.carpeta
         motor.mkdir()
-        for modulo in (v, dk):
+        for modulo in (v, dk, reglas):
             shutil.copy(modulo.__file__, motor)
         (motor / "config.json").write_text(json.dumps({"disco": {
             "dias_proyecto": 47, "comprobar_en_linea": False, "carpetas_proyectos": ["~/Developer", "~/Otra"]
@@ -5249,7 +5759,7 @@ class PrivacidadDelRepositorio(unittest.TestCase):
             git_de_prueba(carpeta, "init", "-q")
             shutil.copyfile(Path(__file__).with_name(".gitignore"), Path(carpeta) / ".gitignore")
             nombres = [".clave-abcdef", ".build/Aligera", ".disco.json.abc.tmp", ".config.json.abc.tmp",
-                       "config.json.abc.tmp", "estado.json.abc.tmp", ".disco-progreso.json.abc.tmp"]
+                       "config.json.abc.tmp", "estado.json.abc.tmp", ".disco-progreso.json.abc.tmp", "aprendizaje.jsonl", "aprendizaje.jsonl.tmp"]
             ignorados = git_de_prueba(carpeta, "-c", "core.excludesFile=" + os.devnull, "check-ignore", *nombres)
             self.assertCountEqual(ignorados.splitlines(), nombres)
 

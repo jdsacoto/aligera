@@ -27,6 +27,8 @@ fi
 
 echo "1/4  Archivos del vigilante"
 mkdir -p "$DESTINO/instalacion" || exit 1
+# reglas.py va primero: el vigilante lo necesita, y macOS puede ejecutarlo en medio de la copia.
+cp -f "$MOTOR/reglas.py" "$DESTINO/" || exit 1
 cp -f "$MOTOR/vigilante.py" "$MOTOR/disco.py" "$MOTOR/pruebas.py" "$DESTINO/" || exit 1
 cp -f "$MOTOR/instalacion/"* "$DESTINO/instalacion/" || exit 1
 chmod +x "$DESTINO/instalacion/vigilante-ram" "$DESTINO/instalacion/instalar-motor.sh"
@@ -42,10 +44,13 @@ if [[ ! -x "$DESTINO/venv/bin/python" ]]; then
   fi
   /usr/bin/python3 -m venv "$DESTINO/venv" || exit 1
 fi
-# El SDK de Claude. Si falla (sin internet), el vigilante funciona igual con sus reglas.
-"$DESTINO/venv/bin/python" -c "import anthropic" 2>/dev/null \
-  || "$DESTINO/venv/bin/pip" install --quiet --disable-pip-version-check anthropic \
-  || echo "Aviso: no pude instalar el SDK de Claude; las reglas funcionan igual. Se reintenta en la próxima actualización."
+# Aligera decide con sus reglas y no necesita nada más. El SDK de Claude solo sirve para comparar
+# las reglas con Claude, a quien ya había guardado su clave de la API.
+if [[ -s "$DESTINO/clave-api" ]]; then
+  "$DESTINO/venv/bin/python" -c "import anthropic" 2>/dev/null \
+    || "$DESTINO/venv/bin/pip" install --quiet --disable-pip-version-check anthropic \
+    || echo "Aviso: no pude instalar el SDK de Claude; las reglas funcionan igual. Se reintenta en la próxima actualización."
+fi
 
 echo "3/4  Comando vigilante-ram"
 mkdir -p "$HOME/.local/bin"

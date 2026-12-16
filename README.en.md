@@ -2,7 +2,7 @@
 
 [Español](README.md) · **English**
 
-A macOS watcher that frees memory from things you no longer use. It has fixed rules for what is safe to close and asks Claude (API) about the unclear cases. You control it from **Aligera**, a small menu bar app.
+A macOS watcher that frees memory from things you no longer use. It decides with fixed rules, on your Mac: no account, key or internet needed. You control it from **Aligera**, a small menu bar app.
 
 The app's interface is in Spanish.
 
@@ -17,7 +17,7 @@ macOS runs `vigilante.py tick` every minute, whether the panel is open or not.
    - stops Gradle and Kotlin daemons with no recent build;
    - shuts down iOS simulators with no recent tests and almost no activity;
    - closes each Android emulator after **30 observed minutes without use**. «Liberar ahora» (Free up now) uses the same limit, except while paused.
-3. **Still under pressure, it asks Claude:** it sends the list of what uses the most memory, and Claude decides for each item: close, warn, or leave it. At most one request every 30 minutes (120 if there was nothing to do).
+3. **Still under pressure, the app rules:** it closes the largest app you have spent an hour at the Mac without opening, and warns about what it should not close on its own (see “Apps and background processes”).
 
 Separately from memory, **it cleans the disk of shut-down simulators**. The system inside each iOS simulator piles up wallpaper data (`PRBPosterExtensionDataStore`) and logs (`diagnostics`) that can add up to tens of GB, and that it recreates by itself on the next boot. Every 6 hours Aligera measures those two folders in simulators that have been shut down for 30 minutes or more, and deletes them where they exceed 1 GB. Installed apps and their data are left as they are. You can turn this off under «Más detalle → Automático».
 
@@ -68,14 +68,41 @@ It opens with «Abrir la ventana de Disco» (Open the Disk window), in the «Dis
 
 The thresholds (days and sizes) and the folders where it looks for projects are changed there or with `vigilante-ram disco ajuste` and `disco carpeta`. They are kept in `config.json`, under `"disco"`; a value equal to the default is not stored. The defaults are at the top of `disco.py`.
 
+### Apps and background processes
+
+When memory is low and the steps above are not enough, Aligera looks at what uses the most. It **closes an app on its own** only if all of this is true:
+
+- you have spent **60 minutes at the Mac without opening it**. Time when nobody touches the keyboard or mouse does not count: if you go to sleep, everything is still open in the morning;
+- it has used almost no CPU for 30 minutes, helpers included;
+- it is not keeping the Mac awake, as apps do while playing, recording, calling or downloading;
+- it uses 500 MB or more;
+- it has not opened other programs that would be cut off with it, such as a shell or a server;
+- it is not a browser, mail, chat, player, game, finance app, virtual machine, terminal or development tool. It only warns about those, if they use 1 GB or more.
+
+It closes one per check, the largest, and continues three minutes later if memory is still low. «Liberar ahora» (Free up now) uses the same rules with 30 minutes instead of 60 and can close several. If 35% or more of the memory is available, it closes no apps.
+
+**It learns from you, on your Mac.** If you reopen an app within 30 minutes, it will not close it on its own for 7 days (14 the second time, and so on). If an app refused to close, for example because it asked about unsaved changes, it does not try again for a day.
+
+It only warns, once a day, about a **background process** that has done nothing for 2 hours and uses 500 MB or more. Running tests or builds are neither touched nor reported. Warnings are not repeated within 4 hours and wait until you are at the Mac.
+
+You can turn closing off under «Más detalle → Automático → Cerrar apps que no estás usando» (Close apps you are not using); it then only warns. The numbers are in `config.json`, under `"apps"` (defaults at the top of `reglas.py`), and `reglas.apps` turns the whole section off.
+
+### Improving the rules
+
+Each situation goes into a diary, `aprendizaje.jsonl`: what was using memory, what each rule decided and what happened next. `vigilante-ram aprender` summarizes it.
+
+Whoever develops Aligera can also compare those decisions with Claude’s. This needs the development copy and your own API key, entered under «Más detalle → Mejorar las reglas» (More detail → Improve the rules) and saved in `clave-api`, readable only by your user. **Claude does not close or warn about anything**: its answer is recorded next to the rules’ to see where they differ. It is asked only about unclear cases, at most every 30 minutes (120 if it agreed). The default model is `claude-opus-5-5` with «low» effort.
+
+In that case, the API receives app names and, for other processes, the executable name (for an interpreter such as Node or Python, also the script name); memory, CPU and minute figures; each app’s category; the time, the app in front, the minutes without keyboard or mouse, whether Xcode tests are running, and how many Claude Code chats are open and how much they use. No paths, arguments or identifiers are sent.
+
 ### Safeguards
 
-These override whatever Claude says:
+These override every rule:
 
-- If `config.json` has an error, the panel tells you. Aligera keeps the file without overwriting it and pauses all automatic actions, including requests to Claude, until you fix it.
+- If `config.json` has an error, the panel tells you. Aligera keeps the file without overwriting it and pauses all automatic actions until you fix it.
 - It never touches the apps in `nunca_tocar` (Claude, Finder, Terminal, Energiza, Activity Monitor, System Settings).
 - It only closes windowed apps that have gone unused for 30 minutes or more, and with the normal macOS quit: an app with unsaved changes asks first.
-- Claude can only warn about Xcode, Android Studio, Simulator and background processes. Aligera’s local rule handles automatic closure of Android emulators.
+- It only warns about, and never closes, Xcode, Android Studio, Simulator, whatever you add to `solo_avisar`, and background processes. The Android emulator has its own rule.
 - It does not touch a simulator while it has tests running, or right after; if some tests don't say which simulator they run on, it touches none. It also leaves Gradle daemons alone during a build and right after.
 - Disk cleaning only goes into shut-down simulators, never a booted one or one Xcode is about to boot, and it checks again right before deleting. It only deletes those two folders: it does not follow links or leave the simulator's folder.
 - The disk analysis deletes nothing. If the analysis has changed since you saw it, Aligera cancels the deletion. It also checks each item again just before deleting it. If the item has changed, it leaves it in place.
@@ -84,13 +111,13 @@ These override whatever Claude says:
 
 ### What leaves your Mac
 
-The Claude API receives app names. For other processes, it receives the name of the executable. If that is an interpreter such as Node or Python, Aligera adds only the script name. It also sends memory and CPU usage, minutes unused and minutes open. No paths, arguments or identifiers are sent.
+Nothing about what you use. The rules decide on your Mac, and what they record (`estado.json` and the diary `aprendizaje.jsonl`) stays in the watcher’s folder.
 
-Claude also receives the time, the app in front and the minutes since you last used the keyboard or mouse. It knows whether Xcode tests or builds are running, how many Claude Code chats are open and how much memory they use.
+The exception is the Mac of whoever improves the rules, with their own key (see “Improving the rules”).
 
 Once a month, Aligera asks GitHub for the latest published version (you can turn this off; see below). That request carries no data about you.
 
-The disk report stays in `disco.json`, in the watcher's folder. It is never sent to Claude or to any service. To check old projects, Aligera connects only to their online repositories with your existing git credentials.
+The disk report stays in `disco.json`, in the watcher’s folder. It is never sent to any service. To check old projects, Aligera connects only to their online repositories with your existing git credentials.
 
 ## Install
 
@@ -101,10 +128,7 @@ Requirements: macOS 14 (Sonoma) or newer, on Apple Silicon or Intel, and Apple's
 3. Open Aligera from Applications. The app is not signed by Apple, so macOS blocks it the first time:
    go to **System Settings → Privacy & Security**, scroll to the Aligera notice and click **Open Anyway**.
 4. The memory chip appears in the menu bar and the panel opens. Click **Instalar** (Install).
-   Aligera installs its watcher in `~/Library/Application Support/Aligera`, creates the Python environment with the `anthropic` SDK and adds two launch agents in `~/Library/LaunchAgents`. It does not ask for a password.
-5. Optional: under «Más detalle → Claude» (More detail → Claude), enter your Claude API key so Claude can weigh in on unclear cases. Without a key, Aligera still works with its rules.
-
-The key is saved in `clave-api`, readable only by your user, and **never goes into the repository** (it is in `.gitignore`).
+   Aligera installs its watcher in `~/Library/Application Support/Aligera`, creates its Python environment and adds two launch agents in `~/Library/LaunchAgents`. It does not ask for a password.
 
 ### New versions
 
@@ -130,7 +154,7 @@ To build the .dmg: `icono/hacer-dmg.sh` (creates `dist/Aligera-<version>.dmg`). 
 
 ## Use
 
-From Aligera: «Liberar ahora» (Free up now), «Ver antes» (dry run), «Pausar» (Pause), the «Disco» card («Analizar», «Limpiar lo seguro» and one button per recommendation) and its «Disco» window (lists, deletion with confirmation, history and settings), the «Automático» switches (close unused Android emulators, shut down unused iOS simulators and clean their disk), the Claude switches and the API key box.
+From Aligera: «Liberar ahora» (Free up now), «Ver antes» (dry run), «Pausar» (Pause), the «Disco» card («Analizar», «Limpiar lo seguro» and one button per recommendation), its «Disco» window (lists, deletion with confirmation, history and settings) and the «Automático» switches (close apps you are not using, close unused Android emulators, shut down unused iOS simulators and clean their disk).
 
 From the terminal:
 
@@ -138,8 +162,9 @@ From the terminal:
 |---|---|
 | `vigilante-ram estado` | Current memory and whether the service is running |
 | `vigilante-ram cerrar emulador [--id <identity>] [--json]` | Closes the specified emulator. Without an identity, it closes the only emulator running or lists the names and identities if several are running |
-| `vigilante-ram revisar` | Dry run: what it would close now, without closing anything |
-| `vigilante-ram revisar --consultar` | Dry run that also asks Claude |
+| `vigilante-ram revisar` | Dry run: what it would close now and which rule decides on each item, without closing anything |
+| `vigilante-ram aprender [--json]` | Summary of the diary: what each rule decided, what happened next and where Claude disagrees |
+| `vigilante-ram revisar --consultar` | Dry run that compares the rules with Claude (to improve them; needs your key) |
 | `vigilante-ram disco --simular` | Dry run: which shut-down simulators it would clean and how much disk that would free |
 | `vigilante-ram disco` | Cleans the disk of shut-down simulators now, without waiting for the 6 hours |
 | `vigilante-ram disco analizar` | Analyzes the disk (it only looks) and saves the report |
@@ -151,7 +176,7 @@ From the terminal:
 | `vigilante-ram disco carpeta agregar\|quitar <folder>` | Adds or removes a folder where it looks for projects |
 | `vigilante-ram pausar [min]` / `reanudar` | Pause (120 minutes by default) / resume |
 | `vigilante-ram registro [lines]` | What it did last |
-| `vigilante-ram interruptor claude\|cierre\|avisos\|simuladores\|emulador\|disco [si\|no]` | Show or change: ask Claude, let it close apps, notifications, shut down unused simulators even with memory to spare, close unused Android emulators, clean the disk of shut-down simulators |
+| `vigilante-ram interruptor claude\|cierre\|avisos\|simuladores\|emulador\|disco [si\|no]` | Show or change: compare the rules with Claude, close unused apps, notifications, shut down unused simulators even with memory to spare, close unused Android emulators, clean the disk of shut-down simulators |
 | `vigilante-ram ajustes` | Opens `config.json` (thresholds, protected apps, model) |
 | `vigilante-ram iniciar` / `parar` | Turns the service on or off |
 | `vigilante-ram icono abrir\|quitar` | The menu bar app |
@@ -161,7 +186,8 @@ From the terminal:
 
 | File | Purpose |
 |---|---|
-| `vigilante.py` | The program: rules, Claude requests, safeguards and commands |
+| `vigilante.py` | The program: measurements, development rules, safeguards and commands |
+| `reglas.py` | The rules for apps and background processes, what it learns, and the diary |
 | `disco.py` | The disk analysis: what uses space, what each thing is and what can be deleted. Only loaded by the `disco analizar`, `informe`, `aplicar`, `ajustes`, `ajuste` and `carpeta` commands |
 | `pruebas.py` | Tests with fakes; they touch neither the Mac nor the API (the disk ones delete only inside a temporary folder) |
 | `config.json` | Settings |
@@ -174,7 +200,7 @@ From the terminal:
 | `instalar.sh` | Installer for development |
 | `VERSION` | Version of the app and the watcher |
 
-Not committed: `clave-api`, `estado.json`, `pausa.json`, `disco.json` (the disk report, with your own paths) and `venv/`. The log is in `~/Library/Logs/vigilante-ram.log`.
+Not committed: `clave-api`, `estado.json`, `pausa.json`, `aprendizaje.jsonl` (the diary, with your app names), `disco.json` (the disk report, with your own paths) and `venv/`. The log is in `~/Library/Logs/vigilante-ram.log`.
 
 After changing `icono/main.swift` or `icono/disco.swift`:
 
@@ -192,7 +218,7 @@ After changing `icono/main.swift` or `icono/disco.swift`:
 - The disk analysis looks for projects in `~/Developer`, `~/Documents`, `~/Desktop` and other usual folders, up to three levels deep. It does not see anything elsewhere. It does not analyze photos, music, mail or other apps' data either.
 - macOS does not expose when each app was last opened. Aligera gathers hints (Spotlight, what it records itself and the dates of what the app leaves in `~/Library`), so for an app it only says «sin señales de uso» (no signs of use). It never deletes one by itself: it only moves it to the Trash if you ask. An app installed by the system or by an installer with administrator rights may refuse to move; drag that one by hand from Finder.
 - What goes to the Trash does not free space until you empty it. Sizes in the analysis are shown as in Finder (1 GB = 1000 MB).
-- The default model is `claude-opus-5-5` with «low» effort. Each request costs a few cents of API usage.
+- An app with unsaved changes asks before closing, and keeps using memory until you answer. Aligera cannot tell in advance whether there are any.
 
 ## Uninstall
 

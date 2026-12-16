@@ -3,6 +3,8 @@ clave-api
 .clave-*
 estado.json
 pausa.json
+# El diario de las reglas lleva los nombres de las apps de cada persona.
+aprendizaje.jsonl
 # El análisis del disco lleva nombres de carpetas y proyectos de cada Mac.
 disco.json
 disco-progreso.json

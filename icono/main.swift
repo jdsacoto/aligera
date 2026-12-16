@@ -1,8 +1,8 @@
 // Aligera: icono y panel del Vigilante de RAM en la barra de menús.
 // (El usuario pidió «ponle logo, nombre a la app»; el nombre lo eligió Claude.)
 //
-// Hecho el 2026-12-07 a pedido del usuario: ver el estado, pausar, poner su
-// clave de API de Claude y decidir cuándo opina Claude. Ese mismo día pidió
+// Hecho el 2026-12-07 a pedido del usuario: ver el estado, pausar y, para comparar
+// las reglas con Claude, poner su clave de la API. Ese mismo día pidió
 // «una interfaz más amigable»: por eso es un panel y no un menú de texto.
 //
 // Este panel solo muestra y cambia ajustes. Quien revisa y cierra cosas es
@@ -287,6 +287,7 @@ struct Hecho: Codable, Identifiable {
 struct DatosPanel: Codable {
     var total_gb: Double
     var credencial: Bool
+    var mejora: Bool? = nil           // la Mac de quien mejora las reglas: ahí se ve la tarjeta de Claude
     var consulta: Bool
     var cierre: Bool
     var avisos: Bool
@@ -844,7 +845,7 @@ struct Panel: View {
         Tarjeta(titulo: "Primer paso") {
             Text("Aligera vigila la memoria cada minuto, aunque cierres este panel. Para eso instala un pequeño servicio en tu usuario. No pide contraseña.")
                 .font(.callout).fixedSize(horizontal: false, vertical: true)
-            Text("Cuando falta memoria, cierra ayudantes de compilación y simuladores sin uso. Con tu clave de API, además le pregunta a Claude qué más sobra.")
+            Text("Cuando falta memoria, cierra ayudantes de compilación y simuladores sin uso. También cierra apps que llevas rato sin usar; si hay cambios sin guardar, la app pregunta antes. Todo se decide en tu Mac.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let aviso = m.avisoInstalacion {
                 Text(aviso).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
@@ -900,11 +901,7 @@ struct Panel: View {
             if let datos = m.datos, !datos.ocupan.isEmpty { tarjetaOcupan(datos.ocupan, todas: detalle) }
             if m.hayAnalisisDeDisco { tarjetaDisco }
             if detalle { tarjetaAutomatico }
-            if detalle || m.pidiendoClave {
-                tarjetaClaude
-            } else if !(m.hayClave || (m.datos?.credencial ?? false)) {
-                avisoSinClave
-            }
+            if m.pidiendoClave || (detalle && (m.hayClave || m.datos?.mejora ?? false)) { tarjetaClaude }
             // Con el cuadro de la clave abierto se oculta «Lo último», para que el panel no crezca de más.
             if !m.pidiendoClave, let datos = m.datos, !datos.hechos.isEmpty {
                 tarjetaHechos(datos.hechos, cuantos: detalle ? 3 : 1)
@@ -1044,7 +1041,7 @@ struct Panel: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(m.trabajando != nil)
-            .help("Cierra ayudantes de compilación, simuladores y emuladores sin uso, y lo que Claude vea abandonado.")
+            .help("Cierra ayudantes de compilación, simuladores y emuladores sin uso, y la app que llevas rato sin usar.")
 
             Button("Ver antes") { m.liberar(simular: true) }
             .fixedSize()
@@ -1376,17 +1373,6 @@ struct Panel: View {
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.06)))
     }
 
-    var avisoSinClave: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "key").foregroundStyle(.orange)
-            Text("Falta tu clave de API para consultar a Claude.").font(.caption)
-            Spacer()
-            Button("Poner clave") { claveNueva = ""; m.avisoClave = nil; m.pidiendoClave = true }
-                .controlSize(.small)
-        }
-        .padding(.horizontal, 4)
-    }
-
     var botonDetalle: some View {
         Button { detalle.toggle() } label: {
             HStack(spacing: 4) {
@@ -1400,11 +1386,22 @@ struct Panel: View {
         }
         .buttonStyle(.plain)
         .foregroundStyle(Color.accentColor)
-        .help(detalle ? "Volver a la versión corta." : "Ver el desglose de la memoria, el swap, toda la lista, los ajustes de Claude y lo último que hizo.")
+        .help(detalle ? "Volver a la versión corta." : "Ver el desglose de la memoria, el swap, toda la lista, lo automático y lo último que hizo.")
     }
 
     var tarjetaAutomatico: some View {
         Tarjeta(titulo: "Automático") {
+            Toggle(isOn: Binding(get: { m.cierre }, set: { m.cambiar("cierre", $0) })) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Cerrar apps que no estás usando").font(.system(size: 12.5))
+                    Text(m.cierre
+                         ? "Si falta memoria y pasas una hora en la Mac sin abrirlas. Con cambios sin guardar, la app pregunta antes. Navegadores, correo y chats, nunca."
+                         : "Solo te avisa y tú decides.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .disabled(m.guardandoInterruptor)
             if m.datos?.emulador != nil {
                 Toggle(isOn: Binding(get: { m.emulador }, set: { m.cambiar("emulador", $0) })) {
                     Text("Cerrar emuladores de Android sin uso").font(.system(size: 12.5))
@@ -1442,26 +1439,16 @@ struct Panel: View {
     }
 
     var tarjetaClaude: some View {
-        Tarjeta(titulo: "Claude") {
+        Tarjeta(titulo: "Mejorar las reglas") {
             Toggle(isOn: Binding(get: { m.consulta }, set: { m.cambiar("claude", $0) })) {
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("Pedirle opinión en los casos dudosos").font(.system(size: 12.5))
-                    Text("Si las reglas no alcanzan, Claude mira qué más sobra.").font(.caption).foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .disabled(m.guardandoInterruptor)
-            Toggle(isOn: Binding(get: { m.cierre && m.consulta }, set: { m.cambiar("cierre", $0) })) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Dejarle cerrar apps sin uso").font(.system(size: 12.5))
-                    Text(m.cierre && m.consulta ? "Cierra lo abandonado. Si hay cambios sin guardar, la app pregunta antes."
-                                                : "Solo te avisa y tú decides.")
+                    Text("Comparar las reglas con Claude").font(.system(size: 12.5))
+                    Text("En los casos dudosos anota qué haría Claude. No cierra nada: deciden las reglas.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .disabled(!m.consulta || m.guardandoInterruptor)
-
+            .disabled(m.guardandoInterruptor || !(m.hayClave || (m.datos?.credencial ?? false)))
             Divider()
             HStack(spacing: 6) {
                 let lista = m.hayClave || (m.datos?.credencial ?? false)
