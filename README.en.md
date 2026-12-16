@@ -74,7 +74,7 @@ When memory is low and the steps above are not enough, Aligera looks at what use
 
 - you have spent **60 minutes at the Mac without opening it**. Time when nobody touches the keyboard or mouse does not count: if you go to sleep, everything is still open in the morning;
 - it has used almost no CPU for 30 minutes, helpers included;
-- it has no window in view on any screen, even on another monitor or in Split View;
+- it has no window in view on any screen, even on another monitor or in Split View. A window counts if at least a quarter of it shows, and time in view counts as use;
 - it is not keeping the Mac awake, as apps do while playing, recording, calling or downloading;
 - it uses 500 MB or more;
 - it has not opened other programs that would be cut off with it, such as a shell or a server;
@@ -213,7 +213,7 @@ After changing `icono/main.swift` or `icono/disco.swift`:
 
 ## Limits
 
-- App usage is sampled once a minute by checking which app is in front; a use of a few seconds may not count.
+- App usage is recorded as it happens while Aligera is in the menu bar. If you quit it, usage is sampled once a minute and a use of a few seconds may not count.
 - Used memory is computed as in Activity Monitor (total minus file cache minus free), from `vm_stat`.
 - The «Quién carga más la memoria» (What uses the most memory) list is a percentage of what all programs request. It is not in GB because each process's footprint counts compressed memory at full size, and the sum exceeds the RAM.
 - Each iOS simulator gets its own row, with its model, the project using it and what it is doing (for example, «Finanzas · pruebas en curso», tests running, or «sin usar hace 12 min», unused for 12 min). The project comes from the Xcode test command or from the app open inside the simulator. «Más detalle» says when Aligera would shut it down.

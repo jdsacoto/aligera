@@ -175,10 +175,11 @@ def sumar_frentes(estado, frentes, ahora):
             uso["frente"][bundle] = max(uso["frente"][bundle], uso["presente"] - max(0, ahora - cuando) / 60)
 
 
-def registrar_uso(estado, apps, procesos, inactividad, ahora, cfg, ruta_de_app, despierto=None):
+def registrar_uso(estado, apps, procesos, inactividad, ahora, cfg, ruta_de_app, despierto=None, a_la_vista=None):
     """Una vez por minuto: cuánto rato estuvo la persona, qué app tuvo delante y qué está trabajando.
 
     `despierto`: segundos que la Mac lleva encendida sin contar los que durmió.
+    `a_la_vista`: pids con una ventana que se ve. Leer en otra pantalla también es usar la app.
     Devuelve lo que se aprendió en este minuto: apps que volvió a abrir y avisos que atendió.
     """
     uso = estado.setdefault("uso", {})
@@ -212,6 +213,8 @@ def registrar_uso(estado, apps, procesos, inactividad, ahora, cfg, ruta_de_app, 
         vivos = {str(pid) for pid in procesos}
         for bundle, pids in arboles_de_apps(apps, procesos, ruta_de_app).items():
             vivos.add(bundle)
+            if pids & (a_la_vista or set()) and bundle in frente:
+                frente[bundle] = presente
             if sum(procesos[pid]["cpu"] for pid in pids) > cfg["apps"]["max_cpu"]:
                 activo[bundle] = ahora
         for clave in set(activo) - vivos:
@@ -234,21 +237,22 @@ def aprender_de(estado, apps, abiertas, frente, ahora, cfg):
                 del estado["aprendido"][bundle]
                 if ficha["antes"]:
                     estado["aprendido"][bundle] = ficha["antes"]
-            cerradas[bundle] = {k: ficha[k] for k in ("cuando", "nombre", "quedan", "regla")}
-            eventos.append({"tipo": "cierre_tardio", "nombre": ficha["nombre"], "regla": ficha["regla"]})
+            cerradas[bundle] = {k: ficha.get(k) for k in ("cuando", "nombre", "quedan", "regla", "con")}
+            eventos.append({"tipo": "cierre_tardio", "nombre": ficha["nombre"], "regla": ficha["regla"],
+                            "con": ficha.get("con")})
         elif ahora - ficha["cuando"] > CIERRE_TARDIO_MIN * 60:
             del pendientes[bundle]
     for bundle, ficha in list(cerradas.items()):
         minutos = (ahora - ficha["cuando"]) / 60
         if minutos > ajustes["minutos_reabierta"]:
             del cerradas[bundle]
-        elif pids.get(bundle, set()) - set(ficha.get("quedan", ())):   # otra copia que ya estaba no cuenta
+        elif pids.get(bundle, set()) - set(ficha.get("quedan") or ()):   # otra copia que ya estaba no cuenta
             del cerradas[bundle]
             veces = estado.get("aprendido", {}).get(bundle, {}).get("veces", 0) + 1
             dias = ajustes["dias_sin_cerrar"] * veces
             no_cerrar(estado, bundle, nombres[bundle], ahora + dias * 86400, "reabierta", veces)
             eventos.append({"tipo": "reabierta", "nombre": nombres[bundle], "minutos": round(minutos, 1), "dias": dias,
-                            "regla": ficha.get("regla")})
+                            "regla": ficha.get("regla"), "con": ficha.get("con")})
     for bundle in set(frente) - abiertas:
         if bundle not in cerradas and ahora - estado.get("ultimo_aviso", {}).get(bundle, 0) <= ajustes["minutos_reabierta"] * 60:
             eventos.append({"tipo": "aviso_atendido", "nombre": estado.get("nombres_avisados", {}).get(bundle, bundle)})
@@ -317,7 +321,7 @@ def juzgar_app(c, cfg, estado, ahora, al_liberar, sobra):
     if presente is None or quieta is None:
         return "sin_datos", "dejar", "Todavía no sé cuánto la usas.", True
     if presente < minimo:
-        return "uso_reciente", "dejar", "La usaste hace poco.", presente < USO_RECIENTE_MIN
+        return "uso_reciente", "dejar", "La usaste o la tuviste a la vista hace poco.", presente < USO_RECIENTE_MIN
     rato = duracion(presente)
     if c["memoria_mb"] < ajustes["min_mb"]:
         return "pequena", "dejar", "Ocupa poco: cerrarla no se notaría.", True
@@ -463,8 +467,9 @@ def resumir_diario(registros, estado, ahora, con=None):
 
     `con`: huella de las reglas de ahora; lo que decidieron otras anteriores solo se cuenta aparte.
     """
-    todas = [r for r in registros if r.get("tipo") == "revision"]
-    revisiones = [r for r in todas if con is None or r.get("con") == con]
+    total = len(registros)
+    registros = [r for r in registros if con is None or r.get("con") == con]
+    revisiones = [r for r in registros if r.get("tipo") == "revision"]
     consultas = [r["claude"] for r in revisiones if r.get("claude") and isinstance(r["claude"], dict)]
     reglas = Counter((d["regla"], d["accion"]) for r in revisiones for d in fichas(r.get("reglas"), "regla", "accion"))
     diferencias = {}
@@ -479,7 +484,7 @@ def resumir_diario(registros, estado, ahora, con=None):
         "desde": min((r["cuando"] for r in registros), default=None),
         "hasta": max((r["cuando"] for r in registros), default=None),
         "revisiones": len(revisiones),
-        "de_reglas_anteriores": len(todas) - len(revisiones),
+        "de_reglas_anteriores": total - len(registros),
         "reglas": [{"regla": regla, "accion": accion, "veces": n} for (regla, accion), n in reglas.most_common()],
         "cerradas": cerradas + cuantos["cierre_tardio"],
         "no_se_cerraron": max(0, cuantos["cierre"] - cerradas - cuantos["cierre_tardio"]),
@@ -496,16 +501,18 @@ def resumir_diario(registros, estado, ahora, con=None):
 
 
 def texto_del_resumen(r):
+    anteriores = ("Hay otros %d registros de reglas o ajustes anteriores: se ven con «aprender --todo»."
+                  % r["de_reglas_anteriores"])
     if not r["desde"]:
-        return "El diario está vacío: se llena cuando falta memoria."
+        return ("Con las reglas de ahora todavía no hay nada anotado.\n" + anteriores if r["de_reglas_anteriores"]
+                else "El diario está vacío: se llena cuando falta memoria.")
     dia = lambda t: time.strftime("%d-%m %H:%M", time.localtime(t))
     lineas = ["Diario del %s al %s: %d situaciones distintas con poca memoria." % (dia(r["desde"]), dia(r["hasta"]), r["revisiones"]),
               "Apps cerradas: %d · no se cerraron: %d · vueltas a abrir enseguida: %d"
               % (r["cerradas"], r["no_se_cerraron"], r["reabiertas"]),
               "Avisos: %d · cerradas por ti tras el aviso: %d" % (r["avisos"], r["avisos_atendidos"])]
     if r["de_reglas_anteriores"]:
-        lineas.append("Otras %d situaciones son de reglas o ajustes anteriores: se ven con «aprender --todo»."
-                      % r["de_reglas_anteriores"])
+        lineas.append(anteriores)
     if r["reglas"]:
         lineas.append("Qué decidió cada regla:")
         lineas += ["  - %s → %s: %d" % (x["regla"], x["accion"], x["veces"]) for x in r["reglas"]]

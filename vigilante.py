@@ -804,12 +804,14 @@ def ventanas_en_pantalla():
         ventanas = []
         for i in range(cf.CFArrayGetCount(lista)):
             ficha = cf.CFArrayGetValueAtIndex(lista, i)
+            capa_suya = numero(ficha, capa)   # 0: normal; hasta la 19: flota encima; la 20 es el Dock
             pid, rect, caja = numero(ficha, dueno), Rectangulo(), cf.CFDictionaryGetValue(ficha, marco)
-            if pid is None or numero(ficha, capa) != 0 or not caja:
+            if pid is None or capa_suya is None or not 0 <= capa_suya < 20 or not caja:
                 continue
             transparencia = numero(ficha, alfa)
             if transparencia and cg.CGRectMakeWithDictionaryRepresentation(caja, ctypes.byref(rect)):
-                ventanas.append((int(pid), rect.x, rect.y, rect.ancho, rect.alto, transparencia >= 0.9))
+                ventanas.append((int(pid), rect.x, rect.y, rect.ancho, rect.alto,
+                                 capa_suya == 0 and transparencia >= 0.9))
         return ventanas
     finally:
         cf.CFRelease(lista)
@@ -1238,7 +1240,7 @@ def armar_candidatos(procesos, apps, estado, cfg, ahora, ya_atendidos=(), emulad
             continue
         suyos = por_ruta.get(app["ruta"], [])
         mem = sum(p["mem_mb"] for p in suyos)
-        if mem < ccfg["candidato_min_mb"]:
+        if mem < min(ccfg["candidato_min_mb"], cfg["apps"]["min_mb"]):
             continue
         referencia = ultimo_frente.get(app["bundle"]) or visto_desde.get(app["bundle"]) or ahora
         principal = procesos.get(app["pid"])
@@ -1260,7 +1262,7 @@ def armar_candidatos(procesos, apps, estado, cfg, ahora, ya_atendidos=(), emulad
         })
 
     for p in procesos.values():
-        if p["mem_mb"] < ccfg["candidato_min_mb"] or p["pid"] in del_simulador:
+        if p["mem_mb"] < min(ccfg["candidato_min_mb"], cfg["apps"]["proceso_min_mb"]) or p["pid"] in del_simulador:
             continue
         es_android = p["pid"] in android
         if not es_android and ruta_de_app(p["comando"]) in rutas_listadas:
@@ -1956,6 +1958,7 @@ def ciclo(sis, cfg, estado, simular=False, forzar=False, consultar=None, crear=c
     ahora = sis.ahora()
     informe = {"simulacion": simular, "revisado": False, "acciones": [], "avisos": [],
                "consulta": None, "notas": []}
+    con = reglas.huella(cfg["apps"])
     apps = sis.apps()
     registrar_frente(apps, estado, ahora)
     actividad = sis.actividad_de_desarrollo()
@@ -1977,9 +1980,9 @@ def ciclo(sis, cfg, estado, simular=False, forzar=False, consultar=None, crear=c
         ligeros = sis.procesos_ligeros()
     if cfg["reglas"].get("apps") and not simular and not forzar:
         informe["aprendido"] = reglas.registrar_uso(estado, apps, ligeros, sis.inactividad_min(), ahora, cfg, ruta_de_app,
-                                                     sis.despierto())
+                                                     sis.despierto(), sis.a_la_vista())
         for evento in informe["aprendido"]:
-            sis.en_diario(evento)
+            sis.en_diario(dict(evento, con=evento.get("con") or con))
     frentes = sis.frentes()
     reglas.sumar_frentes(estado, {a["bundle"]: frentes.get(a["bundle"]) for a in apps if a["bundle"]}, ahora)
     if seguir_android and not en_pausa:
@@ -2077,7 +2080,7 @@ def ciclo(sis, cfg, estado, simular=False, forzar=False, consultar=None, crear=c
                 avisados[clave] = ahora
                 estado.setdefault("nombres_avisados", {})[clave] = accion["nombre"]
                 sis.en_diario({"tipo": "aviso", "nombre": accion["nombre"], "mem_mb": accion["mem_mb"],
-                               "regla": accion["regla"]})
+                               "regla": accion["regla"], "con": con})
             informe["avisos"].append(accion)
             continue
         if not simular:
@@ -2098,8 +2101,8 @@ def ciclo(sis, cfg, estado, simular=False, forzar=False, consultar=None, crear=c
         if simular:
             continue
         sis.en_diario({"tipo": "cierre", "nombre": accion["nombre"], "mem_mb": accion["mem_mb"], "cerrada": accion["hecho"],
-                       "regla": accion["regla"]})
-        ficha = {"cuando": sis.ahora(), "nombre": accion["nombre"], "regla": accion["regla"],
+                       "regla": accion["regla"], "con": con})
+        ficha = {"con": con, "cuando": sis.ahora(), "nombre": accion["nombre"], "regla": accion["regla"],
                  "quedan": [a["pid"] for a in instancias if a["pid"] != accion["pid"]]}
         if accion["hecho"]:
             estado.setdefault("cerradas", {})[accion["bundle"]] = ficha
@@ -2149,13 +2152,14 @@ def comparar_con_claude(sis, cfg, estado, informe, candidatos, juicio, contexto,
     if simular:
         return
     # La misma situación se repite cada 3 minutos: basta con anotarla una vez.
-    firma = sorted("%s|%s|%s" % (c["nombre"], d["regla"], d["accion"]) for c, d in zip(candidatos, juicio) if not d["clara"])
+    con = reglas.huella(cfg["apps"])
+    firma = [con] + sorted("%s|%s|%s" % (c["nombre"], d["regla"], d["accion"]) for c, d in zip(candidatos, juicio) if not d["clara"])
     if firma != estado.get("ultima_firma") or de_claude:
         estado["ultima_firma"] = firma
         sis.en_diario({"tipo": "revision", "estado": contexto, "al_liberar": forzar,
                        "candidatos": [{k: c[k] for k in reglas.VISIBLES if k in c} for c in candidatos],
                        "reglas": [{k: d[k] for k in ("id", "regla", "accion")} for d in juicio], "claude": de_claude,
-                       "con": reglas.huella(cfg["apps"])})
+                       "con": con})
 
 
 def revision_de_disco(sis, cfg, estado, simular=False):
@@ -2781,7 +2785,7 @@ def principal(argv):
             "libre_pct": mem["libre_pct"], "swap_mb": round(mem["swap_mb"]), "nivel": mem["nivel_presion"],
             "total_gb": round(sis.total_gb(), 1), "presion": hay_presion(mem, cfg), "memoria": mem,
             "credencial": hay_credencial(), "mejora": copia_de_desarrollo(), "consulta": cfg["claude"]["activo"],
-            "cierre": cfg["apps"]["cerrar"], "avisos": cfg["notificaciones"],
+            "cierre": bool(cfg["reglas"].get("apps") and cfg["apps"]["cerrar"]), "avisos": cfg["notificaciones"],
             "simuladores": bool(cfg["reglas"].get("simulador") and cfg.get("simulador_sin_presion")),
             "minutos_simuladores": cfg["simulador_minutos_sin_uso"],
             "disco": bool(cfg["reglas"].get("disco_simuladores")),
@@ -2850,10 +2854,17 @@ def principal(argv):
                 propio.setdefault("apps", {})["cerrar"] = cargar_config()["apps"]["cerrar"]   # que no cambie con él
             destino = propio.setdefault(seccion, {}) if seccion else propio
             destino[clave] = argv[3].lower() in ("si", "sí", "on", "1", "true")
+            if argv[2] == "cierre" and destino[clave] and propio.get("reglas", {}).get("apps") is False:
+                propio["reglas"]["apps"] = True   # con el apartado apagado, este interruptor no haría nada
             guardar_json(RUTA_CONFIG, propio)
             sis.anotar("Ajuste cambiado por el usuario: %s = %s" % (argv[2], "sí" if destino[clave] else "no"))
-            cfg = cargar_config()
-        print("si" if (cfg[seccion] if seccion else cfg)[clave] else "no")
+        cfg = cargar_config()
+        encendido = (cfg[seccion] if seccion else cfg)[clave]
+        if argv[2] == "cierre":
+            encendido = encendido and cfg["reglas"].get("apps")
+        print("si" if encendido else "no")
+        if argv[2] == "claude" and encendido and not modo_mejora():
+            print("Sin efecto por ahora: hacen falta la copia de desarrollo y tu clave de la API.", file=sys.stderr)
         return 0
     print("Uso: vigilante.py tick | estado | revisar [--consultar] | aprender [--todo] [--json] | disco [--simular] | "
           "disco analizar|informe|aplicar|ajustes|ajuste|carpeta … | "

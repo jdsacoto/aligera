@@ -72,7 +72,7 @@ Cuando falta memoria y lo anterior no alcanza, Aligera mira lo que más ocupa. *
 
 - pasaste **60 minutos en la Mac sin abrirla**. El tiempo en que nadie toca el teclado ni el ratón no cuenta: si te vas a dormir, por la mañana todo sigue abierto;
 - lleva 30 minutos casi sin CPU, contando sus ayudantes;
-- no tiene una ventana a la vista en ninguna pantalla, aunque esté en otro monitor o en Split View;
+- no tiene una ventana a la vista en ninguna pantalla, aunque esté en otro monitor o en Split View. Cuenta si se ve al menos una cuarta parte, y el rato a la vista vale como uso;
 - no mantiene despierta la Mac, como hace quien reproduce, graba, llama o descarga;
 - ocupa 500 MB o más;
 - no abrió otros programas que se cortarían con ella, como una consola o un servidor;
@@ -211,7 +211,7 @@ Después de cambiar `icono/main.swift` o `icono/disco.swift`:
 
 ## Límites
 
-- El uso de cada app se mide una vez por minuto mirando cuál está al frente; un uso de pocos segundos puede no contarse.
+- El uso de cada app se anota al momento mientras Aligera está en la barra de menús. Si la cierras, se mira una vez por minuto y un uso de pocos segundos puede no contarse.
 - La memoria usada se calcula como en el Monitor de Actividad (total menos caché de archivos y menos lo libre), a partir de `vm_stat`.
 - La lista «Quién carga más la memoria» va en porcentaje de lo que piden todos los programas. No va en GB porque la huella de cada proceso cuenta la memoria comprimida a tamaño completo y la suma supera la RAM.
 - Cada simulador de iOS sale en su propia fila, con su modelo, el proyecto que lo usa y lo que hace (por ejemplo, «Finanzas · pruebas en curso» o «sin usar hace 12 min»). El proyecto sale de la orden de pruebas de Xcode o de la app abierta dentro del simulador. En «Más detalle» dice cuándo lo apagaría Aligera.

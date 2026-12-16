@@ -223,6 +223,9 @@ class SistemaFalso:
     def despierto(self):
         return self.encendida
 
+    def total_gb(self):
+        return 16.0
+
     def en_diario(self, registro):
         self.diario.append(json.loads(json.dumps(registro)))   # también comprueba que se pueda guardar
 
@@ -1593,6 +1596,9 @@ class Ciclo(unittest.TestCase):
             v.ciclo(sis, cfg(), estado, crear=self.nunca)
         self.assertEqual([r["tipo"] for r in sis.diario], ["revision"])
         self.assertNotIn("pid", json.dumps(sis.diario))
+        estado["ultima_revision"] = 0            # con otros ajustes es otra situación
+        v.ciclo(sis, cfg(apps={"minutos_presente": 90}), estado, crear=self.nunca)
+        self.assertEqual(len({r["con"] for r in sis.diario}), 2)
         self.assertNotIn("/Applications", json.dumps(sis.diario))
 
     def test_registro_de_presion_sin_nada_que_hacer_no_se_repite(self):
@@ -1730,13 +1736,13 @@ class SenalesDeUso(unittest.TestCase):
         self.notion = app("Notion", "notion.id", 10)
         self.safari = app("Safari", "com.apple.Safari", 20)
 
-    def minuto(self, t, frente="com.apple.Safari", quieto=0, cpu=0.0, apps=None, procesos=None, despierto=None):
+    def minuto(self, t, frente="com.apple.Safari", quieto=0, cpu=0.0, apps=None, procesos=None, despierto=None, vista=None):
         apps = [dict(a, al_frente=a["bundle"] == frente) for a in (apps if apps is not None else [self.notion, self.safari])]
         if procesos is None:
             procesos = tabla(proc(10, "/Applications/Notion.app/Contents/MacOS/Notion", cpu=cpu),
                              proc(11, "/Applications/Notion.app/Contents/Frameworks/Ayudante.app/Contents/MacOS/Ayudante", cpu=cpu, ppid=10))
         return reglas.registrar_uso(self.estado, apps, procesos, quieto, AHORA + t * 60, cfg(), v.ruta_de_app,
-                                    t * 60 if despierto is None else despierto)
+                                    t * 60 if despierto is None else despierto, vista)
 
     def presente(self, bundle="notion.id", edad=10_000):
         return reglas.minutos_presente(self.estado, bundle, edad, self.estado.get("uso", {}).get("cuando", AHORA))
@@ -1763,6 +1769,14 @@ class SenalesDeUso(unittest.TestCase):
         self.assertEqual(self.presente(), 0)
         self.minuto(51)
         self.assertEqual(self.presente(), 1)
+
+    def test_tenerla_a_la_vista_es_usarla(self):
+        for t in range(120):
+            self.minuto(t, vista={11, 20})       # la ventana puede ser de un ayudante
+        self.assertEqual(self.presente(), 0)
+        for t in range(120, 125):
+            self.minuto(t, vista={20})           # tapada: el rato empieza aquí, no hace dos horas
+        self.assertEqual(self.presente(), 5)
 
     def test_el_rato_no_pasa_de_la_edad_ni_se_inventa(self):
         for t in range(50):
@@ -1835,7 +1849,7 @@ class SenalesDeUso(unittest.TestCase):
                                "aprendido": {"notion.id": {"motivo": "no_se_cerro", "hasta": AHORA + 86400, "veces": 0}}}
                 self.assertEqual(self.minuto(1), [])        # sigue abierta
                 evento, = self.minuto(2, apps=[self.safari])
-                self.assertEqual(evento, {"tipo": "cierre_tardio", "nombre": "Notion", "regla": "sin_uso"})
+                self.assertEqual(evento, {"tipo": "cierre_tardio", "nombre": "Notion", "regla": "sin_uso", "con": None})
                 self.assertEqual(self.estado["aprendido"], {"notion.id": antes} if previo else {})
                 self.assertEqual((self.estado["pendientes"], list(self.estado["cerradas"])), ({}, ["notion.id"]))
         self.estado["pendientes"] = {"notion.id": {"pid": 10, "cuando": AHORA, "nombre": "Notion", "regla": "sin_uso",
@@ -2146,7 +2160,10 @@ class DiarioDeLasReglas(unittest.TestCase):
                      for i, con in enumerate("vvvn")]
         r = reglas.resumir_diario(registros, {}, AHORA, "n")
         self.assertEqual((r["revisiones"], r["de_reglas_anteriores"], r["reglas"]), (1, 3, [{"regla": "n", "accion": "dejar", "veces": 1}]))
-        self.assertIn("Otras 3 situaciones", reglas.texto_del_resumen(r))
+        self.assertIn("otros 3 registros", reglas.texto_del_resumen(r))
+        nada = reglas.texto_del_resumen(reglas.resumir_diario(registros, {}, AHORA, "otra"))
+        self.assertIn("todavía no hay nada anotado", nada)
+        self.assertIn("otros 4 registros", nada)
         self.assertEqual(reglas.resumir_diario(registros, {}, AHORA)["revisiones"], 4)
 
     def test_un_disco_que_falla_no_detiene_la_revision(self):
@@ -2324,15 +2341,50 @@ class SinClaveDeLaApi(unittest.TestCase):
                 guardado = v.RUTA_ESTADO.read_bytes()
                 self.orden(orden)
                 estado = v.cargar_json(v.RUTA_ESTADO, {})
-                self.assertEqual(estado["cerradas"], {"notion.id": {"cuando": AHORA, "nombre": "Notion", "regla": "sin_uso", "quedan": []}})
+                self.assertEqual(estado["cerradas"], {"notion.id": {"cuando": AHORA, "nombre": "Notion", "regla": "sin_uso", "quedan": [],
+                                                                     "con": reglas.huella(v.cargar_config()["apps"])}})
                 self.assertIn("uso", estado)
                 v.RUTA_ESTADO.write_bytes(guardado)
 
     def test_aprender_resume_el_diario(self):
         self.assertIn("vacío", self.orden("aprender"))
-        reglas.anotar_en_diario(v.RUTA_DIARIO, {"cuando": AHORA, "tipo": "cierre", "cerrada": True})
+        reglas.anotar_en_diario(v.RUTA_DIARIO, {"cuando": AHORA, "tipo": "cierre", "cerrada": True,
+                                                "con": reglas.huella(v.cargar_config()["apps"])})
         self.assertIn("Apps cerradas: 1", self.orden("aprender"))
         self.assertEqual(json.loads(self.orden("aprender", "--json"))["cerradas"], 1)
+
+    def test_cada_registro_dice_con_que_reglas_se_decidio(self):
+        self.orden("tick")
+        self.assertEqual([r["tipo"] for r in self.sis.diario], ["cierre", "revision"])
+        self.assertEqual({r["con"] for r in self.sis.diario}, {reglas.huella(v.cargar_config()["apps"])})
+        self.assertTrue(v.cargar_json(v.RUTA_ESTADO, {})["cerradas"]["notion.id"]["con"])
+
+    def test_el_interruptor_dice_lo_que_de_verdad_pasa(self):
+        v.guardar_json(v.RUTA_CONFIG, {"reglas": {"apps": False}})
+        self.assertEqual(self.orden("interruptor", "cierre"), "no\n")
+        self.assertIs(json.loads(self.orden("panel"))["cierre"], False)
+        self.assertEqual(self.orden("interruptor", "cierre", "si"), "si\n")
+        self.assertIs(json.loads(self.orden("panel"))["cierre"], True)
+        aviso = StringIO()
+        with patch.object(sys, "stderr", aviso):
+            self.assertEqual((self.orden("interruptor", "claude", "si"), self.orden("interruptor", "claude")), ("si\n", "si\n"))
+        self.assertIn("copia de desarrollo", aviso.getvalue())
+
+    def test_lo_que_se_vio_hace_un_momento_no_se_cierra(self):
+        self.sis.visibles = {10}
+        self.orden("tick")
+        self.sis.visibles = set()      # otra ventana la tapa justo antes de la revisión siguiente
+        estado = v.cargar_json(v.RUTA_ESTADO, {})
+        v.guardar_json(v.RUTA_ESTADO, dict(estado, ultima_revision=0))
+        self.orden("tick")
+        self.orden("liberar")
+        self.assertEqual(self.sis.hizo("cerrar_app"), [])
+
+    def test_bajar_el_minimo_de_memoria_tiene_efecto(self):
+        self.sis._procesos[10]["mem_mb"] = 250
+        v.guardar_json(v.RUTA_CONFIG, {"apps": {"min_mb": 200}})
+        self.orden("tick")
+        self.assertEqual(self.sis.hizo("cerrar_app"), [("cerrar_app", 10)])
 
 
 class InstaladorSinClave(unittest.TestCase):
