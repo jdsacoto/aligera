@@ -34,6 +34,12 @@ El panel indica «no responde» cuando ADB informa que el dispositivo está desc
 
 En «Automático», «Cerrar emuladores de Android sin uso» controla la regla. En `config.json`, `reglas.emulador` activa el seguimiento y el cierre, y `emulador_sin_presion` permite cerrar también cuando sobra memoria. El umbral de CPU se ajusta con `emulador_max_cpu` (40 % de un núcleo) y el límite de las señales débiles con `emulador_horas_sin_toques` (3 horas). Los tiempos de cierre se ajustan con `emulador_min_minutos` (30) y `emulador_minutos_sin_uso` (60). Antes de cerrar, Aligera comprueba de nuevo el uso y la identidad. Primero pide al emulador que salga y espera hasta 30 segundos para que pueda guardar su instantánea. Si sigue vivo, envía SIGTERM y espera 10 segundos. Por último envía SIGKILL y espera 5 segundos. Si sobrevive, Aligera deja el motivo en el registro y espera 30 minutos antes de volver a intentarlo.
 
+### Medidores
+
+La tarjeta «Tu Mac ahora» muestra el **procesador**, la **gráfica**, la **RAM** y la **temperatura**, cada uno con una línea de los últimos 10 minutos. Al pasar el ratón por la línea, la cifra dice lo que había en ese momento. Con «Más detalle» aparecen además los núcleos rápidos y los de bajo consumo, el punto más caliente del procesador, los ventiladores, el consumo en vatios, la batería, la temperatura del disco y la velocidad del disco y de la red.
+
+Se actualiza cada 2 segundos con el panel abierto y cada 15 con el panel cerrado. Todo se lee en tu Mac, sin contraseña, y nada de esto se guarda: las líneas empiezan de cero al abrir Aligera. Los medidores solo miran; no cambian la velocidad de los ventiladores ni cierran nada.
+
 ### Análisis del disco
 
 La tarjeta «Disco» del panel muestra el espacio libre, tiene el botón «Analizar» y abre la ventana «Disco», donde se hace todo lo demás con botones. El análisis solo mira (tarda unos minutos) y dice **qué ocupa el disco y qué es cada cosa**: compilaciones y símbolos de Xcode, simuladores, proyectos y sus carpetas de compilación, chats guardados de Claude Code, descargas, apps y cachés. Después reparte lo que encontró en cuatro grupos:
@@ -194,6 +200,7 @@ Desde la terminal:
 | `config.json` | Ajustes |
 | `icono/main.swift` | La app Aligera (SwiftUI) |
 | `icono/disco.swift` | La ventana «Disco» de la app |
+| `icono/medidores.swift` | Los medidores: procesador, gráfica, RAM, temperatura y lo demás |
 | `icono/logo.swift` | Dibuja el logo |
 | `icono/compilar.sh` | Compila la app (universal), arma su icono y le mete una copia del vigilante |
 | `icono/hacer-dmg.sh` | Arma el .dmg para publicar |
@@ -203,7 +210,7 @@ Desde la terminal:
 
 No se suben: `clave-api`, `estado.json`, `pausa.json`, `aprendizaje.jsonl` (el diario, con los nombres de tus apps), `frentes.json` (cuándo usaste cada una), `disco.json` (el informe del disco, con rutas tuyas) y `venv/`. El registro está en `~/Library/Logs/vigilante-ram.log`.
 
-Después de cambiar `icono/main.swift` o `icono/disco.swift`:
+Después de cambiar `icono/main.swift`, `icono/disco.swift` o `icono/medidores.swift`:
 
 ```bash
 ~/.claude/vigilante-ram/icono/compilar.sh && launchctl kickstart -k gui/$(id -u)/local.vigilante-ram-icono
@@ -220,6 +227,7 @@ Después de cambiar `icono/main.swift` o `icono/disco.swift`:
 - macOS no deja a la vista cuándo se abrió cada app. Aligera junta pistas (Spotlight, lo que ella misma anota y la fecha de lo que la app deja en `~/Library`), así que de una app solo dice «sin señales de uso». Nunca la borra por su cuenta: solo la lleva a la Papelera si tú lo pides. Una app que instaló el sistema o un instalador con permisos de administrador puede no dejarse mover; esa se arrastra a mano desde el Finder.
 - Lo que va a la Papelera no libera espacio hasta que la vacías. Los tamaños del análisis van como en el Finder (1 GB = 1000 MB).
 - Una app con cambios sin guardar pregunta antes de cerrarse, y hasta que respondas sigue ocupando memoria. Aligera no puede saber de antemano si los hay.
+- Apple no publica los nombres de los sensores de temperatura, y cambian con cada chip. Los medidores se probaron en un M2 Pro; los nombres de los M3 y de Intel salen de tablas públicas y no se han probado. En un chip que Aligera no conozca, la temperatura sale como «esta Mac no la da». La cifra es la media de los sensores del procesador, así que puede diferir unos grados de la de otra app.
 
 ## Quitar
 

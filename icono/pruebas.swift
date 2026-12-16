@@ -32,6 +32,7 @@ func probarModelo() {
         anotarFrente("b.usada", en: rutaFrentes, ahora: 12 * dia + 9)
         return
     }
+    if caso == "medidores" { probarMedidores(); return }
     let m = Modelo(servicio: { false })
     switch caso {
     case "emulador":
@@ -94,4 +95,83 @@ func probarModelo() {
     default:
         comprobar(false, "Caso de prueba desconocido.")
     }
+}
+
+private func probarMedidores() {
+    func casi(_ a: Double?, _ b: Double) -> Bool { a.map { abs($0 - b) < 0.01 } ?? false }
+    // SMC: cada tipo con sus bytes, y lo que no se entiende no se inventa.
+    comprobar(casi(valorDeSMC(tipo: "flt ", bytes: [0, 0, 0xA4, 0x42]), 82), "flt: el byte bajo va primero.")
+    comprobar(valorDeSMC(tipo: "flt ", bytes: [0x01, 0x80, 0xA4, 0x42]) == Double(Float(bitPattern: 0x42A48001)), "flt: los cuatro bytes en su sitio.")
+    comprobar(casi(valorDeSMC(tipo: "sp78", bytes: [0x3A, 0x80]), 58.5), "sp78: temperatura de Intel.")
+    comprobar(casi(valorDeSMC(tipo: "sp78", bytes: [0xFF, 0x00]), -1), "sp78 lleva signo.")
+    comprobar(casi(valorDeSMC(tipo: "fpe2", bytes: [0x1F, 0x40]), 2000), "fpe2: rpm de Intel.")
+    comprobar(casi(valorDeSMC(tipo: "ui32", bytes: [0, 0, 9, 58]), 2362), "ui32: el byte alto va primero.")
+    comprobar(valorDeSMC(tipo: "flt ", bytes: [1, 2]) == nil && valorDeSMC(tipo: "ch8*", bytes: [1, 2, 3, 4]) == nil
+              && valorDeSMC(tipo: "flt ", bytes: [0, 0, 0x80, 0x7F]) == nil, "Un valor ilegible debe quedar sin dato.")
+    // Temperaturas: un núcleo apagado (0) o un sensor roto (-12, 900) no mueven la media.
+    let t = resumirTemperaturas([60, 80, 0, -12, 900])
+    comprobar(casi(t?.media, 70) && casi(t?.maxima, 80), "La media cuenta solo los sensores creíbles.")
+    comprobar(resumirTemperaturas([0, 0]) == nil && resumirTemperaturas([]) == nil, "Sin sensores no hay temperatura.")
+    // Procesador: entre dos lecturas, también cuando el contador da la vuelta.
+    let antes = [Ticks(ocupado: 100, total: 1000), Ticks(ocupado: UInt32.max - 4, total: UInt32.max - 49)]
+    let luego = [Ticks(ocupado: 110, total: 1100), Ticks(ocupado: 85, total: 50)]
+    comprobar(casi(usoDeCPU(antes, luego), 50), "10 de 100 y 90 de 100 son un 50 %.")
+    comprobar(casi(usoDeCPU(antes, luego, nucleos: [0]), 10) && casi(usoDeCPU(antes, luego, nucleos: [1]), 90), "Por grupo de núcleos.")
+    comprobar(usoDeCPU([], luego) == nil && usoDeCPU(luego, luego) == nil && usoDeCPU(antes, luego, nucleos: [7]) == nil,
+              "Sin lectura anterior, sin tiempo entre las dos o sin esos núcleos, no hay porcentaje.")
+    // Disco y red.
+    let d = ritmo(Contador(entra: 1000, sale: 0), Contador(entra: 5000, sale: 2000), segundos: 2)
+    comprobar(d == Ritmo(entra: 2000, sale: 1000), "Bytes por segundo.")
+    comprobar(ritmo(Contador(entra: 9, sale: 9), Contador(entra: 1, sale: 9), segundos: 2) == nil && ritmo(nil, nil, segundos: 2) == nil,
+              "Al quitar un disco no se sabe la velocidad.")
+    let cuatroGB = UInt64(UInt32.max)
+    let r = ritmoDeRed(["en0": Contador(entra: cuatroGB - 999, sale: 10), "en5": Contador(entra: 7, sale: 7)],
+                       ["en0": Contador(entra: 1000, sale: 2010), "en7": Contador(entra: 5_000_000, sale: 0)], segundos: 2)
+    comprobar(r == Ritmo(entra: 1000, sale: 1000), "La red da la vuelta a los 4 GB, y una interfaz recién llegada no cuenta: \(String(describing: r))")
+    for segundos in [2.0, 15, 3600] {
+        comprobar(ritmoDeRed(["en0": Contador(entra: 3_000_000, sale: 0)], ["en0": Contador(entra: 0, sale: 0)], segundos: segundos) == nil,
+                  "Una interfaz que se reinicia no es una descarga de 4 GB (\(segundos) s).")
+    }
+    // Sensores: cada chip llama a los suyos de otra manera.
+    let todos = ["TC0D", "TG0D", "Te05", "Tp01", "Tp0P", "Tg0f", "Tf04", "Tf06", "Tf4A", "Tf14", "Tf2A"]
+    let m2 = sensoresDelChip("Apple M2 Pro", todos), m3 = sensoresDelChip("Apple M3 Max", todos)
+    let intel = sensoresDelChip("Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz", todos)
+    comprobar(Set(m2.cpu) == ["Te05", "Tp01", "Tp0P"] && m2.gpu == ["Tg0f"], "Sensores del M2: \(m2)")
+    comprobar(Set(m3.cpu) == ["Te05", "Tf04", "Tf4A"] && m3.gpu == ["Tf14", "Tf2A"], "Sensores del M3: \(m3)")
+    comprobar(intel.cpu == ["TC0D"] && intel.gpu == ["TG0D"], "En Intel, Tp es la fuente de alimentación: \(intel)")
+    let raro = sensoresDelChip("Apple M9", ["Te05", "Tf04"])
+    comprobar(raro.cpu.isEmpty && raro.gpu.isEmpty, "Sin los núcleos rápidos no se da una temperatura a medias.")
+    // Línea: se corta donde no se midió.
+    let cero = Date(timeIntervalSince1970: 1000)
+    let puntos = [0.0, 15, 30, 300, 302].map { Punto(cuando: cero.addingTimeInterval($0), valor: $0) }
+    comprobar(tramos(puntos).map(\.count) == [3, 2] && tramos([]).isEmpty, "La Mac dormida deja un hueco, no una raya.")
+    comprobar(puntoSenalado(puntos, fin: cero.addingTimeInterval(600), parte: 0.04)?.valor == 30
+              && puntoSenalado(puntos, fin: cero.addingTimeInterval(600), parte: 1)?.valor == 302 && puntoSenalado([], fin: cero, parte: 1) == nil,
+              "El ratón señala el punto más cercano.")
+    comprobar(notaDeTemperatura(hayGrados: true, .nominal) == "Normal" && notaDeTemperatura(hayGrados: false, .nominal) == "esta Mac no la da"
+              && notaDeTemperatura(hayGrados: false, .serious) == "Alta", "El aviso de calor de macOS se ve aunque no haya sensores.")
+    // Historia: diez minutos, en orden y sin repetir aunque el reloj vuelva atrás.
+    let med = Medidores()
+    for s in stride(from: 0.0, through: 900, by: 15) { med.agregar(Muestra(cuando: cero.addingTimeInterval(s), cpu: s)) }
+    comprobar(med.historia.count == 40 && med.ultima?.cpu == 900, "Guarda solo los últimos 10 minutos: \(med.historia.count)")
+    med.agregar(Muestra(cuando: cero.addingTimeInterval(600), cpu: 1))
+    comprobar(med.historia.allSatisfy { $0.cuando <= cero.addingTimeInterval(600) } && med.ultima?.cpu == 1, "Si el reloj vuelve atrás, la línea sigue en orden.")
+    // Textos.
+    comprobar(grados(71.6) == "72°" && grados(nil) == "—" && porciento(6.4) == "6 %" && porciento(nil) == "—", "Cifras del panel.")
+    comprobar([0, 999, 1500, 999_499, 999_500, 12_440_000, 99_960_000, 740_000_000].map(velocidad)
+              == ["0 KB/s", "0 KB/s", "2 KB/s", "999 KB/s", "1,0 MB/s", "12,4 MB/s", "100 MB/s", "740 MB/s"], "Velocidades.")
+    comprobar(textoDeVentiladores([]) == nil && textoDeVentiladores([0, 0]) == "parados" && textoDeVentiladores([1777.4, 1900.6]) == "1901 rpm", "Ventiladores.")
+    comprobar(textoDeBateria(Bateria(pct: 58, cargando: false, enchufada: true)) == "58 % · enchufada, sin cargar"
+              && textoDeBateria(Bateria(pct: 58, cargando: false, enchufada: false)) == "58 % · en uso", "Batería.")
+    // La Mac de verdad: lo que conteste debe ser creíble; lo que no tenga, sin dato (una máquina virtual casi no informa nada).
+    let lector = LectorDeLaMac()
+    _ = lector.medir(ram: 50)
+    Thread.sleep(forTimeInterval: 0.3)
+    let real = lector.medir(ram: 50)
+    comprobar(real.cpu.map { $0 >= 0 && $0 <= 100 } ?? false, "El uso del procesador se puede leer en cualquier Mac.")
+    for g in [real.cpuGrados, real.cpuMaxima, real.gpuGrados, real.discoGrados, real.bateriaGrados].compactMap({ $0 }) {
+        comprobar(g >= 10 && g <= 130, "Temperatura imposible: \(g)")
+    }
+    comprobar(real.gpu.map { $0 >= 0 && $0 <= 100 } ?? true, "Uso imposible de la gráfica.")
+    comprobar((real.cpuMaxima ?? 1) >= (real.cpuGrados ?? 0), "El punto más caliente no puede estar por debajo de la media.")
 }

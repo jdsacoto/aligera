@@ -6078,7 +6078,7 @@ class AppDeLaBarra(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         icono = Path(__file__).resolve().parent / "icono"
-        fuentes = [icono / n for n in ("main.swift", "disco.swift", "pruebas.swift")]
+        fuentes = [icono / n for n in ("main.swift", "disco.swift", "medidores.swift", "pruebas.swift")]
         for fuente in fuentes:
             if not fuente.is_file():
                 raise unittest.SkipTest("falta icono/%s para compilar la app" % fuente.name)
@@ -6133,6 +6133,9 @@ class AppDeLaBarra(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout.strip()
 
+    def test_medidores_leen_y_no_inventan(self):
+        self.ejecutar_modelo("medidores", self.casa)
+
     def test_guion_usa_la_casa_indicada_o_hereda_la_del_proceso(self):
         fijo = self.casa / "otra"
         fijo.mkdir()
@@ -6168,7 +6171,7 @@ class PreparacionDeLaApp(unittest.TestCase):
             with self.assertRaisesRegex(unittest.SkipTest, "main.swift"):
                 Copia.setUpClass()
             icono.mkdir()
-            fuentes = [icono / n for n in ("main.swift", "disco.swift", "pruebas.swift")]
+            fuentes = [icono / n for n in ("main.swift", "disco.swift", "medidores.swift", "pruebas.swift")]
             for fuente in fuentes:
                 fuente.touch()
             for fuente in fuentes:

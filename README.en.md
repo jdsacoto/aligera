@@ -36,6 +36,12 @@ The panel shows «no responde» (not responding) when ADB reports `device offlin
 
 Under «Automático», «Cerrar emuladores de Android sin uso» controls the rule. In `config.json`, `reglas.emulador` enables tracking and automatic closure, and `emulador_sin_presion` also allows closure when memory is plentiful. Use `emulador_max_cpu` to set the CPU threshold (40% of one core) and `emulador_horas_sin_toques` for the limit of the weak signals (3 hours). Use `emulador_min_minutos` (30) and `emulador_minutos_sin_uso` (60) to set the time limits. Before closing an emulator, Aligera checks its activity and identity again. First it asks the emulator to quit and waits up to 30 seconds so it can save its snapshot. If it is still running, Aligera sends SIGTERM and waits 10 seconds. Finally it sends SIGKILL and waits 5 seconds. If the emulator survives, Aligera logs the reason and waits 30 minutes before retrying.
 
+### Gauges
+
+The «Tu Mac ahora» (Your Mac now) card shows the **processor**, **graphics**, **RAM** and **temperature**, each with a line covering the last 10 minutes. Hover over a line and the number shows the value at that moment. «Más detalle» adds the performance and efficiency cores, the hottest spot of the processor, the fans, power draw in watts, the battery, the disk temperature, and disk and network speed.
+
+It updates every 2 seconds while the panel is open and every 15 while it is closed. Everything is read on your Mac, without a password, and none of it is saved: the lines start empty when Aligera opens. The gauges only look; they do not change fan speed or close anything.
+
 ### Disk analysis
 
 The «Disco» (Disk) card in the panel shows free space, has an «Analizar» (Analyze) button and opens the «Disco» window, where everything else is done with buttons. The analysis only looks (it takes a few minutes) and tells you **what is using the disk and what each thing is**: Xcode builds and device symbols, simulators, projects and their build folders, saved Claude Code chats, downloads, apps and caches. It then sorts what it found into four groups:
@@ -196,6 +202,7 @@ From the terminal:
 | `config.json` | Settings |
 | `icono/main.swift` | The Aligera app (SwiftUI) |
 | `icono/disco.swift` | The app's «Disco» window |
+| `icono/medidores.swift` | The gauges: processor, graphics, RAM, temperature and the rest |
 | `icono/logo.swift` | Draws the logo |
 | `icono/compilar.sh` | Builds the app (universal), its icon, and puts a copy of the watcher inside |
 | `icono/hacer-dmg.sh` | Builds the .dmg for release |
@@ -205,7 +212,7 @@ From the terminal:
 
 Not committed: `clave-api`, `estado.json`, `pausa.json`, `aprendizaje.jsonl` (the diary, with your app names), `frentes.json` (when you last used each one), `disco.json` (the disk report, with your own paths) and `venv/`. The log is in `~/Library/Logs/vigilante-ram.log`.
 
-After changing `icono/main.swift` or `icono/disco.swift`:
+After changing `icono/main.swift`, `icono/disco.swift` or `icono/medidores.swift`:
 
 ```bash
 ~/.claude/vigilante-ram/icono/compilar.sh && launchctl kickstart -k gui/$(id -u)/local.vigilante-ram-icono
@@ -222,6 +229,7 @@ After changing `icono/main.swift` or `icono/disco.swift`:
 - macOS does not expose when each app was last opened. Aligera gathers hints (Spotlight, what it records itself and the dates of what the app leaves in `~/Library`), so for an app it only says «sin señales de uso» (no signs of use). It never deletes one by itself: it only moves it to the Trash if you ask. An app installed by the system or by an installer with administrator rights may refuse to move; drag that one by hand from Finder.
 - What goes to the Trash does not free space until you empty it. Sizes in the analysis are shown as in Finder (1 GB = 1000 MB).
 - An app with unsaved changes asks before closing, and keeps using memory until you answer. Aligera cannot tell in advance whether there are any.
+- Apple does not document the temperature sensor names, and they change with every chip. The gauges were tested on an M2 Pro; the names for M3 and Intel come from public tables and are untested. On a chip Aligera does not know, the temperature reads «esta Mac no la da» (not available on this Mac). The figure is the average of the processor sensors, so it can differ by a few degrees from another app's.
 
 ## Uninstall
 

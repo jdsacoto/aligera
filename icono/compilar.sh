@@ -13,8 +13,8 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 # Universal (Apple Silicon e Intel), para macOS 14 o más nuevo.
 for arq in arm64 x86_64; do
-  xcrun swiftc -O -target "$arq-apple-macos14.0" -o "$TMP/Aligera-$arq" "$AQUI/main.swift" "$AQUI/disco.swift" \
-    -framework AppKit -framework SwiftUI
+  xcrun swiftc -O -target "$arq-apple-macos14.0" -o "$TMP/Aligera-$arq" "$AQUI/main.swift" "$AQUI/disco.swift" "$AQUI/medidores.swift" \
+    -framework AppKit -framework SwiftUI -framework IOKit
 done
 lipo -create "$TMP/Aligera-arm64" "$TMP/Aligera-x86_64" -output "$APP/Contents/MacOS/Aligera"
 

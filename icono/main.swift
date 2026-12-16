@@ -11,7 +11,8 @@
 // en ~/Library/Application Support/Aligera al pulsar «Instalar». Si ya existe
 // la copia de desarrollo de ~/.claude/vigilante-ram, usa esa.
 //
-// La ventana «Disco» (todo lo del disco, en grande) está en disco.swift.
+// La ventana «Disco» (todo lo del disco, en grande) está en disco.swift, y los medidores
+// (procesador, gráfica, temperatura…), en medidores.swift.
 //
 // Compilar: icono/compilar.sh (y icono/hacer-dmg.sh para el .dmg).
 
@@ -398,6 +399,7 @@ func esMasNueva(_ a: String, que b: String) -> Bool {
 final class Modelo: ObservableObject {
     private let colaDelPanel = DispatchQueue(label: "aligera.panel", qos: .userInitiated)
     private let servicio: () -> Bool
+    let medidores = Medidores()
 
     init(servicio: @escaping () -> Bool = servicioEncendido) {
         self.servicio = servicio
@@ -908,6 +910,7 @@ struct Panel: View {
                 .padding(.horizontal, 4)
             }
             if let r = m.resultado { tarjetaResultado(r) }
+            TarjetaMedidores(medidores: m.medidores, memoria: m.memoria, detalle: detalle)
             if let datos = m.datos, !datos.ocupan.isEmpty { tarjetaOcupan(datos.ocupan, todas: detalle) }
             if m.hayAnalisisDeDisco { tarjetaDisco }
             if detalle { tarjetaAutomatico }
@@ -1400,7 +1403,7 @@ struct Panel: View {
         }
         .buttonStyle(.plain)
         .foregroundStyle(Color.accentColor)
-        .help(detalle ? "Volver a la versión corta." : "Ver el desglose de la memoria, el swap, toda la lista, lo automático y lo último que hizo.")
+        .help(detalle ? "Volver a la versión corta." : "Ver el desglose de la memoria, el swap, los ventiladores y la batería, toda la lista, lo automático y lo último que hizo.")
     }
 
     var tarjetaAutomatico: some View {
@@ -1600,7 +1603,7 @@ let anchoDelPanel: CGFloat = 372
 
 // -------------------------------------------------------------------- icono
 
-final class Icono: NSObject, NSApplicationDelegate {
+final class Icono: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var item: NSStatusItem!
     var reloj: Timer?
     var relojVersiones: Timer?
@@ -1632,10 +1635,11 @@ final class Icono: NSObject, NSApplicationDelegate {
         globo.contentSize = NSSize(width: anchoDelPanel, height: 560)
         globo.behavior = .transient            // un clic fuera, Esc u otro clic en el chip lo cierran
         globo.animates = true
+        globo.delegate = self
 
+        modelo.medidores.alMedir = { [weak self] in self?.ponerAyudaDelChip() }
         refrescar()
-        reloj = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in self?.refrescar() }
-        reloj?.tolerance = 5
+        ponerReloj(abierto: false)
 
         // Modos de comprobación (no los usa el icono normal).
         let args = CommandLine.arguments
@@ -1666,7 +1670,9 @@ final class Icono: NSObject, NSApplicationDelegate {
         }
         if let i = args.firstIndex(of: "--foto"), i + 1 < args.count {   // solo para pruebas: el panel entero, a un PNG
             modelo.cargar()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+            ponerReloj(abierto: true)
+            let espera = args.firstIndex(of: "--espera").flatMap { $0 + 1 < args.count ? Double(args[$0 + 1]) : nil } ?? 6
+            DispatchQueue.main.asyncAfter(deadline: .now() + espera) {
                 let vista = NSHostingView(rootView: Panel(m: self.modelo).frame(width: anchoDelPanel)
                     .fixedSize(horizontal: false, vertical: true)
                     .background(Color(nsColor: .windowBackgroundColor)))
@@ -1685,6 +1691,25 @@ final class Icono: NSObject, NSApplicationDelegate {
         if let i = args.firstIndex(of: "--guion"), i + 1 < args.count {   // solo para pruebas: maneja la ventana «Disco»
             seguirGuion(args[i + 1])
         }
+    }
+
+    /// Con el panel abierto las cifras se mueven cada 2 segundos; cerrado basta con cada 15.
+    func ponerReloj(abierto: Bool) {
+        reloj?.invalidate()
+        var vuelta = 0
+        reloj = Timer.scheduledTimer(withTimeInterval: abierto ? 2 : 15, repeats: true) { [weak self] _ in
+            vuelta += 1
+            // «Memoria justa» se decide cada 15 s, como siempre: si cambiara cada 2, los botones bailarían.
+            self?.refrescar(soloCifras: abierto && vuelta % 7 != 0)
+        }
+        reloj?.tolerance = abierto ? 0.2 : 5
+        if abierto { refrescar() }
+    }
+
+    func popoverWillShow(_ notification: Notification) { ponerReloj(abierto: true) }
+    func popoverDidClose(_ notification: Notification) {
+        ponerReloj(abierto: false)
+        modelo.medidores.panelCerrado()
     }
 
     /// El vigilante mira una vez por minuto qué app está delante, y un uso corto se le escapa.
@@ -1839,8 +1864,9 @@ final class Icono: NSObject, NSApplicationDelegate {
         return ceil((texto as NSString).size(withAttributes: [.font: letra]).width) + 16 + 10
     }
 
-    func refrescar() {
-        modelo.refrescarRapido()
+    func refrescar(soloCifras: Bool = false) {
+        if soloCifras { modelo.memoria = leerMemoria() } else { modelo.refrescarRapido() }
+        modelo.medidores.medir(ram: modelo.memoria.totalMB > 0 ? 100 * modelo.memoria.usadaMB / modelo.memoria.totalMB : nil)
         guard let boton = item.button else { return }
         let ancho = anchoDelChip()
         if abs(item.length - ancho) > 0.5 { item.length = ancho }
@@ -1853,7 +1879,16 @@ final class Icono: NSObject, NSApplicationDelegate {
         boton.attributedTitle = NSAttributedString(
             string: " \(m.usadaPct) %" + (modelo.hayVersionNueva ? " ↑" : ""),
             attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: modelo.presion ? .semibold : .regular)])
-        boton.toolTip = "Aligera: \(m.usadaPct) % de memoria usada (\(tamano(m.usadaMB)) de \(Int((m.totalMB / 1024).rounded())) GB) · swap usado \(tamano(m.swapMB))"
+        ponerAyudaDelChip()
+    }
+
+    /// Al terminar cada medición, para que el procesador y la gráfica sean los de ahora.
+    func ponerAyudaDelChip() {
+        let m = modelo.memoria, u = modelo.medidores.ultima
+        let partes = [u?.cpu.map { "procesador \(porciento($0))" + (u?.cpuGrados.map { " a \(grados($0))" } ?? "") },
+                      u?.gpu.map { "gráfica \(porciento($0))" }].compactMap { $0 }
+        item.button?.toolTip = "Aligera: \(m.usadaPct) % de memoria usada (\(tamano(m.usadaMB)) de \(Int((m.totalMB / 1024).rounded())) GB) · swap usado \(tamano(m.swapMB))"
+            + partes.map { " · " + $0 }.joined()
             + (modelo.presion ? ", memoria justa" : "") + (modelo.pausa != nil ? " (en pausa)" : "")
             + (modelo.hayVersionNueva ? " · hay una versión nueva: \(modelo.versionNueva ?? "")" : "")
     }
@@ -1887,6 +1922,18 @@ func arbolAccesible(_ raiz: Any, _ nivel: Int = 0) -> [String] {
     return lineas
 }
 
+if CommandLine.arguments.contains("--medidores") {   // solo para comprobar: escribe las lecturas y sale
+    let lector = LectorDeLaMac()
+    for vuelta in 0..<4 {
+        let inicio = Date()
+        let mem = leerMemoria()
+        let m = lector.medir(ram: 100 * mem.usadaMB / max(mem.totalMB, 1))
+        print("— lectura \(vuelta + 1), en \(Int(Date().timeIntervalSince(inicio) * 1000)) ms")
+        for hijo in Mirror(reflecting: m).children where hijo.label != "cuando" { print("  \(hijo.label ?? "?"): \(hijo.value)") }
+        Thread.sleep(forTimeInterval: 2)
+    }
+    exit(0)
+}
 let app = NSApplication.shared
 let icono = Icono()
 app.delegate = icono
