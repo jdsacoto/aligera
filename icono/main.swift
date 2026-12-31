@@ -269,10 +269,16 @@ struct Espacio {
     var total: Double
 }
 
-/// El espacio libre como lo cuenta el Finder (incluye lo que macOS puede soltar si hace falta).
+// macOS a veces da cero para uso importante aunque queden bytes libres.
+func bytesLibres(_ paraUsoImportante: Int64?, _ disponibles: Int?) -> Int64 {
+    max(paraUsoImportante ?? 0, Int64(disponibles ?? 0))
+}
+
 func espacioEnDisco() -> Espacio {
-    let valores = try? casa.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeTotalCapacityKey])
-    return Espacio(libre: Double(valores?.volumeAvailableCapacityForImportantUsage ?? 0) / 1_048_576,
+    let valores = try? casa.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey,
+                                                     .volumeAvailableCapacityKey, .volumeTotalCapacityKey])
+    let libre = bytesLibres(valores?.volumeAvailableCapacityForImportantUsage, valores?.volumeAvailableCapacity)
+    return Espacio(libre: Double(libre) / 1_048_576,
                    total: Double(valores?.volumeTotalCapacity ?? 0) / 1_048_576)
 }
 

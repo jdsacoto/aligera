@@ -82,6 +82,10 @@ func probarModelo() {
         esperar { m.datos?.error_config == nil }
         comprobar(m.avisoAjuste == nil, "El aviso siguió visible tras reparar los ajustes.")
     case "disco":
+        comprobar(bytesLibres(0, 472) == 472, "Un cero para uso importante ocultó el espacio libre.")
+        comprobar(bytesLibres(500, 472) == 500, "El espacio libre debe incluir lo que macOS puede soltar.")
+        comprobar(bytesLibres(nil, 472) == 472, "Faltó contar el único dato disponible.")
+        comprobar(bytesLibres(nil, nil) == 0, "Sin lecturas el espacio libre debe quedar en cero.")
         m.informeDisco = InformeDeDisco(cuando: 123, areas: [], hallazgos: [], sola_mb: 0, contigo_mb: 0)
         m.ajustesDisco = AjustesDeDisco(numeros: [:], de_fabrica: [:], comprobar_en_linea: false,
                                         carpetas: [], cambiado: false)
