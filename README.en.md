@@ -12,11 +12,11 @@ The app's interface is in Spanish.
 
 macOS runs `vigilante.py tick` every minute, whether the panel is open or not.
 
-1. **No memory pressure:** it notes which app is in front, to know how long each one has gone unused, and when each iOS simulator was last used. **It shuts down simulators that have gone 30 minutes unused**: no tests, almost no activity, and not looked at in Simulator. Android emulators close after **60 observed minutes without use**. Both rules can be turned off under «Más detalle → Automático».
+1. **Without memory pressure**, Aligera notes which app is in front to track how long each one has gone unused, and when each iOS simulator was last used. **It shuts down simulators after 30 minutes without use**, with no tests, almost no activity and no one looking at them in Simulator. It closes Android emulators after **60 observed minutes without use** and Codex helpers after **30 minutes**. You can turn these rules off under «Más detalle → Automático».
 2. **Memory pressure, fixed rules:**
    - stops Gradle and Kotlin daemons with no recent build;
    - shuts down iOS simulators with no recent tests and almost no activity;
-   - closes each Android emulator after **30 observed minutes without use**. «Liberar ahora» (Free up now) uses the same limit, except while paused.
+   - closes Android emulators after **30 observed minutes without use** and Codex helpers after **10 minutes**. «Liberar ahora» (Free up now) uses the same limits, except while paused.
 3. **Still under pressure, the app rules:** it closes the largest app you have spent an hour at the Mac without opening, and warns about what it should not close on its own (see “Apps and background processes”).
 
 Separately from memory, **it cleans the disk of shut-down simulators**. The system inside each iOS simulator piles up wallpaper data (`PRBPosterExtensionDataStore`) and logs (`diagnostics`) that can add up to tens of GB, and that it recreates by itself on the next boot. Every 6 hours Aligera measures those two folders in simulators that have been shut down for 30 minutes or more, and deletes them where they exceed 1 GB. Installed apps and their data are left as they are. You can turn this off under «Más detalle → Automático».
@@ -35,6 +35,16 @@ If Android has stopped responding, neither its window, nor stuck commands, nor t
 The panel shows «no responde» (not responding) when ADB reports `device offline` or the five-second deadline expires after connecting. If the server does not recognize the device or requires authorization, Android’s status remains unknown. The «Ver antes» preview and the `estado` and `revisar` commands use the last saved sample. You can repeat them while waiting for memory without generating activity inside Android.
 
 Under «Automático», «Cerrar emuladores de Android sin uso» controls the rule. In `config.json`, `reglas.emulador` enables tracking and automatic closure, and `emulador_sin_presion` also allows closure when memory is plentiful. Use `emulador_max_cpu` to set the CPU threshold (40% of one core) and `emulador_horas_sin_toques` for the limit of the weak signals (3 hours). Use `emulador_min_minutos` (30) and `emulador_minutos_sin_uso` (60) to set the time limits. Before closing an emulator, Aligera checks its activity and identity again. First it asks the emulator to quit and waits up to 30 seconds so it can save its snapshot. If it is still running, Aligera sends SIGTERM and waits 10 seconds. Finally it sends SIGKILL and waits 5 seconds. If the emulator survives, Aligera logs the reason and waits 30 minutes before retrying.
+
+### Codex helpers
+
+The Codex plugin for Claude Code leaves a helper running for each folder it works in. The panel shows their memory use separately from ChatGPT’s. If you need a helper again, the plugin starts it automatically. Your conversations stay on disk.
+
+Aligera closes helpers after **30 observed minutes without use**, or **10** when memory is low or you click «Liberar ahora». While paused, it tracks activity but leaves helpers open. Gaps over five minutes do not add to idle time.
+
+A helper stays open if a client is connected, the task that started it is still its parent, total CPU use exceeds 5% or it has work running, **including a custom MCP server**. Accumulated CPU time reveals tasks between checks. Aligera rechecks identity and activity before closing a helper. If it cannot verify connections, it leaves the helper open.
+
+«Automático → Cerrar ayudantes de Codex sin uso» controls `reglas.codex` in `config.json`. Both this setting and `codex_sin_presion` default to on. Set the latter to `false` to close helpers only when memory is low or you click «Liberar ahora». Set time limits with `codex_minutos_sin_uso` (30) and `codex_min_minutos` (10), and the CPU percentage with `codex_max_cpu` (5.0).
 
 ### Gauges
 
@@ -111,7 +121,7 @@ These override every rule:
 - If `config.json` has an error, the panel tells you. Aligera keeps the file without overwriting it and pauses all automatic actions until you fix it.
 - It never touches the apps in `nunca_tocar` (Claude, Finder, Terminal, Energiza, Activity Monitor, System Settings).
 - It only closes windowed apps that have gone unused for 30 minutes or more, and with the normal macOS quit: an app with unsaved changes asks first.
-- It only warns about, and never closes, Xcode, Android Studio, Simulator, whatever you add to `solo_avisar`, and background processes. The Android emulator has its own rule.
+- It only warns about, and never closes, Xcode, Android Studio, Simulator, whatever you add to `solo_avisar`, and background processes. Android emulators and Codex helpers have their own rules.
 - It does not touch a simulator while it has tests running, or right after; if some tests don't say which simulator they run on, it touches none. It also leaves Gradle daemons alone during a build and right after.
 - Disk cleaning only goes into shut-down simulators, never a booted one or one Xcode is about to boot, and it checks again right before deleting. It only deletes those two folders: it does not follow links or leave the simulator's folder.
 - The disk analysis deletes nothing. If the analysis has changed since you saw it, Aligera cancels the deletion. It also checks each item again just before deleting it. If the item has changed, it leaves it in place.
@@ -163,7 +173,7 @@ To build the .dmg: `icono/hacer-dmg.sh` (creates `dist/Aligera-<version>.dmg`). 
 
 ## Use
 
-From Aligera: «Liberar ahora» (Free up now), «Ver antes» (dry run), «Pausar» (Pause), the «Disco» card («Analizar», «Limpiar lo seguro» and one button per recommendation), its «Disco» window (lists, deletion with confirmation, history and settings) and the «Automático» switches (close apps you are not using, close unused Android emulators, shut down unused iOS simulators and clean their disk).
+In Aligera you can use «Liberar ahora» (Free up now), «Ver antes» (dry run), «Pausar» (Pause), the «Disco» card («Analizar», «Limpiar lo seguro» and one button per recommendation), its «Disco» window (lists, deletion with confirmation, history and settings) and the «Automático» switches (close unused apps, Android emulators and Codex helpers, shut down unused iOS simulators and clean their disk).
 
 From the terminal:
 
@@ -185,7 +195,7 @@ From the terminal:
 | `vigilante-ram disco carpeta agregar\|quitar <folder>` | Adds or removes a folder where it looks for projects |
 | `vigilante-ram pausar [min]` / `reanudar` | Pause (120 minutes by default) / resume |
 | `vigilante-ram registro [lines]` | What it did last |
-| `vigilante-ram interruptor claude\|cierre\|avisos\|simuladores\|emulador\|disco [si\|no]` | Show or change: compare the rules with Claude, close unused apps, notifications, shut down unused simulators even with memory to spare, close unused Android emulators, clean the disk of shut-down simulators |
+| `vigilante-ram interruptor claude\|cierre\|avisos\|simuladores\|emulador\|codex\|disco [si\|no]` | View or change the settings for comparing rules with Claude, closing unused apps, notifications, shutting down unused simulators even with memory to spare, closing unused Android emulators or Codex helpers and cleaning the disk of shut-down simulators |
 | `vigilante-ram ajustes` | Opens `config.json` (thresholds, protected apps, model) |
 | `vigilante-ram iniciar` / `parar` | Turns the service on or off |
 | `vigilante-ram icono abrir\|quitar` | The menu bar app |

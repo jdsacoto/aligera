@@ -66,6 +66,18 @@ def proc(pid, comando, mem=0.0, cpu=0.0, minutos=120.0, ppid=0, ejecutable=None)
             "ejecutable": ejecutable, "mem_mb": mem, "cpu": cpu}
 
 
+def parte(pid, ppid, nombre="codex", **opciones):
+    ruta = os.path.join("/Applications/ChatGPT.app/Contents/Resources", nombre)
+    return proc(pid, ruta, ppid=ppid, **opciones)
+
+
+def broker(pid=40, ppid=1, **opciones):
+    p = parte(pid, ppid, "node", **opciones)
+    p["socket"] = "/tmp/cxc-%d/broker.sock" % pid
+    p["comando"] += " /complemento/scripts/app-server-broker.mjs serve --endpoint unix:" + p["socket"]
+    return p
+
+
 def datos_de_argv(ruta, argv, entorno=()):
     # KERN_PROCARGS2 añade argc al principio. La ruta y su relleno ocupan múltiplos de 8 bytes.
     cabecera = os.fsencode(ruta) + b"\0"
@@ -141,6 +153,7 @@ class SistemaFalso:
         self.actividad = {"pruebas_ios": False, "gradle": False}
         self.sondeos = {}
         self.huellas = {}
+        self.clientes_codex = {}
         self.ausente_min = 3
         self.sin_puerto = set()  # pids cuyo puerto tiene otro emulador
         self.rutas = {}  # rutas del núcleo cuando el ps ligero solo trae el título
@@ -165,6 +178,37 @@ class SistemaFalso:
 
     def ruta_de_proceso(self, pid):
         return self.rutas.get(pid, self._procesos.get(pid, {}).get("ejecutable", ""))
+
+    def inicio_de_parte(self, pid):
+        if pid in self._procesos:
+            return self._procesos[pid].get("inicio", "1700000000-123456")
+
+    def sigue_vivo(self, pid):
+        return pid in self._procesos
+
+    def identidad_ayudante_codex(self, pid):
+        p = self._procesos.get(pid, {})
+        if "socket" in p:
+            return self.inicio_de_parte(pid), self.ruta_de_proceso(pid), p["socket"]
+
+    def sockets_codex(self, pids):
+        self.llamadas.append(("sockets_codex", list(pids)))
+        return {pid: [self._procesos[pid]["socket"]] * (1 + self.clientes_codex.get(pid, 0))
+                for pid in pids if self.clientes_codex.get(pid, 0) is not None}
+
+    def huellas_codex(self):
+        self.llamadas.append(("huellas_codex",))
+        return {pid: self.huellas.get(pid, p["mem_mb"]) for pid, p in self._procesos.items()}
+
+    def cerrar_codex(self, pid):
+        self.llamadas.append(("cerrar_codex", pid))
+        if self.cierre_funciona:
+            for parte in [pid] + v.descendientes(self._procesos, pid):
+                del self._procesos[parte]
+        return True
+
+    def borrar_anotaciones_codex(self, cerrados):
+        self.llamadas.append(("borrar_anotaciones_codex", [a["pid"] for a in cerrados]))
 
     def identidad_emulador(self, pid):
         ruta = self.ruta_de_proceso(pid)
@@ -523,6 +567,17 @@ class Lectores(unittest.TestCase):
         self.assertEqual(ps[77]["ppid"], 501)
         self.assertEqual(ps[77]["minutos"], 1440)
 
+    def test_ps_ligero_mide_cpu_en_una_pasada_y_tolera_un_tiempo_ilegible(self):
+        sis = v.Sistema()
+        salida = ("40 1 32:00 0,0 20480 215:05,19 %s\n" % broker()["comando"]
+                  + "41 40 30:00 1.2 3072 ? /bin/codex app-server\n")
+        with patch.object(sis, "correr", return_value=salida) as correr:
+            ps = sis.procesos_ligeros()
+        correr.assert_called_once_with(["/bin/ps", "-axo", "pid=,ppid=,etime=,pcpu=,rss=,time=,command="])
+        self.assertEqual(ps[40]["segundos_cpu"], 12905.19)
+        self.assertIsNone(ps[41]["segundos_cpu"])
+        self.assertEqual((ps[41]["comando"], ps[41]["cpu"], ps[41]["mem_mb"]), ("/bin/codex app-server", 1.2, 3))
+
     def test_top_usa_la_ultima_muestra(self):
         salida = ("Processes: 600\n\nPID    MEM   %CPU\n10     100M  99.0\n20     5M    0.0\n"
                   "Processes: 601\n\nPID    MEM   %CPU\n10     1.5G+ 3.5\n20     6000K 0.0 \n")
@@ -603,6 +658,783 @@ Pages occupied by compressor:                 363766.
 
 
 # -------------------------------------------------------------------- reglas
+
+class IdentidadDeCodex(unittest.TestCase):
+    def setUp(self):
+        self.sis = v.Sistema()
+        self.node = "/opt/bin/node"
+        self.guion = "/Complemento de prueba/scripts/app-server-broker.mjs"
+        self.socket = "/tmp/cxc-40/broker.sock"
+        self.args = [self.guion, "serve", "--endpoint", "unix:" + self.socket, "--cwd", "/mi obra"]
+        self.info = v.InfoBSD(pbi_pid=40, pbi_ppid=1, pbi_uid=os.getuid(), pbi_status=2,
+                              pbi_start_tvsec=1700000000, pbi_start_tvusec=321)
+
+    def reconocer(self, ruta, args, argv0=None):
+        datos = datos_de_argv(ruta, [argv0 or ruta] + args) if args else b""
+        with patch.object(self.sis, "ruta_de_proceso", return_value=ruta), \
+                patch.object(v, "info_bsd_del_pid", return_value=self.info), \
+                patch.object(v, "datos_de_argumentos_del_pid", return_value=datos):
+            return v.ayudantes_codex(self.sis, tabla(broker()))
+
+    def test_ruta_real_y_argumentos_con_espacios_y_enlace(self):
+        with patch.object(os.path, "realpath", return_value=self.node):
+            ayudante, = self.reconocer(self.node, self.args, "/otro/bin/node")
+        self.assertEqual((ayudante["pid"], ayudante["id"], ayudante["ejecutable"], ayudante["socket"]),
+                         (40, "40-1700000000-321", self.node, self.socket))
+
+    def test_solo_consulta_al_nucleo_si_ps_menciona_el_guion(self):
+        with patch.object(self.sis, "identidad_ayudante_codex") as leer, \
+                patch.object(self.sis, "ruta_de_proceso") as ruta:
+            self.assertFalse(v.ayudantes_codex(self.sis, tabla(proc(50, "node /otro.mjs"))))
+            leer.assert_not_called()
+            ruta.assert_not_called()
+
+    def test_mencion_del_guion_sin_la_identidad_completa(self):
+        for ruta, args in (
+                ("/usr/bin/python", self.args), ("node", self.args),
+                (self.node, ["/otro.mjs"] + self.args[1:]), (self.node, ["/otro.mjs"] + self.args),
+                (self.node, [self.guion[1:]] + self.args[1:]),
+                (self.node, ["/otro/app-server-broker.mjs"] + self.args[1:]),
+                (self.node, [self.guion, "status"] + self.args[2:]),
+                (self.node, self.args[:2]), (self.node, self.args[:3] + ["tcp:localhost:5555"]),
+                (self.node, self.args[:3] + ["unix:relativo.sock"]), (self.node, None)):
+            with self.subTest(ruta=ruta, args=args):
+                self.assertFalse(self.reconocer(ruta, args))
+
+    def test_otro_usuario_zombi_o_identidad_ilegible(self):
+        self.info.pbi_uid += 1
+        self.assertFalse(self.reconocer(self.node, self.args))
+        self.info.pbi_uid -= 1
+        self.info.pbi_status = v.SZOMB
+        self.assertFalse(self.reconocer(self.node, self.args))
+        self.info = None
+        self.assertFalse(self.reconocer(self.node, self.args))
+
+    def test_tras_actualizar_chatgpt_se_cuenta_aparte_y_se_cierra(self):
+        procesos = tabla(proc(10, "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT", 600),
+                         broker(mem=100), parte(41, 40, mem=2700))
+        sis = SistemaFalso([MEM_BIEN], procesos, [app("ChatGPT", "com.openai.chat", 10)])
+        sis.rutas = {40: "", 41: ""}
+        sis.identidad_ayudante_codex = self.sis.identidad_ayudante_codex
+        datos = {pid: datos_de_argv(p["ejecutable"], p["comando"].split()) for pid, p in procesos.items()}
+        self.info.pbi_name = b"node"
+        parte_viva = v.InfoBSD(pbi_pid=41, pbi_uid=os.getuid(), pbi_status=2, pbi_name=b"codex")
+        with patch.object(v, "lector_de_rutas", return_value=None), \
+                patch.object(v, "datos_de_argumentos_del_pid", side_effect=datos.get), \
+                patch.object(v, "info_bsd_del_pid", side_effect={40: self.info, 41: parte_viva}.get):
+            ayudantes = v.ayudantes_codex(sis, procesos)
+            self.assertEqual(v.ruta_del_pid(40), "")
+            self.assertEqual(self.sis.ruta_de_proceso(40), "")
+            self.assertEqual([a["partes"] for a in ayudantes], [{40, 41}])
+            filas = v.lo_que_ocupa(procesos, sis.apps(), {}, cfg(), AHORA, ayudantes=ayudantes)
+            self.assertEqual([(f["nombre"], f["mb"]) for f in filas],
+                             [("Ayudantes de Codex", 2800), ("ChatGPT", 600)])
+            estado = {}
+            v.ciclo(sis, cfg(), estado)
+            ficha, = estado["ayudantes_codex"].values()
+            ficha["sin_uso"] = 1800
+            accion, = v.ciclo(sis, cfg(), estado)["acciones"]
+            self.assertTrue(accion["hecho"])
+            self.assertEqual(sis.hizo("cerrar_codex"), [("cerrar_codex", 40)])
+
+    def test_sin_ruta_exige_nombre_usuario_y_proceso_vivo(self):
+        self.info.pbi_name = b"node"
+        self.info.pbi_comm = b"node"
+        datos = datos_de_argv(self.node, [self.node] + self.args)
+        for campo, valor in (("pbi_name", b"otro"), ("pbi_uid", os.getuid() + 1), ("pbi_status", v.SZOMB)):
+            info = copy.copy(self.info)
+            setattr(info, campo, valor)
+            with self.subTest(campo=campo), patch.object(self.sis, "ruta_de_proceso", return_value=""), \
+                    patch.object(v, "datos_de_argumentos_del_pid", return_value=datos), \
+                    patch.object(v, "info_bsd_del_pid", return_value=info):
+                self.assertEqual(v.ruta_para_codex(self.sis, 40), "")
+                self.assertIsNone(self.sis.identidad_ayudante_codex(40))
+
+    def test_sin_ruta_no_se_fia_de_argv_ni_de_rutas_relativas_o_incompletas(self):
+        self.info.pbi_name = b"node"
+        sin_terminar = (1).to_bytes(4, sys.byteorder) + b"/opt/bin/nodeX"
+        for datos in (datos_de_argv("bin/node", [self.node]), datos_de_argv("/bin/otro", [self.node]),
+                      datos_de_argv(self.node, []), sin_terminar, b""):
+            with self.subTest(datos=datos), patch.object(self.sis, "ruta_de_proceso", return_value=""), \
+                    patch.object(v, "info_bsd_del_pid", return_value=self.info):
+                self.assertEqual(v.ruta_para_codex(self.sis, 40, datos), "")
+
+    def test_solo_busca_otra_ruta_si_falta_y_con_informacion_del_nucleo(self):
+        with patch.object(self.sis, "ruta_de_proceso", return_value=self.node) as ruta, \
+                patch.object(v, "datos_de_argumentos_del_pid") as argumentos, \
+                patch.object(v, "info_bsd_del_pid", return_value=None) as info:
+            self.assertEqual(v.ruta_para_codex(self.sis, 40), self.node)
+            argumentos.assert_not_called()
+            info.assert_not_called()
+            ruta.return_value = ""
+            self.assertEqual(v.ruta_para_codex(self.sis, 40, datos_de_argv(self.node, [self.node])), "")
+            info.return_value = self.info
+            self.assertEqual(v.ruta_para_codex(self.sis, 40, datos_de_argv("/opt/", [self.node])), "")
+
+    def test_solo_son_partes_si_toda_la_cadena_lo_es(self):
+        procesos = tabla(broker(), parte(41, 40), parte(42, 41, "codex-code-mode-host"),
+                         parte(43, 42, "node_repl"), proc(44, "/bin/zsh", ppid=41), parte(45, 44),
+                         parte(46, 41), parte(47, 41, "node"), parte(48, 1), parte(49, 41))
+        sis = SistemaFalso([MEM_BIEN], procesos)
+        sis.rutas[46] = ""
+        sis.rutas[49] = "codex"  # El nombre corto tampoco demuestra de dónde salió.
+        host = v.InfoBSD(pbi_uid=os.getuid(), pbi_status=2, pbi_name=b"codex-code-mode-host", pbi_comm=b"codex-code-mode")
+        otro = v.InfoBSD(pbi_uid=os.getuid(), pbi_status=2, pbi_name=b"otro", pbi_comm=b"codex")
+        datos = {pid: datos_de_argv(p["ejecutable"], [p["ejecutable"]]) for pid, p in procesos.items()}
+        for ruta in (procesos[42]["ejecutable"], ""):
+            sis.rutas[42] = ruta
+            with self.subTest(ruta=ruta), patch.object(v, "info_bsd_del_pid", side_effect={42: host, 46: otro}.get), \
+                    patch.object(v, "datos_de_argumentos_del_pid", side_effect=datos.get):
+                ayudante, = v.ayudantes_codex(sis, procesos)
+                self.assertEqual(ayudante["partes"], {40, 41, 42, 43})
+                self.assertEqual(ayudante["trabajo"], {44, 45, 46, 47, 49})
+
+    def test_lsof_conserva_las_repeticiones_por_pid(self):
+        otro = "/tmp/cxc-50/broker.sock"
+        salida = "p40\nn%s\nn->0xabc\nn%s\np50\nn%s\nn->0xdef\n" % (self.socket, self.socket, otro)
+        with patch.object(self.sis, "correr", return_value=salida) as correr:
+            self.assertEqual(self.sis.sockets_codex([40, 50]), {40: [self.socket, self.socket], 50: [otro]})
+        correr.assert_called_once()
+        orden = correr.call_args.args[0]
+        self.assertEqual(orden[0], "/usr/sbin/lsof")
+        self.assertEqual(orden[orden.index("-p") + 1], "40,50")
+        self.assertTrue({"-nP", "-U", "-a", "-Fpn"}.issubset(orden))
+
+    def test_lsof_fallido_no_da_por_buena_una_salida_parcial(self):
+        parcial = subprocess.CompletedProcess([], 1, stdout="p40\nn%s\n" % self.socket)
+        with patch.object(subprocess, "run", return_value=parcial):
+            self.assertEqual(self.sis.sockets_codex([40]), {})
+
+
+class UsoDeCodex(unittest.TestCase):
+    def setUp(self):
+        self.sis = SistemaFalso([MEM_BIEN], tabla(broker(), parte(41, 40)))
+        self.cfg = cfg(reglas={"disco_simuladores": False}, claude={"activo": False})
+        self.estado = {}
+
+    def tick(self, segundos, **opciones):
+        with patch.object(self.sis, "ahora", return_value=AHORA + segundos):
+            return v.ciclo(self.sis, self.cfg, self.estado, **opciones)
+
+    def ficha(self):
+        self.assertEqual(len(self.estado["ayudantes_codex"]), 1)
+        ficha, = self.estado["ayudantes_codex"].values()
+        return ficha
+
+    def observar_hasta(self, minutos):
+        for minuto in range(minutos + 1):
+            self.tick(minuto * 60)
+
+    def medir_cpu(self, minuto, nodo, parte):
+        self.sis._procesos[40]["segundos_cpu"] = nodo
+        self.sis._procesos[41]["segundos_cpu"] = parte
+        self.tick(minuto * 60)
+
+    def test_tarea_de_40_segundos_entre_revisiones_cada_cinco_minutos(self):
+        # Del segundo 10 al 50 hay un cliente. Al revisar solo quedan los 0,9 s de CPU que gastó.
+        for minuto in range(66):
+            self.medir_cpu(minuto, 10, 100 + 0.9 * (minuto // 5))
+            self.assertFalse(self.sis.hizo("cerrar_codex"))
+            self.assertIs(self.ficha()["muestra"]["en_uso"], False)
+            self.assertEqual(self.ficha()["sin_uso"], (minuto % 5) * 60)
+
+    def test_en_reposo_con_un_pico_se_cierra_a_los_30_minutos(self):
+        for minuto in range(31):
+            self.medir_cpu(minuto, 60, 200 + minuto * 0.08 + (0.1 if minuto >= 15 else 0))
+            if minuto < 30:
+                self.assertEqual(self.ficha()["sin_uso"], minuto * 60)
+        self.assertEqual(self.sis.hizo("cerrar_codex"), [("cerrar_codex", 40)])
+
+    def test_turno_sin_cliente_y_con_cero_por_ciento_instantaneo(self):
+        for memoria in (MEM_BIEN, MEM_MAL):
+            with self.subTest(memoria=memoria):
+                self.sis.memorias = [memoria]
+                self.estado.clear()
+                for minuto in range(32):
+                    self.medir_cpu(minuto, 0, minuto)
+                    self.assertFalse(self.sis.hizo("cerrar_codex"))
+                    self.assertEqual(self.ficha()["sin_uso"], 0)
+
+    def test_suma_por_pid_y_solo_reinicia_si_supera_el_margen(self):
+        self.medir_cpu(0, 10, 20)
+        self.assertEqual(self.ficha()["muestra"]["cpu"], {"40": 10, "41": 20})
+        self.estado = json.loads(json.dumps(self.estado))
+        self.medir_cpu(1, 10.14, 20.21)  # 0,35 s exactos
+        self.assertEqual(self.ficha()["sin_uso"], 60)
+        self.medir_cpu(2, 10.31, 20.4)
+        self.assertEqual(self.ficha()["sin_uso"], 0)
+        self.medir_cpu(5, 10.31, 20.94)  # En 3 min se admiten 0,55 s.
+        self.assertEqual(self.ficha()["sin_uso"], 180)
+        self.medir_cpu(8, 10.31, 21.5)
+        self.assertEqual(self.ficha()["sin_uso"], 0)
+
+    def test_parte_nueva_o_contador_que_baja_cuenta_solo_lo_suyo(self):
+        self.medir_cpu(0, 4, 50)
+        self.sis._procesos[42] = dict(parte(42, 41, "node_repl"), segundos_cpu=0.12)
+        self.medir_cpu(1, 4, 50)
+        self.assertEqual(self.ficha()["sin_uso"], 60)
+        self.medir_cpu(2, 4.1, 0.26)
+        self.assertEqual(self.ficha()["sin_uso"], 0)
+        self.medir_cpu(3, 4.1, 0.26)
+        self.sis._procesos.pop(42)
+        self.sis._procesos[43] = dict(parte(43, 41), segundos_cpu=0.4)
+        self.medir_cpu(4, 4.1, 0.26)
+        self.assertEqual(self.ficha()["sin_uso"], 0)
+
+    def test_hueco_largo_no_suma_reposo_pero_detecta_trabajo(self):
+        self.medir_cpu(0, 0, 0)
+        self.medir_cpu(1, 0, 0)
+        self.medir_cpu(61, 0, 6)
+        self.assertEqual(self.ficha()["sin_uso"], 60)
+        self.medir_cpu(121, 0, 13)
+        self.assertEqual(self.ficha()["sin_uso"], 0)
+
+    def test_atrasar_el_reloj_no_convierte_el_reposo_en_uso(self):
+        self.medir_cpu(5, 0, 1)
+        self.medir_cpu(6, 0, 1)
+        self.medir_cpu(1, 0, 1)
+        self.assertEqual(self.ficha()["sin_uso"], 60)
+
+    def test_ficha_antigua_y_tiempo_ilegible_no_inventan_consumo(self):
+        self.observar_hasta(1)
+        self.ficha()["muestra"] = {"cuando": AHORA + 60, "en_uso": False}
+        self.medir_cpu(2, 5, 100)
+        self.assertEqual(self.ficha()["sin_uso"], 120)
+        self.medir_cpu(3, 5, None)
+        self.medir_cpu(4, 5, 100.01)
+        self.assertEqual(self.ficha()["sin_uso"], 240)
+        self.medir_cpu(5, 6, None)
+        self.assertEqual(self.ficha()["sin_uso"], 0)
+
+    def test_trabajo_entre_la_eleccion_y_la_senal(self):
+        self.medir_cpu(0, 5, 10)
+        self.ficha()["sin_uso"] = 1740
+        def al_medir():
+            self.sis._procesos[41]["segundos_cpu"] += 0.3  # Entre dos lecturas del mismo segundo.
+            return {}
+        with patch.object(self.sis, "huellas_codex", side_effect=al_medir) as medir:
+            self.assertFalse(self.tick(60)["acciones"])
+        medir.assert_called_once()
+        self.assertFalse(self.sis.hizo("cerrar_codex"))
+        self.assertEqual(self.ficha()["sin_uso"], 0)
+        self.assertEqual(self.ficha()["muestra"]["cpu"]["41"], 10.3)
+        self.tick(120)
+        self.assertEqual(self.ficha()["sin_uso"], 60)
+
+    def test_un_solo_lsof_para_todos_ninguno_si_no_hay_y_ps_vacio_conserva_las_fichas(self):
+        self.sis._procesos[50] = broker(50)
+        self.sis.clientes_codex[50] = 1
+        self.tick(0)
+        self.assertEqual(len(self.sis.hizo("sockets_codex")), 1)
+        fichas = copy.deepcopy(self.estado["ayudantes_codex"])
+        self.assertCountEqual([f["muestra"]["en_uso"] for f in fichas.values()], [False, True])
+        self.sis._procesos.clear()
+        self.tick(60)
+        self.assertEqual(self.estado["ayudantes_codex"], fichas)
+        self.sis._procesos[1] = proc(1, "/sbin/launchd")
+        self.tick(120)
+        self.assertFalse(self.estado["ayudantes_codex"])
+        self.assertEqual(len(self.sis.hizo("sockets_codex")), 1)
+
+    def test_cada_senal_por_si_sola_reinicia_el_tiempo_y_protege(self):
+        for senal in ("cliente", "padre", "trabajo", "cpu"):
+            with self.subTest(senal=senal):
+                self.sis._procesos = tabla(broker(), parte(41, 40))
+                self.sis.clientes_codex.clear()
+                self.estado.clear()
+                self.observar_hasta(29)
+                if senal == "cliente":
+                    self.sis.clientes_codex[40] = 1
+                elif senal == "padre":
+                    self.sis._procesos[40]["ppid"] = 123
+                elif senal == "trabajo":
+                    self.sis._procesos[42] = proc(42, "/bin/zsh", ppid=41)
+                else:
+                    self.sis._procesos[40]["cpu"] = 2
+                    self.sis._procesos[41]["cpu"] = 3.1
+                self.tick(1800)
+                self.assertTrue(self.ficha()["muestra"]["en_uso"])
+                self.assertEqual(self.ficha()["sin_uso"], 0)
+                self.assertFalse(self.sis.hizo("cerrar_codex"))
+
+    def test_cliente_que_se_va_y_sueno_de_la_mac(self):
+        self.sis.clientes_codex[40] = 2
+        self.tick(0)
+        self.sis.clientes_codex[40] = 0
+        self.sis._procesos[41]["cpu"] = 5.0
+        for segundo, acumulado in ((60, 0), (360, 300), (661, 300), (721, 360)):
+            self.tick(segundo)
+            self.assertEqual(self.ficha()["sin_uso"], acumulado)
+        self.sis._procesos[40]["inicio"] = "1750000000-12"
+        self.tick(781)
+        self.assertEqual(self.ficha()["sin_uso"], 0)
+        self.assertEqual(self.ficha()["muestra"]["cuando"], AHORA + 781)
+
+    def test_no_confunde_otros_sockets_con_el_que_escucha(self):
+        otro = "/tmp/otro.sock"
+        with patch.object(self.sis, "sockets_codex", return_value={40: [otro]}) as leer:
+            self.tick(0)
+            self.assertIsNone(self.ficha()["muestra"]["en_uso"])
+            leer.return_value[40].append("/tmp/cxc-40/broker.sock")
+            self.tick(60)
+            self.assertIs(self.ficha()["muestra"]["en_uso"], False)
+            self.assertEqual(self.ficha()["sin_uso"], 0)
+
+    def test_sin_socket_que_escucha_no_suma_ni_cierra(self):
+        self.observar_hasta(10)
+        self.sis.memorias = [MEM_MAL]
+        self.sis.llamadas.clear()
+        self.sis.clientes_codex[40] = None
+        self.tick(660)
+        self.assertIsNone(self.ficha()["muestra"]["en_uso"])
+        self.assertEqual(self.ficha()["sin_uso"], 600)
+        self.assertEqual(len(self.sis.hizo("sockets_codex")), 1)
+        self.assertFalse(self.sis.hizo("cerrar_codex"))
+        self.sis.memorias = [MEM_BIEN]
+        self.sis.clientes_codex[40] = 0
+        self.tick(720)
+        self.assertEqual(self.ficha()["sin_uso"], 600)
+
+    def test_limites_con_y_sin_presion(self):
+        for memoria, limite in ((MEM_BIEN, 30), (MEM_MAL, 10)):
+            with self.subTest(limite=limite):
+                self.sis.memorias = [memoria]
+                self.sis._procesos = tabla(broker(), parte(41, 40))
+                self.sis.llamadas.clear()
+                self.estado.clear()
+                self.observar_hasta(limite - 1)
+                self.assertFalse(self.sis.hizo("cerrar_codex"))
+                self.tick(limite * 60)
+                self.assertEqual(self.sis.hizo("cerrar_codex"), [("cerrar_codex", 40)])
+
+    def test_liberar_usa_diez_minutos_ya_observados(self):
+        self.observar_hasta(9)
+        self.sis.llamadas.clear()
+        self.tick(600, forzar=True)
+        self.assertFalse(self.sis.hizo("sockets_codex"))
+        self.assertFalse(self.sis.hizo("cerrar_codex"))
+        self.assertEqual(self.ficha()["sin_uso"], 540)
+        self.tick(600)
+        self.tick(601, forzar=True)
+        self.assertEqual(self.sis.hizo("cerrar_codex"), [("cerrar_codex", 40)])
+
+    def test_cierre_sin_presion_desactivado(self):
+        self.cfg["codex_sin_presion"] = False
+        self.observar_hasta(31)
+        self.assertFalse(self.sis.hizo("cerrar_codex"))
+        self.sis.memorias = [MEM_MAL]
+        self.tick(1920)
+        self.assertEqual(self.sis.hizo("cerrar_codex"), [("cerrar_codex", 40)])
+
+    def test_con_el_interruptor_apagado_observa_pero_no_cierra(self):
+        self.cfg["reglas"]["codex"] = False
+        self.observar_hasta(30)
+        self.assertEqual(self.ficha()["sin_uso"], 1800)
+        self.assertFalse(self.tick(1801, forzar=True)["acciones"])
+        self.assertFalse(self.sis.hizo("cerrar_codex"))
+
+    def test_cpu_configurable_y_medicion_incompleta(self):
+        self.cfg["codex_max_cpu"] = 2
+        self.sis._procesos[41]["cpu"] = 3
+        self.tick(0)
+        self.assertTrue(self.ficha()["muestra"]["en_uso"])
+        self.sis._procesos[41].update(cpu=0, medido=False)
+        self.tick(60)
+        self.assertIsNone(self.ficha()["muestra"]["en_uso"])
+
+    def test_ajustes_danados_apagan_el_cierre(self):
+        with tempfile.TemporaryDirectory() as carpeta:
+            ruta = Path(carpeta) / "config.json"
+            for texto in ("{", '{"reglas":{"codex":"no"}}', '{"codex_sin_presion":0}',
+                          '{"codex_min_minutos":false}', '{"codex_minutos_sin_uso":"5"}', '{"codex_max_cpu":-1}',
+                          '{"codex_max_cpu":1e999}'):
+                with self.subTest(texto=texto):
+                    ruta.write_text(texto)
+                    ajustes = v.cargar_config(ruta)
+                    self.assertTrue(ajustes["_error_config"])
+                    self.assertFalse(ajustes["reglas"]["codex"])
+                    self.assertFalse(ajustes["codex_sin_presion"])
+
+    def test_la_pausa_observa_pero_no_cierra_ni_al_liberar(self):
+        self.estado["pausado_hasta"] = AHORA + 1860
+        self.observar_hasta(30)
+        self.assertEqual(self.ficha()["sin_uso"], 1800)
+        self.tick(1801, forzar=True)
+        self.assertFalse(self.sis.hizo("cerrar_codex"))
+        self.tick(1861)
+        self.assertEqual(self.sis.hizo("cerrar_codex"), [("cerrar_codex", 40)])
+
+
+class CierreDeCodex(unittest.TestCase):
+    def setUp(self):
+        carpeta = tempfile.TemporaryDirectory()
+        self.addCleanup(carpeta.cleanup)
+        raiz = Path(carpeta.name)
+        ajustes = patch.multiple(v, RUTA_CONFIG=raiz / "config.json", RUTA_PAUSA=raiz / "pausa.json")
+        ajustes.start()
+        self.addCleanup(ajustes.stop)
+        self.cfg = cfg(reglas={"disco_simuladores": False}, claude={"activo": False})
+        self.preparar()
+
+    def preparar(self, *otros):
+        self.sis = SistemaFalso([MEM_BIEN], tabla(broker(mem=20), parte(41, 40, mem=180), *otros))
+        self.estado = {}
+        self.ciclo()
+        self.fichas = self.estado["ayudantes_codex"]
+        for ficha in self.fichas.values():
+            ficha["sin_uso"] = 1800
+        self.sis.llamadas.clear()
+
+    def ciclo(self, **opciones):
+        return v.ciclo(self.sis, self.cfg, self.estado, **opciones)
+
+    def test_sin_ps_aunque_el_nucleo_confirme_la_identidad(self):
+        identidad = self.sis.identidad_ayudante_codex(40)
+        self.assertIsNotNone(identidad)
+        with patch.object(self.sis, "procesos_ligeros", side_effect=[self.sis._procesos, {}]):
+            self.assertFalse(self.ciclo()["acciones"])
+        self.assertEqual(self.sis.identidad_ayudante_codex(40), identidad)
+        self.assertFalse(self.sis.hizo("cerrar_codex"))
+        self.assertFalse(self.sis.hizo("borrar_anotaciones_codex"))
+
+    def test_inicio_de_parte_viva_zombi_o_desconocida(self):
+        sis = v.Sistema()
+        info = v.InfoBSD(pbi_status=2, pbi_start_tvsec=1700000000, pbi_start_tvusec=123456)
+        with patch.object(v, "info_bsd_del_pid", return_value=info) as leer:
+            self.assertEqual(sis.inicio_de_parte(41), "1700000000-123456")
+            info.pbi_status = v.SZOMB
+            self.assertIsNone(sis.inicio_de_parte(41))
+            leer.return_value = None
+            self.assertIsNone(sis.inicio_de_parte(41))
+
+    def test_la_pausa_vencida_no_impide_el_cierre(self):
+        v.guardar_json(v.RUTA_PAUSA, {"hasta": AHORA - 1})
+        self.assertTrue(self.ciclo()["acciones"][0]["hecho"])
+        self.assertEqual(self.sis.hizo("cerrar_codex"), [("cerrar_codex", 40)])
+
+    def test_vuelve_a_mirar_cada_senal_justo_antes_de_cerrar(self):
+        for cambio in ("cliente", "padre", "trabajo", "cpu", "sin socket", "sin ps"):
+            with self.subTest(cambio=cambio):
+                self.preparar()
+                ficha, = self.fichas.values()
+                def al_medir():
+                    self.sis._procesos = copy.deepcopy(self.sis._procesos)
+                    if cambio == "cliente":
+                        self.sis.clientes_codex[40] = 1
+                    elif cambio == "padre":
+                        self.sis._procesos[40]["ppid"] = 9
+                    elif cambio == "trabajo":
+                        self.sis._procesos[42] = proc(42, "/bin/zsh", ppid=41)
+                    elif cambio == "cpu":
+                        self.sis._procesos[41]["cpu"] = 6
+                    elif cambio == "sin socket":
+                        self.sis.clientes_codex[40] = None
+                    else:
+                        self.sis._procesos = {}
+                    return {}
+                with patch.object(self.sis, "huellas_codex", side_effect=al_medir):
+                    self.assertFalse(self.ciclo()["acciones"])
+                self.assertFalse(self.sis.hizo("cerrar_codex"))
+                if cambio in ("sin socket", "sin ps"):
+                    self.assertEqual(ficha["sin_uso"], 1800)
+                else:
+                    self.assertEqual(ficha["sin_uso"], 0)
+                    self.assertTrue(ficha["muestra"]["en_uso"])
+
+    def test_cambia_la_identidad_antes_o_despues_de_releer_los_sockets(self):
+        identidad = self.sis.identidad_ayudante_codex(40)
+        inicio, ruta, socket = identidad
+        for otra in (None, ("1700000000-123457", ruta, socket), (inicio, "/otro/node", socket),
+                     (inicio, ruta, "/otro/broker.sock")):
+            for momento in (1, 2):
+                lecturas = [identidad] * momento + [otra, otra]
+                # El sustituto también puede estar escuchando, en su propio socket.
+                segundo = otra[2] if momento == 1 and otra else socket
+                with self.subTest(otra=otra, momento=momento), \
+                        patch.object(self.sis, "identidad_ayudante_codex", side_effect=lecturas), \
+                        patch.object(self.sis, "sockets_codex", side_effect=[{40: [socket]}, {40: [segundo]}]):
+                    self.assertFalse(self.ciclo()["acciones"])
+                    self.assertFalse(self.sis.hizo("cerrar_codex"))
+
+    def test_sin_inicio_de_una_parte_no_se_arriesga(self):
+        inicio = self.sis.inicio_de_parte
+        with patch.object(self.sis, "inicio_de_parte", side_effect=lambda p: None if p == 41 else inicio(p)):
+            self.assertFalse(self.ciclo()["acciones"])
+        self.assertFalse(self.sis.hizo("cerrar_codex"))
+
+    def test_se_apaga_la_regla_o_se_pausa_entre_dos_ayudantes(self):
+        for cambio in ("apagar", "pausar"):
+            with self.subTest(cambio=cambio):
+                v.RUTA_CONFIG.unlink(missing_ok=True)
+                v.RUTA_PAUSA.unlink(missing_ok=True)
+                self.preparar(broker(50))
+                cerrar = self.sis.cerrar_codex
+                def primero(pid):
+                    enviado = cerrar(pid)
+                    if cambio == "apagar":
+                        v.guardar_json(v.RUTA_CONFIG, {"reglas": {"codex": False}})
+                    else:
+                        v.guardar_json(v.RUTA_PAUSA, {"hasta": AHORA + 10})
+                    return enviado
+                with patch.object(self.sis, "cerrar_codex", side_effect=primero):
+                    accion, = self.ciclo()["acciones"]
+                self.assertEqual(accion["nombre"], "Ayudante de Codex")
+                self.assertEqual(self.sis.hizo("cerrar_codex"), [("cerrar_codex", 40)])
+                self.assertEqual(self.sis.hizo("borrar_anotaciones_codex"), [("borrar_anotaciones_codex", [40])])
+
+    def test_solo_sigterm_a_los_brokers_y_una_sola_espera(self):
+        self.preparar(broker(50), parte(51, 50), broker(60))
+        pasos = []
+        def enviar(pid, senal):
+            pasos.append((pid, senal))
+        def esperar(segundos):
+            pasos.append(segundos)
+        with patch.object(self.sis, "cerrar_codex", v.Sistema().cerrar_codex), \
+                patch.object(v.os, "kill", side_effect=enviar), patch.object(v.os, "killpg") as grupo, \
+                patch.object(self.sis, "dormir", side_effect=esperar):
+            accion, = self.ciclo()["acciones"]
+        grupo.assert_not_called()
+        self.assertEqual(pasos, [(p, v.signal.SIGTERM) for p in (40, 50, 60)] + [1] * 15)
+        self.assertFalse(accion["hecho"])
+        self.assertEqual(accion["nombre"], "3 ayudantes de Codex")
+        self.assertEqual(self.sis.hizo("borrar_anotaciones_codex"), [("borrar_anotaciones_codex", [40, 50, 60])])
+
+    def test_queda_una_parte_de_uno_de_tres_y_solo_cuentan_los_otros_dos(self):
+        self.preparar(broker(50, mem=50), broker(60, mem=10))
+        for ficha, minutos in zip(self.fichas.values(), (30, 39, 32)):
+            ficha["sin_uso"] = minutos * 60
+        def cerrar(pid):
+            self.sis._procesos.pop(pid)  # Sobrevive el 41.
+            return True
+        with patch.object(self.sis, "cerrar_codex", side_effect=cerrar):
+            informe = self.ciclo()
+        self.assertEqual(len(informe["acciones"]), 2)
+        cerrada, fallida = informe["acciones"]
+        self.assertEqual((cerrada["hecho"], cerrada["nombre"], cerrada["mem_mb"], cerrada["motivo"]),
+                         (True, "2 ayudantes de Codex", 60, "Nadie los usaba hace 32 min."))
+        self.assertEqual((fallida["hecho"], fallida["nombre"]), (False, "Ayudante de Codex"))
+        self.assertEqual(self.sis.hizo("borrar_anotaciones_codex"), [("borrar_anotaciones_codex", [40, 50, 60])])
+        resumen = v.resumen_amigable(informe)
+        self.assertEqual(resumen["liberado_mb"], 60)
+        v.informar(self.sis, self.cfg, informe, self.estado)
+        for texto in (self.sis.notas[1], self.sis.avisos[1][1], resumen["lineas"][1]["texto"]):
+            self.assertIn("No pude cerrar un ayudante de Codex", texto)
+            self.assertIn("30 min", texto)
+
+    def test_si_sigue_abierto_espera_media_hora_para_otro_intento(self):
+        self.sis.cierre_funciona = False
+        self.ciclo()
+        with patch.object(self.sis, "ahora", return_value=AHORA + 1799) as reloj:
+            self.assertFalse(self.ciclo()["acciones"])
+            reloj.return_value += 1
+            self.assertFalse(self.ciclo()["acciones"][0]["hecho"])
+        self.assertEqual(len(self.sis.hizo("cerrar_codex")), 2)
+
+    def test_el_inicio_ilegible_con_pid_vivo_no_confirma_el_cierre(self):
+        self.sis.cierre_funciona = False
+        inicio = self.sis.inicio_de_parte
+        def leer(pid):
+            return None if self.sis.hizo("cerrar_codex") else inicio(pid)
+        with patch.object(self.sis, "inicio_de_parte", side_effect=leer):
+            self.assertFalse(self.ciclo()["acciones"][0]["hecho"])
+        self.assertEqual(self.sis.hizo("borrar_anotaciones_codex"), [("borrar_anotaciones_codex", [40])])
+
+    def test_pid_del_broker_y_de_la_parte_reutilizados_mientras_espera(self):
+        self.sis.cierre_funciona = False
+        def reutilizar(segundos):
+            for p in self.sis._procesos.values():
+                p["inicio"] = "1700000000-123457"
+        with patch.object(self.sis, "dormir", side_effect=reutilizar) as esperar:
+            self.assertTrue(self.ciclo()["acciones"][0]["hecho"])
+        esperar.assert_called_once()
+
+    def test_la_huella_solo_se_suma_si_la_parte_aun_es_suya(self):
+        sis = v.Sistema()
+        def medir(*args):
+            self.sis._procesos[41] = proc(41, "/otra/app", ppid=1)
+            return "PID MEM %CPU\n40 21M 0.0\n41 1500M 0.1\n"
+        with patch.object(sis, "correr", side_effect=medir) as correr, \
+                patch.object(self.sis, "huellas_codex", sis.huellas_codex):
+            self.assertEqual(self.ciclo()["acciones"][0]["mem_mb"], 21)
+        correr.assert_called_once_with(["/usr/bin/top", "-l", "1", "-stats", "pid,mem,cpu"])
+
+    def test_simulacro_deja_intactos_estado_procesos_y_anotaciones(self):
+        antes = copy.deepcopy(self.estado)
+        for forzar in (False, True):
+            informe = self.ciclo(simular=True, forzar=forzar)
+            self.assertIn("Cerraría un ayudante de Codex", v.resumen_amigable(informe)["lineas"][0]["texto"])
+            self.assertEqual(self.estado, antes)
+        self.assertFalse(self.sis.hizo("cerrar_codex"))
+        self.assertFalse(self.sis.hizo("sockets_codex"))
+        self.assertFalse(self.sis.hizo("borrar_anotaciones_codex"))
+
+
+class AnotacionesDeCodex(unittest.TestCase):
+    def setUp(self):
+        carpeta = tempfile.TemporaryDirectory()
+        self.addCleanup(carpeta.cleanup)
+        self.raiz = Path(carpeta.name)
+        self.datos = self.raiz / ".claude/plugins/data"
+        self.estado = self.datos / "complemento/state"
+        self.temporal = self.raiz / "codex-companion"
+        for cambio in (patch.object(Path, "home", return_value=self.raiz),
+                       patch.dict(os.environ, TMPDIR=str(self.raiz))):
+            cambio.start()
+            self.addCleanup(cambio.stop)
+        self.cerrado = broker()
+        self.anotacion = {"pid": 40, "endpoint": "unix:" + self.cerrado["socket"]}
+
+    def anotar(self, base, carpeta, **cambios):
+        ruta = base / carpeta / "broker.json"
+        v.guardar_json(ruta, dict(self.anotacion, **cambios))
+        return ruta
+
+    def borrar(self):
+        v.Sistema().borrar_anotaciones_codex([self.cerrado])
+
+    def lote(self, *pids):
+        procesos = tabla(*(broker(pid, mem=120) for pid in pids))
+        self.sis = SistemaFalso([MEM_BIEN], procesos)
+        self.sis.borrar_anotaciones_codex = v.Sistema().borrar_anotaciones_codex
+        self.uso = {}
+        self.ciclo()
+        for ficha in self.uso["ayudantes_codex"].values():
+            ficha["sin_uso"] = 1800
+        return [self.anotar(self.estado, str(pid), pid=pid, endpoint="unix:" + procesos[pid]["socket"])
+                for pid in pids]
+
+    def ciclo(self):
+        return v.ciclo(self.sis, cfg(), self.uso)["acciones"]
+
+    def test_solo_el_pid_y_endpoint_del_avisado_en_ambos_lugares(self):
+        primero, segundo, tercero = self.lote(40, 50, 60)
+        buenas = [self.anotar(self.estado, "a"), self.anotar(self.temporal, "b")]
+        vecino = buenas[0].with_name("broker.pid")
+        vecino.write_text("40")
+        otras = [vecino, segundo, self.anotar(self.estado, "c", pid=50),
+                 self.anotar(self.temporal, "d", endpoint="unix:/otro/broker.sock"),
+                 self.anotar(self.estado, "e", pid=50, endpoint="unix:" + broker(50)["socket"]),
+                 self.anotar(self.raiz, "otra"), self.anotar(self.estado, "mas/adentro")]
+        antes = {ruta: ruta.read_bytes() for ruta in otras}
+        self.sis.cerrar_codex = v.Sistema().cerrar_codex
+        def enviar(pid, senal):
+            if pid == 50:
+                raise PermissionError
+            self.sis._procesos.pop(pid)
+        with patch.object(v.os, "kill", side_effect=enviar) as enviar_senal:
+            cerrada, fallida = self.ciclo()
+        self.assertEqual([llamada.args[0] for llamada in enviar_senal.call_args_list], [40, 50, 60])
+        self.assertTrue(cerrada["hecho"])
+        self.assertFalse(fallida["hecho"])
+        for ruta in buenas + [primero, tercero]:
+            self.assertFalse(ruta.exists())
+        for ruta, contenido in antes.items():
+            self.assertTrue(ruta.is_file(), ruta)
+            self.assertEqual(ruta.read_bytes(), contenido)
+
+    def test_sin_huellas_cierra_el_lote_y_retira_ambas_anotaciones(self):
+        rutas = self.lote(40, 50)
+        with patch.object(self.sis, "huellas_codex", return_value={}):
+            accion, = self.ciclo()
+        self.assertEqual((accion["nombre"], accion["hecho"], accion["mem_mb"]), ("2 ayudantes de Codex", True, 0))
+        self.assertFalse(any(ruta.exists() for ruta in rutas))
+
+    def test_si_muere_justo_antes_de_la_senal_se_cuenta_y_el_lote_sigue(self):
+        rutas = self.lote(40, 50)
+        self.sis.cerrar_codex = v.Sistema().cerrar_codex
+        def enviar(pid, senal):
+            self.sis._procesos.pop(pid)
+            if pid == 40:
+                raise ProcessLookupError
+        with patch.object(v.os, "kill", side_effect=enviar):
+            accion, = self.ciclo()
+        self.assertEqual((accion["nombre"], accion["hecho"]), ("2 ayudantes de Codex", True))
+        self.assertFalse(self.sis._procesos)
+        self.assertFalse(any(ruta.exists() for ruta in rutas))
+
+    def test_si_falla_el_segundo_solo_retira_la_del_primero(self):
+        primero, segundo = self.lote(40, 50)
+        cerrar = self.sis.cerrar_codex
+        def enviar(pid):
+            self.assertTrue(primero.exists())
+            if pid == 50:
+                raise RuntimeError("fallo durante el lote")
+            return cerrar(pid)
+        with patch.object(self.sis, "cerrar_codex", side_effect=enviar), self.assertRaises(RuntimeError):
+            self.ciclo()
+        self.assertFalse(primero.exists())
+        self.assertTrue(segundo.is_file())
+
+    def test_retira_antes_de_esperar_aunque_tarde_20_segundos_en_salir(self):
+        ruta, = self.lote(40)
+        self.sis.cierre_funciona = False
+        esperar = v.esperar_ayudantes
+        def comprobar(sis, pendientes):
+            self.assertFalse(ruta.exists())
+            return esperar(sis, pendientes)
+        with patch.object(v, "esperar_ayudantes", side_effect=comprobar) as espera, \
+                patch.object(v.time, "monotonic", return_value=0) as reloj:
+            def dormir(segundos):
+                reloj.return_value += segundos
+                if reloj.return_value >= 20:
+                    self.sis._procesos.pop(40)
+            self.sis.dormir = dormir
+            accion, = self.ciclo()
+            espera.assert_called_once()
+            self.assertEqual(reloj.return_value, 15)
+            self.assertFalse(accion["hecho"])
+            self.sis.dormir(5)
+        self.assertFalse(self.sis._procesos)
+        self.assertFalse(ruta.exists())
+
+    def test_roto_lista_campos_invalidos_archivo_ausente_y_sin_permiso(self):
+        (self.estado / "ausente").mkdir(parents=True)
+        roto = self.anotar(self.estado, "roto")
+        roto.write_text("{")
+        lista = self.anotar(self.estado, "lista")
+        lista.write_text("[]")
+        sin_permiso = self.anotar(self.estado, "sin permiso")
+        sin_borrado = self.anotar(self.temporal, "no se borra")
+        intactas = [roto, lista, sin_permiso, sin_borrado, self.anotar(self.estado, "mal", endpoint=[])]
+        legible = self.anotar(self.temporal, "legible")
+        leer, quitar = Path.read_text, Path.unlink
+        def lectura(ruta, **opciones):
+            if ruta == sin_permiso:
+                raise PermissionError
+            return leer(ruta, **opciones)
+        def borrado(ruta):
+            if ruta == sin_borrado:
+                raise PermissionError
+            quitar(ruta)
+        with patch.object(Path, "read_text", lectura), patch.object(Path, "unlink", borrado):
+            self.borrar()
+        self.assertFalse(legible.exists())
+        for ruta in intactas:
+            self.assertTrue(ruta.exists())
+
+    def test_no_sigue_enlaces_a_otras_carpetas_ni_archivos(self):
+        fuera = self.anotar(self.raiz, "fuera")
+        self.estado.mkdir(parents=True)
+        enlace = self.estado / "enlace"
+        enlace.symlink_to(fuera.parent)
+        archivo = self.estado / "otra/broker.json"
+        archivo.parent.mkdir()
+        archivo.symlink_to(fuera)
+        self.borrar()
+        self.assertTrue(fuera.is_file())
+        self.assertTrue(archivo.is_symlink())
+
+    def test_si_el_complemento_ya_reemplazo_el_archivo_se_conserva_el_nuevo(self):
+        ruta = self.anotar(self.estado, "a")
+        leer = v.cargar_json
+        def reemplazar(ruta, defecto):
+            anterior = leer(ruta, defecto)
+            v.guardar_json(ruta, dict(self.anotacion, pid=60))
+            return anterior
+        with patch.object(v, "cargar_json", side_effect=reemplazar):
+            self.borrar()
+        self.assertEqual(leer(ruta, {}).get("pid"), 60)
+
 
 class UsoDelEmulador(unittest.TestCase):
     def setUp(self):
@@ -1208,8 +2040,8 @@ class ReglaSimulador(unittest.TestCase):
         self.assertEqual((estado["sim_ultimo_uso"], estado["sim_ultima_prueba"]), ({}, {}))  # ya apagado
 
     def test_ps_ligero(self):
-        texto = ("  100     1    01:30:00   0,4  20480 launchd_sim /x/Devices/%s/data/var/run/launchd_bootstrap.plist\n" % UDID
-                 + "  101   100       12:00  12.5 102400 /x/Finanzas.app/Finanzas -arg\n")
+        texto = ("  100     1    01:30:00   0,4  20480 0:01.90 launchd_sim /x/Devices/%s/data/var/run/launchd_bootstrap.plist\n" % UDID
+                 + "  101   100       12:00  12.5 102400 0:00.50 /x/Finanzas.app/Finanzas -arg\n")
         procesos = v.interpretar_ps_ligero(texto)
         self.assertEqual((procesos[100]["minutos"], procesos[100]["cpu"], procesos[100]["mem_mb"]), (90, 0.4, 20.0))
         self.assertEqual((procesos[101]["comando"], procesos[101]["cpu"]), ("/x/Finanzas.app/Finanzas -arg", 12.5))
@@ -2885,6 +3717,251 @@ class OrdenDelEmulador(unittest.TestCase):
         self.assertFalse(panel["emulador"])
         self.assertIn("desactivado", panel["ocupan"][0]["detalle"])
         self.assertEqual(self.orden("interruptor", "emulador", "si"), (0, "si"))
+
+
+class ContarAyudantesCodex(unittest.TestCase):
+    def test_fila_segun_el_estado_y_la_memoria(self):
+        procesos = tabla(broker())
+        ayudantes = v.ayudantes_codex(SistemaFalso([MEM_BIEN], procesos), procesos)
+        casos = [
+            ({"pausado_hasta": AHORA + 60}, cfg(), False, "Aligera está en pausa."),
+            ({}, cfg(_error_config="error", reglas={"codex": False}), False, "error en config.json"),
+            ({}, cfg(codex_sin_presion=False), False, "Solo se cierran con poca memoria o al liberar, tras 10 min"),
+            ({}, cfg(codex_sin_presion=False), True, "Aligera los cierra tras 10 min"),
+            ({}, cfg(), False, "Aligera los cierra tras 30 min"),
+        ]
+        for estado, ajustes, presion, detalle in casos:
+            with self.subTest(detalle=detalle):
+                fila = v.fila_de_codex(ayudantes, procesos, estado, ajustes, AHORA, presion)
+                self.assertEqual(fila["nota"], "1 sin medir")
+                self.assertIn(detalle, fila["detalle"])
+
+    def test_fila_visible_con_menos_de_100_mb_y_fuera_de_los_seis_mayores(self):
+        for mb, mayores in ((50, 0), (350, 8)):
+            with self.subTest(mb=mb, mayores=mayores):
+                otros = [proc(i, "/opt/programa%d" % i, 500) for i in range(10, 10 + mayores)]
+                procesos = tabla(broker(mem=mb), *otros)
+                sis = SistemaFalso([MEM_BIEN], procesos)
+                filas = v.lo_que_ocupa(procesos, [], {}, cfg(), AHORA, ayudantes=v.ayudantes_codex(sis, procesos))
+                self.assertEqual(len(filas), min(mayores, 6) + 1)
+                self.assertEqual((filas[-1]["nombre"], filas[-1]["mb"]), ("Ayudantes de Codex", mb))
+
+    def test_solo_las_partes_se_cuentan_aparte_tambien_con_la_regla_apagada(self):
+        for encendida in (True, False):
+            with self.subTest(encendida=encendida):
+                procesos = tabla(proc(10, "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT", 600, 0.1),
+                                 broker(mem=400), parte(41, 40, mem=500, cpu=8),
+                                 parte(42, 41, "/opt/node_repl", mem=700, cpu=6),
+                                 proc(43, "/opt/compilador", 800, 12, ppid=42))
+                sis = SistemaFalso([MEM_MAL], procesos, [app("ChatGPT", "com.openai.chat", 10)])
+                ajustes = cfg(reglas={"codex": encendida}, claude={"activo": False})
+                estado = {}
+                informe = v.ciclo(sis, ajustes, estado)
+                self.assertEqual(estado["uso"]["activo"], {"43": AHORA})
+                self.assertEqual([(c["pid"], c["memoria_mb"], c["cpu_pct"]) for c in informe["candidatos"]],
+                                 [(43, 800, 12), (10, 600, 0.1)])
+                filas = v.lo_que_ocupa(procesos, sis.apps(), estado, ajustes, AHORA,
+                                       ayudantes=v.ayudantes_codex(sis, procesos))
+                self.assertEqual([(f["nombre"], f["mb"]) for f in filas],
+                                 [("Ayudantes de Codex", 1600), ("compilador", 800), ("ChatGPT", 600)])
+
+    def test_las_pruebas_y_la_compilacion_siguen_protegiendo_al_simulador_y_a_gradle(self):
+        for trabajando in (True, False):
+            procesos = tabla(broker(), parte(41, 40), proc(50, GRADLE, 900), proc(51, LAUNCHD_SIM, 200))
+            if trabajando:
+                procesos[42] = proc(42, "xcodebuild test -destination id=" + UDID, ppid=41)
+                procesos[43] = proc(43, CLIENTE_GRADLE_9, ppid=41)
+            # Solo la tabla de procesos ve la compilación, no el sondeo previo.
+            sis = SistemaFalso([MEM_MAL], procesos, sims=[{"nombre": "iPhone", "udid": UDID}])
+            estado = {"sim_ultimo_uso": {UDID: AHORA - 3600}}
+            informe = v.ciclo(sis, cfg(claude={"activo": False}), estado)
+            self.assertCountEqual([a["tipo"] for a in informe["acciones"]],
+                                  [] if trabajando else ["apagar_simulador", "terminar_pid"])
+
+    def test_39_ayudantes_una_medicion_de_huella_una_linea_y_una_notificacion(self):
+        pids = range(40, 79)
+        procesos = tabla(*(broker(pid, mem=1) for pid in pids), *(parte(pid + 100, pid, mem=2) for pid in pids))
+        sis = SistemaFalso([MEM_BIEN], procesos)
+        sis.huellas = {pid: 10 if pid < 100 else 140 for pid in procesos}
+        estado = {}
+        v.ciclo(sis, cfg(), estado)
+        for i, ficha in enumerate(estado["ayudantes_codex"].values()):
+            ficha["sin_uso"] = (30 + abs(i - 12)) * 60
+        informe = v.ciclo(sis, cfg(), estado)
+        v.informar(sis, cfg(), informe, estado)
+        accion, = informe["acciones"]
+        self.assertEqual((accion["tipo"], accion["nombre"], accion["motivo"]),
+                         ("cerrar_codex", "39 ayudantes de Codex", "Nadie los usaba hace 30 min."))
+        self.assertEqual(len(sis.hizo("huellas_codex")), 1)
+        self.assertEqual(v.resumen_amigable(informe)["liberado_mb"], 5850)
+        nota, = sis.notas
+        (titulo, texto), = sis.avisos
+        self.assertIn("Cerré 39 ayudantes de Codex", nota)
+        self.assertIn(accion["motivo"], nota)
+        self.assertIn("5850 MB", titulo)
+        self.assertIn(accion["nombre"], texto)
+
+
+class OrdenesDeCodex(unittest.TestCase):
+    def setUp(self):
+        carpeta = tempfile.TemporaryDirectory()
+        self.addCleanup(carpeta.cleanup)
+        base = Path(carpeta.name)
+        self.sis = SistemaFalso([MEM_BIEN], tabla(broker(mem=20), parte(41, 40, mem=360)))
+        cambios = patch.multiple(v, Sistema=lambda: self.sis, RUTA_ESTADO=base / "estado.json",
+                                 RUTA_CONFIG=base / "config.json", RUTA_PAUSA=base / "pausa.json",
+                                 RUTA_LOG=base / "registro", RUTA_CLAVE=base / "clave", hay_credencial=lambda: False)
+        cambios.start()
+        self.addCleanup(cambios.stop)
+
+    def orden(self, *args):
+        salida = StringIO()
+        with redirect_stdout(salida):
+            codigo = v.principal(["vigilante.py", *args])
+        self.assertEqual(codigo, 0, salida.getvalue())
+        return salida.getvalue().strip()
+
+    def sin_uso(self, minutos):
+        self.orden("tick")
+        estado = v.cargar_json(v.RUTA_ESTADO, {})
+        ficha, = estado["ayudantes_codex"].values()
+        ficha["sin_uso"] = minutos * 60
+        v.guardar_json(v.RUTA_ESTADO, estado)
+        return estado
+
+    def test_panel_e_interruptor(self):
+        self.sis._procesos.update(tabla(*(broker(pid, mem=50) for pid in range(42, 46))))
+        self.sis.clientes_codex = {40: 1, 42: 2}
+        self.orden("tick")
+        self.assertEqual(self.orden("interruptor", "codex"), "si")
+        for encendida in (True, False):
+            panel = json.loads(self.orden("panel"))
+            self.assertIs(panel["codex"], encendida)
+            fila, = panel["ocupan"]
+            self.assertEqual((fila["nombre"], fila["mb"], fila["nota"]),
+                             ("Ayudantes de Codex", 580, "2 trabajando · 3 sin uso"))
+            self.assertIn("30 min" if encendida else "desactivado", fila["detalle"])
+            valor = "no" if encendida else "si"
+            self.assertEqual(self.orden("interruptor", "codex", valor), valor)
+            self.assertIs(v.cargar_json(v.RUTA_CONFIG, {})["reglas"]["codex"], not encendida)
+        self.assertEqual(len(self.sis.hizo("sockets_codex")), 1)
+
+    def test_panel_con_poca_memoria(self):
+        self.sis.memorias = [MEM_MAL]
+        panel = json.loads(self.orden("panel"))
+        self.assertTrue(panel["presion"])
+        fila, = panel["ocupan"]
+        self.assertEqual((fila["nombre"], fila["nota"]), ("Ayudantes de Codex", "1 sin medir"))
+        self.assertIn("tras 10 min sin uso", fila["detalle"])
+
+    def test_liberar_en_pausa_avisa_solo_si_hay_ayudantes_para_cerrar(self):
+        def liberar():
+            return [linea["texto"] for linea in json.loads(self.orden("liberar"))["lineas"]]
+
+        nota = "Durante la pausa no cierro ayudantes de Codex. Reanuda Aligera para cerrarlos."
+        estado = self.sin_uso(10)
+        v.guardar_json(v.RUTA_PAUSA, {"hasta": AHORA + 60})
+        for encendida, limite, avisa in ((True, 10, True), (True, 11, False), (False, 10, False)):
+            with self.subTest(encendida=encendida, limite=limite):
+                v.guardar_json(v.RUTA_CONFIG, {"reglas": {"codex": encendida}, "codex_min_minutos": limite,
+                                              "codex_sin_presion": False})
+                textos = liberar()
+                self.assertEqual(nota in textos, avisa)
+                self.assertEqual("No encontré nada seguro" in " ".join(textos), not avisa)
+        v.guardar_json(v.RUTA_CONFIG, {})
+        ficha, = estado["ayudantes_codex"].values()
+        for uso, reintento in ((None, 0), (False, AHORA + 60), (False, AHORA)):
+            ficha["muestra"]["en_uso"] = uso
+            ficha["reintentar_desde"] = reintento
+            v.guardar_json(v.RUTA_ESTADO, estado)
+            self.assertEqual(nota in liberar(), uso is False and reintento <= AHORA)
+        self.sis._procesos[50] = proc(50, QEMU_ANDROID + " @Pixel -port 5556")
+        textos = liberar()
+        self.assertIn("Durante la pausa no cierro emuladores", textos[0])
+        self.assertIn(nota, textos)
+        self.sis._procesos.clear()
+        self.assertNotIn(nota, liberar())
+        self.assertFalse(self.sis.hizo("cerrar_codex"))
+        self.assertFalse(self.sis.hizo("huellas_codex"))
+
+    def test_con_el_interruptor_apagado_mide_sin_cerrar(self):
+        self.sin_uso(30)
+        self.orden("interruptor", "codex", "no")
+        with patch.object(self.sis, "ahora", return_value=AHORA + 60):
+            self.orden("tick")
+            self.orden("liberar")
+        self.assertFalse(self.sis.hizo("cerrar_codex"))
+        ficha, = v.cargar_json(v.RUTA_ESTADO, {})["ayudantes_codex"].values()
+        self.assertEqual(ficha["sin_uso"], 1860)
+
+    def test_estado_y_simulacros_predicen_sin_medir_ni_guardar(self):
+        self.sin_uso(30)
+        antes = v.RUTA_ESTADO.read_bytes()
+        self.sis.llamadas.clear()
+        for args in (("estado",), ("tick", "--simular"), ("liberar", "--simular")):
+            self.assertIn("Cerraría un ayudante de Codex", self.orden(*args))
+            self.assertEqual(v.RUTA_ESTADO.read_bytes(), antes)
+        self.assertFalse(self.sis.hizo("sockets_codex"))
+        self.assertFalse(self.sis.hizo("cerrar_codex"))
+
+    def test_liberar_cierra_a_los_diez_minutos_y_retira_la_ficha(self):
+        self.sin_uso(10)
+        v.guardar_json(v.RUTA_PAUSA, {"hasta": AHORA - 1})
+        self.assertNotIn("Cerraría", self.orden("estado"))
+        resultado = json.loads(self.orden("liberar"))
+        self.assertIn("Cerré un ayudante de Codex", resultado["lineas"][0]["texto"])
+        self.assertFalse(any("Durante la pausa" in linea["texto"] for linea in resultado["lineas"]))
+        self.assertEqual(resultado["liberado_mb"], 380)
+        self.assertEqual(self.sis.hizo("cerrar_codex"), [("cerrar_codex", 40)])
+        self.assertFalse(v.cargar_json(v.RUTA_ESTADO, {}).get("ayudantes_codex"))
+
+    def test_liberar_guarda_el_uso_que_hubo_desde_la_ultima_revision(self):
+        self.sis._procesos[41]["segundos_cpu"] = 100
+        self.sin_uso(10)
+        self.sis._procesos[41]["segundos_cpu"] = 100.9
+        with patch.object(self.sis, "ahora", return_value=AHORA + 40):
+            self.orden("liberar")
+        self.assertFalse(self.sis.hizo("cerrar_codex"))
+        ficha, = v.cargar_json(v.RUTA_ESTADO, {})["ayudantes_codex"].values()
+        self.assertEqual(ficha["sin_uso"], 0)
+        self.assertEqual(ficha["muestra"], {"cuando": AHORA + 40, "en_uso": False, "cpu": {"40": None, "41": 100.9}})
+
+    def test_dos_revisiones_conservan_el_uso_mas_reciente_y_la_espera_del_cierre_fallido(self):
+        self.sis._procesos[40]["segundos_cpu"] = 10
+        self.sis._procesos[41]["segundos_cpu"] = 20
+        inicial = self.sin_uso(30)
+        self.sis.cierre_funciona = False
+        ciclo = v.ciclo
+
+        def con_otra_revision(*args, **opciones):
+            informe = ciclo(*args, **opciones)
+            # La segunda ve un cliente nuevo y termina antes de que la primera guarde el reintento.
+            self.sis.clientes_codex[40] = 1
+            with patch.object(v, "ciclo", ciclo), patch.object(self.sis, "ahora", return_value=AHORA + 1):
+                self.orden(segunda)
+            return informe
+
+        for primera, segunda in (("tick", "liberar"), ("liberar", "tick")):
+            with self.subTest(primera=primera), patch.object(v, "ciclo", side_effect=con_otra_revision):
+                self.sis.clientes_codex.clear()
+                v.guardar_json(v.RUTA_ESTADO, inicial)
+                self.orden(primera)
+                ficha, = v.cargar_json(v.RUTA_ESTADO, {})["ayudantes_codex"].values()
+                self.assertEqual(ficha["reintentar_desde"], AHORA + 1800)
+                self.assertEqual(ficha["sin_uso"], 0)
+                self.assertEqual(ficha["muestra"], {"cuando": AHORA + 1, "en_uso": True, "cpu": {"40": 10, "41": 20}})
+
+    def test_con_config_danada_se_apaga_y_al_repararla_empieza_de_cero(self):
+        self.sin_uso(30)
+        v.RUTA_CONFIG.write_text("{")
+        self.orden("tick")
+        self.assertIs(json.loads(self.orden("panel"))["codex"], False)
+        self.assertFalse(v.cargar_config()["codex_sin_presion"])
+        v.RUTA_CONFIG.write_text("{}")
+        self.orden("tick")
+        self.assertFalse(self.sis.hizo("cerrar_codex"))
+        ficha, = v.cargar_json(v.RUTA_ESTADO, {})["ayudantes_codex"].values()
+        self.assertEqual(ficha["sin_uso"], 0)
 
 
 class OrdenDiscoDelMotor(unittest.TestCase):

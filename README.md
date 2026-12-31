@@ -10,11 +10,11 @@ Un vigilante para macOS que libera memoria de lo que ya no se usa. Decide con re
 
 macOS ejecuta `vigilante.py tick` cada minuto, con el panel abierto o cerrado.
 
-1. **Sin presión de memoria** anota qué app está al frente, para saber cuánto lleva cada una sin usarse, y cuándo se usó cada simulador de iOS. **Apaga los simuladores que llevan 30 minutos sin uso**: sin pruebas, casi sin actividad y sin mirarlos en el Simulador. Los emuladores de Android se cierran tras **60 minutos observados sin uso**. Ambas reglas se pueden apagar en «Más detalle → Automático».
+1. **Sin presión de memoria** anota qué app está al frente, para saber cuánto lleva cada una sin usarse, y cuándo se usó cada simulador de iOS. **Apaga los simuladores que llevan 30 minutos sin uso**, sin pruebas, casi sin actividad y sin mirarlos en el Simulador. Cierra los emuladores de Android tras **60 minutos observados sin uso** y los ayudantes de Codex tras **30 minutos**. Estas reglas se pueden apagar en «Más detalle → Automático».
 2. **Con presión, reglas fijas:**
    - detiene los ayudantes de Gradle y Kotlin sin compilación reciente;
    - apaga los simuladores de iOS sin pruebas recientes y casi sin actividad;
-   - cierra cada emulador de Android que lleve **30 minutos observados sin uso**. «Liberar ahora» usa también este límite, salvo durante una pausa.
+   - cierra los emuladores de Android tras **30 minutos observados sin uso** y los ayudantes de Codex tras **10 minutos**. «Liberar ahora» usa también estos límites, salvo durante una pausa.
 3. **Si sigue la presión, las reglas de apps:** cierra la app más grande que llevas una hora en la Mac sin abrir y avisa de lo que no debe cerrar sola (ver «Apps y procesos de fondo»).
 
 Aparte de la memoria, **limpia el disco de los simuladores apagados**. El sistema de cada simulador de iOS acumula fondos de pantalla (`PRBPosterExtensionDataStore`) y registros (`diagnostics`) que pueden sumar decenas de GB, y que él mismo vuelve a crear al encender. Cada 6 horas Aligera mide esas dos carpetas en los simuladores que llevan 30 minutos o más apagados y las borra donde pasan de 1 GB. Las apps instaladas y sus datos quedan igual. Se puede apagar en «Más detalle → Automático».
@@ -33,6 +33,16 @@ Si Android dejó de responder, ni su ventana ni las órdenes atascadas ni la CPU
 El panel indica «no responde» cuando ADB informa que el dispositivo está desconectado (`device offline`) o se agota el plazo de cinco segundos con la conexión ya establecida. Si el servidor desconoce el dispositivo o pide autorización, el estado de Android queda sin determinar. Los simulacros de «Ver antes», `estado` y `revisar` consultan la última muestra guardada. Puedes repetirlos mientras esperas memoria sin generar actividad dentro de Android.
 
 En «Automático», «Cerrar emuladores de Android sin uso» controla la regla. En `config.json`, `reglas.emulador` activa el seguimiento y el cierre, y `emulador_sin_presion` permite cerrar también cuando sobra memoria. El umbral de CPU se ajusta con `emulador_max_cpu` (40 % de un núcleo) y el límite de las señales débiles con `emulador_horas_sin_toques` (3 horas). Los tiempos de cierre se ajustan con `emulador_min_minutos` (30) y `emulador_minutos_sin_uso` (60). Antes de cerrar, Aligera comprueba de nuevo el uso y la identidad. Primero pide al emulador que salga y espera hasta 30 segundos para que pueda guardar su instantánea. Si sigue vivo, envía SIGTERM y espera 10 segundos. Por último envía SIGKILL y espera 5 segundos. Si sobrevive, Aligera deja el motivo en el registro y espera 30 minutos antes de volver a intentarlo.
+
+### Ayudantes de Codex
+
+El complemento de Codex para Claude Code deja un ayudante abierto por cada carpeta donde trabaja. El panel muestra la memoria de estos ayudantes aparte de la de ChatGPT. Si vuelves a necesitar uno, el complemento lo abre solo. Las conversaciones siguen en disco.
+
+Aligera los cierra tras **30 minutos observados sin uso**, o **10** con poca memoria o con «Liberar ahora». En pausa sigue observando sin cerrar. Los intervalos de más de cinco minutos no suman tiempo sin uso.
+
+Un ayudante sigue abierto si tiene un cliente conectado, aún depende de la tarea que lo abrió, supera el 5 % de CPU en conjunto o tiene trabajo en marcha, **incluido un servidor MCP propio**. La CPU acumulada revela tareas entre revisiones. Antes de cerrar, Aligera vuelve a comprobar la identidad y el uso. Si no puede verificar las conexiones, lo deja abierto.
+
+«Automático → Cerrar ayudantes de Codex sin uso» controla `reglas.codex` en `config.json`. Este ajuste y `codex_sin_presion` vienen activados. Con el segundo en `false`, solo se cierran con poca memoria o con «Liberar ahora». Ajusta los plazos con `codex_minutos_sin_uso` (30) y `codex_min_minutos` (10), y el porcentaje de CPU con `codex_max_cpu` (5.0).
 
 ### Medidores
 
@@ -109,7 +119,7 @@ Mandan sobre todas las reglas:
 - Si `config.json` tiene un error, el panel te avisa. Aligera conserva el archivo sin sobrescribirlo y suspende todas las acciones automáticas hasta que lo arregles.
 - Nunca toca las apps de `nunca_tocar` (Claude, Finder, Terminal, Energiza, Monitor de Actividad, Ajustes del Sistema).
 - Solo cierra apps con ventana que llevan 30 minutos o más sin usarse, y con el cierre normal de macOS: una app con cambios sin guardar pregunta antes.
-- Solo avisa, y nunca cierra, Xcode, Android Studio, el Simulador, lo que añadas a `solo_avisar` y los procesos de fondo. El emulador de Android tiene su propia regla.
+- Solo avisa, y nunca cierra, Xcode, Android Studio, el Simulador, lo que añadas a `solo_avisar` y los procesos de fondo. Los emuladores de Android y los ayudantes de Codex tienen sus propias reglas.
 - No toca un simulador mientras tenga pruebas, ni justo después; si unas pruebas no dicen en qué simulador corren, no toca ninguno. Tampoco detiene los ayudantes de Gradle durante una compilación ni justo después.
 - La limpieza de disco solo entra en simuladores apagados, nunca en uno encendido ni en uno que Xcode esté por encender, y vuelve a comprobarlo justo antes de borrar. Solo borra esas dos carpetas: no sigue enlaces ni sale de la carpeta del simulador.
 - El análisis del disco no borra nada. Si el análisis cambió desde que lo viste, Aligera cancela el borrado. También vuelve a comprobar cada cosa justo antes de borrarla. Si ha cambiado, la deja donde está.
@@ -161,7 +171,7 @@ Para armar el .dmg: `icono/hacer-dmg.sh` (deja `dist/Aligera-<versión>.dmg`). L
 
 ## Usar
 
-Desde Aligera: «Liberar ahora», «Ver antes» (simulacro), «Pausar», la tarjeta «Disco» («Analizar», «Limpiar lo seguro» y un botón por cada recomendación), su ventana «Disco» (listas, borrado con confirmación, historial y ajustes) y los interruptores de «Automático» (cerrar apps que no usas, cerrar emuladores de Android sin uso, apagar simuladores de iOS sin uso y limpiar su disco).
+Desde Aligera puedes usar «Liberar ahora», «Ver antes» (simulacro), «Pausar», la tarjeta «Disco» («Analizar», «Limpiar lo seguro» y un botón por cada recomendación), su ventana «Disco» (listas, borrado con confirmación, historial y ajustes) y los interruptores de «Automático» (cerrar apps, emuladores de Android y ayudantes de Codex sin uso, apagar simuladores de iOS sin uso y limpiar su disco).
 
 Desde la terminal:
 
@@ -183,7 +193,7 @@ Desde la terminal:
 | `vigilante-ram disco carpeta agregar\|quitar <carpeta>` | Agrega o quita una carpeta donde buscar proyectos |
 | `vigilante-ram pausar [min]` / `reanudar` | Pausa (120 minutos si no se dice) |
 | `vigilante-ram registro [líneas]` | Lo último que hizo |
-| `vigilante-ram interruptor claude\|cierre\|avisos\|simuladores\|emulador\|disco [si\|no]` | Ver o cambiar: comparar las reglas con Claude, cerrar apps sin uso, notificaciones, apagar simuladores sin uso aunque sobre memoria, cerrar emuladores de Android sin uso, limpiar el disco de los simuladores apagados |
+| `vigilante-ram interruptor claude\|cierre\|avisos\|simuladores\|emulador\|codex\|disco [si\|no]` | Ver o cambiar la comparación con Claude, el cierre de apps sin uso, las notificaciones, el apagado de simuladores sin uso aunque sobre memoria, el cierre de emuladores de Android o ayudantes de Codex sin uso y la limpieza del disco de los simuladores apagados |
 | `vigilante-ram ajustes` | Abre `config.json` (umbrales, apps protegidas, modelo) |
 | `vigilante-ram iniciar` / `parar` | Enciende o apaga el servicio |
 | `vigilante-ram icono abrir\|quitar` | La app de la barra de menús |

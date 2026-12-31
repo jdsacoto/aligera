@@ -7,11 +7,11 @@ a claude», para que la Mac libere memoria sola cuando algo ya no se usa.
 Cómo trabaja, en cada revisión (macOS lo ejecuta cada minuto):
 
 1. Anota qué app está al frente, para saber cuánto lleva cada una sin usarse.
-2. Mide la presión de memoria y comprueba el uso de simuladores y emuladores.
+2. Mide la presión de memoria y comprueba el uso de simuladores, emuladores y ayudantes de Codex.
 3. Con presión, aplica las REGLAS seguras, sin consultar a nadie:
      - ayudantes de Gradle y Kotlin sin compilación en curso;
      - simuladores de iOS sin pruebas corriendo y sin uso reciente;
-     - emuladores de Android sin uso observado (también sin presión, tras más tiempo).
+     - emuladores de Android y ayudantes de Codex sin uso (también sin presión, tras más tiempo).
 4. Si sigue la presión, las reglas de reglas.py deciden para cada app y proceso
    grande: cerrar, avisar o dejar. Todo se decide en esta Mac, sin clave ni internet.
 5. Las PROTECCIONES de este archivo mandan sobre esas reglas: nunca toca lo de
@@ -20,6 +20,15 @@ Cómo trabaja, en cada revisión (macOS lo ejecuta cada minuto):
 6. Lo decidido y lo que pasó después queda en el diario (aprendizaje.jsonl). Solo en la
    Mac de quien mejora Aligera, con su clave, se le pregunta además a CLAUDE (API) qué haría
    en los casos dudosos. Su respuesta se anota para comparar: no cierra ni avisa nada.
+
+Ayudantes de Codex
+
+Claude Code deja uno por carpeta. Se cierran tras 30 minutos sin uso, o 10 con
+poca memoria o al pedir «Liberar ahora». Los protegen una conexión, la tarea que
+los abrió, otro trabajo (incluso un servidor MCP propio), más del 5 % de CPU o
+actividad entre revisiones. Se abren solos si hacen falta. En config.json se ajustan
+con reglas.codex, codex_sin_presion, codex_minutos_sin_uso, codex_min_minutos
+y codex_max_cpu.
 
 Aparte de la memoria, cada pocas horas limpia el DISCO de los simuladores
 apagados: borra los fondos de pantalla y los registros que el sistema del
@@ -31,12 +40,14 @@ Ajustes: config.json, en la misma carpeta que este archivo. Comando: vigilante-r
 
 import ctypes
 import json
+import math
 import os
 import plistlib
 import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -70,13 +81,18 @@ CONFIG_BASE = {
     "umbral_libre_con_swap_pct": 25,
     # Con presión sostenida, la revisión completa se repite como mucho cada tanto.
     "minutos_entre_revisiones": 3,
-    "reglas": {"gradle": True, "simulador": True, "emulador": True, "apps": True, "disco_simuladores": True},
+    "reglas": {"gradle": True, "simulador": True, "emulador": True, "codex": True,
+               "apps": True, "disco_simuladores": True},
     "apps": reglas.AJUSTES,
     "emulador_min_minutos": 30,
     "emulador_sin_presion": True,
     "emulador_minutos_sin_uso": 60,
     "emulador_max_cpu": 40,
     "emulador_horas_sin_toques": 3,
+    "codex_min_minutos": 10,
+    "codex_sin_presion": True,
+    "codex_minutos_sin_uso": 30,
+    "codex_max_cpu": 5.0,
     "gradle_min_minutos": 10,
     "gradle_max_cpu": 2.0,
     # Con poca memoria, un simulador se apaga tras estos minutos sin uso.
@@ -263,6 +279,14 @@ def leer_ajustes_propios(ruta):
     for seccion in ("apps", "claude", "reglas"):
         if not isinstance(datos.get(seccion, {}), dict):
             raise ValueError("los ajustes de «%s» deben estar dentro de llaves" % seccion)
+    if not isinstance(datos.get("reglas", {}).get("codex", True), bool):
+        raise ValueError("«codex», en «reglas», debe ser true o false")
+    if not isinstance(datos.get("codex_sin_presion", True), bool):
+        raise ValueError("«codex_sin_presion» debe ser true o false")
+    for clave in ("codex_min_minutos", "codex_minutos_sin_uso", "codex_max_cpu"):
+        valor = datos.get(clave, 0)
+        if type(valor) not in (int, float) or valor < 0 or (isinstance(valor, float) and not math.isfinite(valor)):
+            raise ValueError("«%s» debe ser un número sin comillas, de cero en adelante" % clave)
     for clave, valor in datos.get("apps", {}).items():
         if clave == "cerrar":
             if not isinstance(valor, bool):
@@ -283,6 +307,7 @@ def cargar_config(ruta=None):
             "reglas": dict.fromkeys(CONFIG_BASE["reglas"], False),
             "simulador_sin_presion": False,
             "emulador_sin_presion": False,
+            "codex_sin_presion": False,
         })
     propio.pop("_error_config", None)  # la marca describe la lectura actual
     cfg = mezclar(CONFIG_BASE, propio)
@@ -362,16 +387,23 @@ def interpretar_ps(texto):
     return procesos
 
 
+def segundos_de_cpu(tiempo):
+    m = re.fullmatch(r"(?:(\d+)-)?(?:(\d+):)?(\d+):([0-5]\d(?:[.,]\d+)?)", tiempo)
+    if m:
+        return ((int(m[1] or 0) * 24 + int(m[2] or 0)) * 3600
+                + int(m[3]) * 60 + float(m[4].replace(",", ".")))
+
+
 def interpretar_ps_ligero(texto):
-    """Salida de `ps -axo pid=,ppid=,etime=,pcpu=,rss=,command=`: una sola pasada, barata.
+    """Salida de `ps -axo pid=,ppid=,etime=,pcpu=,rss=,time=,command=`: una sola pasada, barata.
 
     La CPU es la media reciente que da ps y la memoria, la residente: bastan para saber
     si un simulador está haciendo algo, cada minuto, sin pagar las dos muestras de top.
     """
     procesos = {}
     for linea in texto.splitlines():
-        partes = linea.split(None, 5)
-        if len(partes) < 6 or not partes[0].isdigit():
+        partes = linea.split(None, 6)
+        if len(partes) < 7 or not partes[0].isdigit():
             continue
         try:
             minutos = etime_a_minutos(partes[2])
@@ -380,7 +412,7 @@ def interpretar_ps_ligero(texto):
             continue
         procesos[int(partes[0])] = {
             "pid": int(partes[0]), "ppid": int(partes[1]), "minutos": minutos,
-            "comando": partes[5], "mem_mb": rss / 1024, "cpu": cpu,
+            "comando": partes[6], "mem_mb": rss / 1024, "cpu": cpu, "segundos_cpu": segundos_de_cpu(partes[5]),
         }
     return procesos
 
@@ -535,6 +567,129 @@ def emuladores_android(sis, procesos):
                            "id": "%d-%s" % (pid, inicio), "nombre": nombre.group(1) if nombre else "",
                            "puerto": sis.puerto_emulador(pid, p["comando"]), "mem_mb": p["mem_mb"]})
     return emuladores
+
+
+def info_de_codex(pid):
+    info = info_bsd_del_pid(pid)
+    if info is not None and info.pbi_status != SZOMB and info.pbi_uid == os.getuid():
+        return info
+
+
+def ruta_para_codex(sis, pid, datos=None):
+    ruta = sis.ruta_de_proceso(pid)
+    if ruta:
+        return ruta
+    # Al actualizar ChatGPT desaparece el ejecutable. KERN_PROCARGS2 conserva su ruta antes de argv.
+    info = info_de_codex(pid)
+    if info is None or not info.pbi_name:
+        return ""
+    if datos is None:
+        datos = datos_de_argumentos_del_pid(pid)
+    inicio = ctypes.sizeof(ctypes.c_int)
+    fin = datos.find(b"\0", inicio)
+    if fin < 0 or int.from_bytes(datos[:inicio], sys.byteorder, signed=True) < 1:
+        return ""
+    ruta = os.fsdecode(datos[inicio:fin])
+    if os.path.isabs(ruta) and os.path.basename(ruta) == os.fsdecode(info.pbi_name):
+        return ruta
+    return ""
+
+
+def ayudante_codex(sis, procesos, pid):
+    identidad = sis.identidad_ayudante_codex(pid)
+    if not identidad:
+        return
+    inicio, ejecutable, socket = identidad
+    partes, trabajo = {pid}, set()
+    # descendientes visita al padre antes que a sus hijos. Un codex abierto por una
+    # consola ya es trabajo de la persona, aunque se llame igual que el del complemento.
+    for hijo in descendientes(procesos, pid):
+        ruta = ruta_para_codex(sis, hijo)
+        if (procesos[hijo]["ppid"] in partes and os.path.isabs(ruta)
+                and os.path.basename(ruta) in ("codex", "codex-code-mode-host", "node_repl")):
+            partes.add(hijo)
+        else:
+            trabajo.add(hijo)
+    return {"pid": pid, "id": "%d-%s" % (pid, inicio), "inicio": inicio, "ejecutable": ejecutable,
+            "socket": socket, "ppid": procesos[pid]["ppid"], "partes": partes, "trabajo": trabajo}
+
+
+def ayudantes_codex(sis, procesos):
+    ayudantes = []
+    for pid, p in procesos.items():
+        if "app-server-broker.mjs" in p["comando"]:
+            ayudante = ayudante_codex(sis, procesos, pid)
+            if ayudante:
+                ayudantes.append(ayudante)
+    return ayudantes
+
+
+def sin_partes_codex(procesos, ayudantes):
+    if not ayudantes:
+        return procesos
+    partes = {pid for a in ayudantes for pid in a["partes"]}
+    return {pid: p for pid, p in procesos.items() if pid not in partes}
+
+
+def uso_de_codex(ayudante, procesos, sockets, cfg):
+    # La primera aparición es el propio oyente. Sin ella no sabemos si hay clientes.
+    conexiones = sockets.get(ayudante["pid"], []).count(ayudante["socket"])
+    cpu = cpu_del_arbol(procesos, ayudante["partes"])
+    if (conexiones > 1 or ayudante["ppid"] != 1 or ayudante["trabajo"]
+            or (cpu is not None and cpu > cfg["codex_max_cpu"])):
+        return True
+    if conexiones == 1 and cpu is not None:
+        return False
+    return None
+
+
+# Medido en reposo: 0,01–0,08 s de CPU por minuto, con picos de 0,18. Una tarea corta gastó 0,9 s.
+MARGEN_CPU_CODEX = 0.25
+CPU_CODEX_POR_MINUTO = 0.1
+
+
+def uso_entre_muestras_codex(anterior, cpu, intervalo):
+    if not anterior.get("cpu") or intervalo < 0:
+        return False
+    gasto = 0
+    for pid, segundos in cpu.items():
+        antes = anterior["cpu"].get(pid, 0)
+        if segundos is not None and antes is not None:
+            gasto += segundos - antes if segundos >= antes else segundos
+    # Evita que el redondeo de las restas convierta el límite exacto en un exceso.
+    return round(gasto, 6) > MARGEN_CPU_CODEX + CPU_CODEX_POR_MINUTO * intervalo / 60
+
+
+def anotar_uso_codex(ficha, ahora, ayudante, procesos, sockets, cfg, revalidar=False):
+    anterior = ficha.get("muestra", {})
+    intervalo = ahora - anterior.get("cuando", ahora)
+    uso = uso_de_codex(ayudante, procesos, sockets, cfg)
+    cpu = {str(p): procesos[p].get("segundos_cpu") for p in ayudante["partes"]}
+    hubo_uso = uso_entre_muestras_codex(anterior, cpu, intervalo)
+    if revalidar and uso is False and not hubo_uso:
+        return False
+    ficha.setdefault("sin_uso", 0)
+    if uso or hubo_uso:
+        ficha["sin_uso"] = 0
+    elif uso is False and anterior.get("en_uso") is False and 0 <= intervalo <= reglas.PAUSA_MAXIMA:
+        ficha["sin_uso"] += intervalo
+    # Si la tarea ya acabó, el próximo intervalo puede contar entero.
+    ficha["muestra"] = {"cuando": ahora, "en_uso": uso, "cpu": cpu}
+    return True if hubo_uso else uso
+
+
+def registrar_uso_codex(sis, ayudantes, procesos, estado, cfg, ahora):
+    if not procesos:
+        return  # Si ps no respondió conservamos las fichas.
+    anteriores = estado.get("ayudantes_codex", {})
+    fichas = {}
+    if ayudantes:
+        sockets = sis.sockets_codex([a["pid"] for a in ayudantes])
+        for a in ayudantes:
+            ficha = anteriores.get(a["id"], {})
+            anotar_uso_codex(ficha, ahora, a, procesos, sockets, cfg)
+            fichas[a["id"]] = ficha
+    estado["ayudantes_codex"] = fichas
 
 
 def es_cliente_adb(p):
@@ -850,6 +1005,10 @@ def info_bsd_del_pid(pid):
     if leer and leer(pid, 3, 1, ctypes.byref(info), tamano) == tamano and info.pbi_pid == pid:
         return info
     return None
+
+
+def inicio_bsd(info):
+    return "%d-%d" % (info.pbi_start_tvsec, info.pbi_start_tvusec)
 
 
 def argumentos_del_proceso(datos, ejecutable, admitir_enlace=False):
@@ -1203,13 +1362,14 @@ def limpieza_de_disco(sis, cfg, estado, ahora, simular, ya, con_pruebas, sin_des
 # ------------------------------------------------------- candidatos y Claude
 
 def armar_candidatos(procesos, apps, estado, cfg, ahora, ya_atendidos=(), emuladores=(), despiertos=None,
-                     categoria_de=lambda ruta: None, a_la_vista=None):
+                     categoria_de=lambda ruta: None, a_la_vista=None, ayudantes=()):
     """Apps y procesos grandes que no están protegidos ni al frente.
 
     `ya_atendidos`: pids de los que ya se ocuparon las reglas.
     `despiertos`: pids que no dejan dormir la Mac; None si no se pudo saber.
     `a_la_vista`: pids con una ventana que se ve en alguna pantalla; None si no se pudo saber.
     """
+    procesos = sin_partes_codex(procesos, ayudantes)
     ccfg = cfg["claude"]
     nunca = set(cfg["nunca_tocar"])
     ultimo_frente = estado.get("ultimo_frente", {})
@@ -1567,7 +1727,42 @@ class Sistema:
         info = info_bsd_del_pid(pid)
         if info is None or info.pbi_status == SZOMB:
             return None
-        return "%d-%d" % (info.pbi_start_tvsec, info.pbi_start_tvusec), ruta
+        return inicio_bsd(info), ruta
+
+    def identidad_ayudante_codex(self, pid):
+        if pid <= 1:
+            return None
+        datos = datos_de_argumentos_del_pid(pid)
+        ruta = ruta_para_codex(self, pid, datos)
+        if not os.path.isabs(ruta) or os.path.basename(ruta) != "node":
+            return None
+        args = list(argumentos_del_proceso(datos, ruta, admitir_enlace=True))
+        if (len(args) < 4 or len(args) + 1 != int.from_bytes(datos[:4], sys.byteorder)
+                or not os.path.isabs(args[0]) or not args[0].endswith("/scripts/app-server-broker.mjs")
+                or args[1] != "serve" or args.count("--endpoint") != 1):
+            return None
+        i = args.index("--endpoint") + 1
+        if i >= len(args) or not args[i].startswith("unix:/"):
+            return None
+        info = info_de_codex(pid)
+        if info is None:
+            return None
+        return inicio_bsd(info), ruta, args[i].removeprefix("unix:")
+
+    def sockets_codex(self, pids):
+        salida = self.correr(["/usr/sbin/lsof", "-nP", "-U", "-a", "-p", ",".join(map(str, pids)), "-Fpn"],
+                             exigir_exito=True)
+        sockets, pid = {}, None
+        for linea in salida.splitlines():
+            if linea.startswith("p"):
+                pid = int(linea[1:]) if linea[1:].isdigit() else None
+            elif pid is not None and linea.startswith("n/"):
+                sockets.setdefault(pid, []).append(linea[1:])
+        return sockets
+
+    def huellas_codex(self):
+        medidas = interpretar_top(self.correr(["/usr/bin/top", "-l", "1", "-stats", "pid,mem,cpu"]))
+        return {pid: mb for pid, (mb, cpu) in medidas.items()}
 
     def puerto_emulador(self, pid, comando):
         puerto = puerto_de_opciones(comando)
@@ -1582,10 +1777,7 @@ class Sistema:
 
     def segundos_cpu_emulador(self, pid):
         tiempo = self.correr(["/bin/ps", "-p", str(pid), "-o", "time="]).strip()
-        m = re.fullmatch(r"(?:(\d+)-)?(?:(\d+):)?(\d+):([0-5]\d(?:[.,]\d+)?)", tiempo)
-        if m:
-            return ((int(m[1] or 0) * 24 + int(m[2] or 0)) * 3600
-                    + int(m[3]) * 60 + float(m[4].replace(",", ".")))
+        return segundos_de_cpu(tiempo)
 
     def huella_mb(self, pid):
         """Lo que pide de verdad, con lo comprimido, como en el panel. ps solo da lo que está en RAM."""
@@ -1600,8 +1792,8 @@ class Sistema:
         return leer_sondeo_adb(puerto)
 
     def procesos_ligeros(self):
-        """Una sola pasada de ps (CPU media y memoria residente). Para cada minuto."""
-        return interpretar_ps_ligero(self.correr(["/bin/ps", "-axo", "pid=,ppid=,etime=,pcpu=,rss=,command="]))
+        """Una sola pasada de ps (CPU media y acumulada y memoria residente). Para cada minuto."""
+        return interpretar_ps_ligero(self.correr(["/bin/ps", "-axo", "pid=,ppid=,etime=,pcpu=,rss=,time=,command="]))
 
     def apps(self):
         return interpretar_lsappinfo(self.correr(["/usr/bin/lsappinfo", "list"]))
@@ -1675,6 +1867,59 @@ class Sistema:
             return True
         except OSError:
             return False
+
+    def inicio_de_parte(self, pid):
+        info = info_bsd_del_pid(pid)
+        if info is not None and info.pbi_status != SZOMB:
+            return inicio_bsd(info)
+
+    def cerrar_codex(self, pid):
+        # El propio ayudante apaga sus partes y retira el socket al recibir SIGTERM.
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass  # También hay que retirar la anotación si acaba de salir.
+        except OSError:
+            return False
+        return True
+
+    def anotaciones_codex(self):
+        def subcarpetas(raiz):
+            try:
+                if not raiz.is_symlink():
+                    with os.scandir(raiz) as entradas:
+                        for entrada in entradas:
+                            if entrada.is_dir(follow_symlinks=False):
+                                yield Path(entrada.path)
+            except OSError:
+                return
+
+        datos = Path.home() / ".claude/plugins/data"
+        carpetas = [p / "state" for p in subcarpetas(datos)]
+        if os.environ.get("TMPDIR"):
+            carpetas.append(Path(os.environ["TMPDIR"]) / "codex-companion")
+        for carpeta in carpetas:
+            for proyecto in subcarpetas(carpeta):
+                yield proyecto / "broker.json"
+
+    def borrar_anotaciones_codex(self, ayudantes):
+        # El complemento podría mandar una señal al grupo de un pid ya reutilizado.
+        pares = {(a["pid"], "unix:" + a["socket"]) for a in ayudantes}
+        for ruta in self.anotaciones_codex():
+            try:
+                antes = ruta.lstat()
+                if not stat.S_ISREG(antes.st_mode):
+                    continue
+                ficha = cargar_json(ruta, {})
+                pid, endpoint = ficha.get("pid"), ficha.get("endpoint")
+                if type(pid) is not int or not isinstance(endpoint, str) or (pid, endpoint) not in pares:
+                    continue
+                # Puede haber arrancado otro ayudante en la misma carpeta durante la lectura.
+                despues = ruta.lstat()
+                if os.path.samestat(antes, despues) and antes.st_mtime_ns == despues.st_mtime_ns:
+                    ruta.unlink()
+            except (OSError, RecursionError):
+                continue
 
     def cerrar_emulador(self, emulador):
         """True si se fue, False si sigue vivo y None si no pudimos verificar su identidad."""
@@ -1925,6 +2170,108 @@ def regla_emulador(sis, emuladores, estado, cfg, ahora, presion, simular):
     return acciones
 
 
+def pedir_cierre_codex(sis, ayudante, ficha, cfg):
+    pid = ayudante["pid"]
+    procesos = sis.procesos_ligeros()
+    if pid not in procesos:
+        return
+    actual = ayudante_codex(sis, procesos, pid)
+    if not actual or any(actual[k] != ayudante[k] for k in ("inicio", "ejecutable", "socket")):
+        return
+    uso = anotar_uso_codex(ficha, sis.ahora(), actual, procesos, sis.sockets_codex([pid]), cfg, revalidar=True)
+    if uso is not False:
+        return
+    inicios = {p: sis.inicio_de_parte(p) for p in actual["partes"] if p != pid}
+    if None in inicios.values():
+        return
+    inicios[pid] = actual["inicio"]
+    if (not cargar_config()["reglas"].get("codex")
+            or cargar_json(RUTA_PAUSA, {}).get("hasta", 0) > sis.ahora()):
+        return
+    # Entre ps y lsof el número pudo cambiar de dueño.
+    if sis.identidad_ayudante_codex(pid) != (actual["inicio"], actual["ejecutable"], actual["socket"]):
+        return
+    return inicios, sis.cerrar_codex(pid)
+
+
+def sigue_la_parte(sis, pid, inicio):
+    actual = sis.inicio_de_parte(pid)
+    if actual is None:
+        return sis.sigue_vivo(pid)  # Una lectura fallida por sí sola no confirma la salida.
+    return actual == inicio
+
+
+def esperar_ayudantes(sis, pendientes):
+    fin = time.monotonic() + 15
+    for intento in range(16):
+        pendientes = {clave: partes for clave, partes in pendientes.items()
+                      if any(sigue_la_parte(sis, p, inicio) for p, inicio in partes.items())}
+        queda = fin - time.monotonic()
+        if not pendientes or queda <= 0 or intento == 15:
+            break
+        sis.dormir(min(1, queda))
+    return pendientes
+
+
+def accion_de_codex(grupo, hecho):
+    nombre = "%d ayudantes de Codex" % len(grupo) if len(grupo) > 1 else "Ayudante de Codex"
+    motivo = "Nadie los usaba hace %d min." if len(grupo) > 1 else "Nadie lo usaba hace %d min."
+    return {"tipo": "cerrar_codex", "origen": "regla", "nombre": nombre, "hecho": hecho,
+            "mem_mb": round(sum(a["mem_mb"] for a in grupo)),
+            "motivo": motivo % min(a["minutos"] for a in grupo)}
+
+
+def ayudantes_para_cerrar(ayudantes, estado, cfg, ahora, presion):
+    if not cfg["reglas"].get("codex") or (not presion and not cfg["codex_sin_presion"]):
+        return []
+    limite = cfg["codex_min_minutos"] if presion else cfg["codex_minutos_sin_uso"]
+    fichas = estado.get("ayudantes_codex", {})
+    elegidos = []
+    for a in ayudantes:
+        ficha = fichas.get(a["id"], {})
+        if (ficha.get("muestra", {}).get("en_uso") is False and ficha["sin_uso"] >= limite * 60
+                and ahora >= ficha.get("reintentar_desde", 0)):
+            elegidos.append(dict(a, minutos=int(ficha["sin_uso"] / 60)))
+    return elegidos
+
+
+def regla_codex(sis, ayudantes, estado, cfg, ahora, presion, simular):
+    elegidos = ayudantes_para_cerrar(ayudantes, estado, cfg, ahora, presion)
+    if not elegidos:
+        return []
+
+    fichas = estado["ayudantes_codex"]
+    huellas = sis.huellas_codex()
+    pendientes, retirar = {}, []
+    try:
+        for a in elegidos:
+            partes = a["partes"]
+            if not simular:
+                cierre = pedir_cierre_codex(sis, a, fichas[a["id"]], cfg)
+                if not cierre:
+                    continue
+                partes, enviado = cierre
+                if enviado:
+                    retirar.append(a)
+                pendientes[a["id"]] = partes
+            a["mem_mb"] = sum(huellas.get(p, 0) for p in partes)
+    finally:
+        if retirar:
+            sis.borrar_anotaciones_codex(retirar)
+    if simular:
+        return [accion_de_codex(elegidos, True)]
+    abiertos = esperar_ayudantes(sis, pendientes)
+    cerrados, fallidos = [], []
+    for a in elegidos:
+        if a["id"] in abiertos:
+            fichas[a["id"]]["reintentar_desde"] = sis.ahora() + 30 * 60
+            fallidos.append(a)
+        elif a["id"] in pendientes:
+            del fichas[a["id"]]
+            cerrados.append(a)
+    return [accion_de_codex(grupo, hecho) for grupo, hecho in ((cerrados, True), (fallidos, False)) if grupo]
+
+
 def ejecutar(sis, accion, simular):
     """Aplica una acción. Devuelve True si se hizo (o se habría hecho, al simular)."""
     if simular or accion["tipo"] == "avisar":
@@ -1955,6 +2302,8 @@ def ciclo(sis, cfg, estado, simular=False, forzar=False, consultar=None, crear=c
     Al simular no cierra nada ni cambia los tiempos de espera guardados.
     `consultar`: comparar con Claude. Sin decirlo, solo en la revisión automática y cuando toca.
     """
+    if simular:
+        estado = deepcopy(estado)
     ahora = sis.ahora()
     informe = {"simulacion": simular, "revisado": False, "acciones": [], "avisos": [],
                "consulta": None, "notas": []}
@@ -1971,16 +2320,19 @@ def ciclo(sis, cfg, estado, simular=False, forzar=False, consultar=None, crear=c
     informe["memoria"] = mem
     informe["presion"] = hay_presion(mem, cfg)
 
-    # Una sola tabla ligera para las dos reglas. Los sondeos son solo para los dispositivos presentes.
-    sims, ligeros = [], {}
+    # Las partes del ayudante se cuentan aparte de ChatGPT incluso con el cierre apagado.
+    ligeros = sis.procesos_ligeros()
+    ayudantes = ayudantes_codex(sis, ligeros)
+    if not simular and not forzar:
+        registrar_uso_codex(sis, ayudantes, ligeros, estado, cfg, ahora)
+    sims = []
     emuladores = []
     en_pausa = estado.get("pausado_hasta", 0) > ahora
     seguir_android = cfg["reglas"].get("emulador")
-    if seguir_android or cfg["reglas"].get("simulador") or cfg["reglas"].get("apps"):
-        ligeros = sis.procesos_ligeros()
     if cfg["reglas"].get("apps") and not simular and not forzar:
-        informe["aprendido"] = reglas.registrar_uso(estado, apps, ligeros, sis.inactividad_min(), ahora, cfg, ruta_de_app,
-                                                     sis.despierto(), sis.a_la_vista())
+        de_apps = sin_partes_codex(ligeros, ayudantes)
+        informe["aprendido"] = reglas.registrar_uso(estado, apps, de_apps, sis.inactividad_min(), ahora, cfg,
+                                                     ruta_de_app, sis.despierto(), sis.a_la_vista())
         for evento in informe["aprendido"]:
             sis.en_diario(dict(evento, con=evento.get("con") or con))
     frentes = sis.frentes()
@@ -2009,6 +2361,8 @@ def ciclo(sis, cfg, estado, simular=False, forzar=False, consultar=None, crear=c
     if en_pausa and seguir_android and emuladores_android(sis, ligeros):
         informe["notas"].append("Durante la pausa no cierro emuladores de Android. Puedes cerrarlo con "
                                 "el botón «Cerrar» de su fila o reanudar Aligera.")
+    if en_pausa and ayudantes_para_cerrar(ayudantes, estado, cfg, ahora, presion=True):
+        informe["notas"].append("Durante la pausa no cierro ayudantes de Codex. Reanuda Aligera para cerrarlos.")
 
     # Disco: la basura de los simuladores apagados. No depende de la memoria y va por su
     # propio horario, también al forzar: «Liberar ahora» es de memoria y no debe esperar a medir.
@@ -2017,6 +2371,8 @@ def ciclo(sis, cfg, estado, simular=False, forzar=False, consultar=None, crear=c
         informe["acciones"].append(accion)
 
     cierres = regla_emulador(sis, emuladores, estado, cfg, ahora, informe["presion"] or forzar, simular)
+    if not en_pausa:
+        cierres += regla_codex(sis, ayudantes, estado, cfg, ahora, informe["presion"] or forzar, simular)
     informe["acciones"].extend(cierres)
     informe["revisado"] = bool(cierres)
 
@@ -2055,7 +2411,8 @@ def ciclo(sis, cfg, estado, simular=False, forzar=False, consultar=None, crear=c
     atendidos = {a["pid"] for a in hechas + cierres if "pid" in a}
     actuales = emuladores_android(sis, procesos) if emuladores else []
     candidatos = armar_candidatos(procesos, apps, estado, cfg, ahora, atendidos, actuales,
-                                  sis.despiertos(), sis.categoria_de_app, sis.a_la_vista())
+                                  sis.despiertos(), sis.categoria_de_app, sis.a_la_vista(),
+                                  ayudantes=ayudantes_codex(sis, procesos))
     informe["candidatos"] = candidatos
     juicio = []
     if candidatos and cfg["reglas"].get("apps"):
@@ -2213,7 +2570,25 @@ def imprimir_disco(informe, cfg):
         print("La limpieza automática está apagada. Para encenderla: vigilante-ram interruptor disco si")
 
 
+def nombre_en_frase(accion):
+    if accion["tipo"] == "cerrar_codex" and accion["nombre"] == "Ayudante de Codex":
+        return "un ayudante de Codex"
+    return accion["nombre"]
+
+
+def verbo_de_cierre(tipo, simular=False):
+    if tipo == "terminar_pid":
+        return "Detendría" if simular else "Detuve"
+    if tipo == "apagar_simulador":
+        return "Apagaría" if simular else "Apagué"
+    if tipo in ("cerrar_app", "cerrar_emulador", "cerrar_codex"):
+        return "Cerraría" if simular else "Cerré"
+    return "Aviso:"
+
+
 def describir(accion):
+    if accion["tipo"] == "cerrar_codex" and not accion.get("hecho", True):
+        return "No pude cerrar %s. Volveré a intentarlo en 30 min." % nombre_en_frase(accion)
     if accion["tipo"] == "cerrar_emulador" and not accion.get("hecho", True):
         if accion.get("sin_verificar"):
             return "No pude confirmar la identidad de %s para completar el cierre." % accion["nombre"]
@@ -2223,10 +2598,10 @@ def describir(accion):
     if accion["tipo"] == "limpiar_simulador":
         verbo = "Limpié el disco de" if accion.get("hecho", True) else "No pude limpiar el disco de"
         return "%s %s (%s): %s" % (verbo, accion["nombre"], tam(accion["disco_mb"]), accion["motivo"])
-    verbo = {"terminar_pid": "Detuve", "apagar_simulador": "Apagué", "cerrar_app": "Cerré", "cerrar_emulador": "Cerré"}.get(accion["tipo"], "Aviso:")
+    verbo = verbo_de_cierre(accion["tipo"])
     if not accion.get("hecho", True):
         verbo = "Pedí cerrar, pero sigue abierto:"
-    return "%s %s (%d MB): %s" % (verbo, accion["nombre"], accion["mem_mb"], accion["motivo"])
+    return "%s %s (%d MB): %s" % (verbo, nombre_en_frase(accion), accion["mem_mb"], accion["motivo"])
 
 
 def frase_de_comparacion(consulta):
@@ -2284,7 +2659,7 @@ def informar(sis, cfg, informe, estado):
         sis.notificar("Aligera: %s ocupa %d MB" % (aviso["nombre"], aviso["mem_mb"]),
                       aviso["motivo"] or "Lleva rato sin usarse; ciérralo si no lo necesitas.")
     for f in fallidas:
-        if f["tipo"] in ("apagar_simulador", "cerrar_emulador"):
+        if f["tipo"] in ("apagar_simulador", "cerrar_emulador", "cerrar_codex"):
             sis.notificar("Aligera", describir(f))
         else:
             sis.notificar("Aligera: %s sigue abierto" % f["nombre"],
@@ -2359,7 +2734,27 @@ def fila_de_emulador(emu, estado, cfg, ahora, presion):
             "mb": emu["mem_mb"], "cerrar": emu["id"]}
 
 
-def lo_que_ocupa(procesos, apps, estado, cfg, ahora, cuantos=6, emuladores=(), presion=False):
+def fila_de_codex(ayudantes, procesos, estado, cfg, ahora, presion):
+    fichas = estado.get("ayudantes_codex", {})
+    usos = [fichas.get(a["id"], {}).get("muestra", {}).get("en_uso") for a in ayudantes]
+    notas = [(usos.count(True), "trabajando"), (usos.count(False), "sin uso"), (usos.count(None), "sin medir")]
+    nota = " · ".join("%d %s" % (n, texto) for n, texto in notas if n)
+    if cfg.get("_error_config"):
+        detalle = "El cierre automático está detenido por un error en config.json."
+    elif not cfg["reglas"].get("codex"):
+        detalle = "El cierre automático de ayudantes de Codex está desactivado."
+    elif estado.get("pausado_hasta", 0) > ahora:
+        detalle = "Aligera está en pausa."
+    elif not presion and not cfg["codex_sin_presion"]:
+        detalle = "Solo se cierran con poca memoria o al liberar, tras %d min sin uso." % cfg["codex_min_minutos"]
+    else:
+        limite = cfg["codex_min_minutos"] if presion else cfg["codex_minutos_sin_uso"]
+        detalle = "Aligera los cierra tras %d min sin uso. Se abren solos si hacen falta." % limite
+    mb = sum(procesos[p]["mem_mb"] for a in ayudantes for p in a["partes"])
+    return {"nombre": "Ayudantes de Codex", "nota": nota, "detalle": detalle, "mb": mb}
+
+
+def lo_que_ocupa(procesos, apps, estado, cfg, ahora, cuantos=6, emuladores=(), presion=False, ayudantes=()):
     """Lista corta, en palabras de persona, de lo que más memoria ocupa."""
     nunca = set(cfg["nunca_tocar"])
     ultimo, visto = estado.get("ultimo_frente", {}), estado.get("visto_desde", {})
@@ -2370,6 +2765,9 @@ def lo_que_ocupa(procesos, apps, estado, cfg, ahora, cuantos=6, emuladores=(), p
             por_ruta.setdefault(ruta, []).append(p)
     filas = [fila_de_emulador(e, estado, cfg, ahora, presion) for e in emuladores]
     contados = {e["pid"] for e in emuladores}
+    if ayudantes:
+        filas.append(fila_de_codex(ayudantes, procesos, estado, cfg, ahora, presion))
+        contados.update(pid for a in ayudantes for pid in a["partes"])
     for app in apps:
         if app["pid"] in contados or app["tipo"] != "Foreground" or not app["ruta"]:
             continue
@@ -2426,12 +2824,12 @@ def lo_que_ocupa(procesos, apps, estado, cfg, ahora, cuantos=6, emuladores=(), p
             g["nombre"], g["nota"], detalle = describir_simulador(
                 udid, proyecto_de_simulador(procesos, udid), estado, cfg, ahora, con_pruebas, sin_destino)
         filas.append({"nombre": g["nombre"], "mb": g["mb"], "nota": g["nota"], "detalle": detalle})
-    filas = [f for f in filas if f["mb"] >= 100 or "cerrar" in f]
+    filas = [f for f in filas if f["mb"] >= 100 or "cerrar" in f or f["nombre"] == "Ayudantes de Codex"]
     filas.sort(key=lambda f: -f["mb"])
     # `pct`: parte de toda la memoria que piden los programas. La suma en GB supera la RAM
     # (macOS comprime y manda a disco), así que el porcentaje dice mejor quién carga la Mac.
     pedido = sum(p["mem_mb"] for p in procesos.values()) or 1
-    visibles = [f for i, f in enumerate(filas) if i < cuantos or "cerrar" in f]
+    visibles = [f for i, f in enumerate(filas) if i < cuantos or "cerrar" in f or f["nombre"] == "Ayudantes de Codex"]
     return [dict(f, mb=round(f["mb"]), detalle=f.get("detalle"), pct=round(100 * f["mb"] / pedido))
             for f in visibles]
 
@@ -2506,12 +2904,12 @@ def resumen_amigable(informe):
             else:
                 lineas.append({"tipo": "aviso", "texto": "No pude limpiar el disco de %s." % a["nombre"]})
         elif simulado:
-            verbo = {"terminar_pid": "Detendría", "apagar_simulador": "Apagaría", "cerrar_app": "Cerraría", "cerrar_emulador": "Cerraría"}[a["tipo"]]
-            lineas.append({"tipo": "info", "texto": "%s %s (%s): %s" % (verbo, a["nombre"], tam(a["mem_mb"]), a["motivo"])})
+            verbo = verbo_de_cierre(a["tipo"], simular=True)
+            lineas.append({"tipo": "info", "texto": "%s %s (%s): %s" % (verbo, nombre_en_frase(a), tam(a["mem_mb"]), a["motivo"])})
         elif a.get("hecho"):
-            verbo = {"terminar_pid": "Detuve", "apagar_simulador": "Apagué", "cerrar_app": "Cerré", "cerrar_emulador": "Cerré"}[a["tipo"]]
-            lineas.append({"tipo": "ok", "texto": "%s %s (%s)" % (verbo, a["nombre"], tam(a["mem_mb"]))})
-        elif a["tipo"] in ("apagar_simulador", "cerrar_emulador"):
+            verbo = verbo_de_cierre(a["tipo"])
+            lineas.append({"tipo": "ok", "texto": "%s %s (%s)" % (verbo, nombre_en_frase(a), tam(a["mem_mb"]))})
+        elif a["tipo"] in ("apagar_simulador", "cerrar_emulador", "cerrar_codex"):
             lineas.append({"tipo": "aviso", "texto": describir(a)})
         else:
             lineas.append({"tipo": "aviso", "texto": "Le pedí cerrarse a %s y sigue abierto; puede estar preguntando si guardas los cambios." % a["nombre"]})
@@ -2545,7 +2943,7 @@ def imprimir_informe(informe, cfg):
         print("Lo que %s:" % etiqueta)
         for a in informe["acciones"]:
             texto = describir(a)
-            if informe["simulacion"] and a["tipo"] == "cerrar_emulador":
+            if informe["simulacion"] and a["tipo"] in ("cerrar_emulador", "cerrar_codex"):
                 texto = "Cerraría " + texto.removeprefix("Cerré ")
             print("  - [%s] %s" % (a["origen"], texto))
     elif informe["revisado"]:
@@ -2682,16 +3080,23 @@ def principal(argv):
     if not modo_mejora():
         cfg = mezclar(cfg, {"claude": {"activo": False}})
     estado = cargar_json(RUTA_ESTADO, {})
-    iniciales = deepcopy(estado.get("emuladores", {})) if orden in ("tick", "liberar") else {}
+    con_fichas = ("emuladores", "ayudantes_codex")
+    iniciales = {k: deepcopy(estado.get(k, {})) for k in con_fichas} if orden in ("tick", "liberar") else {}
     de_apps = deepcopy({clave: estado.get(clave, {}) for clave in DE_LAS_REGLAS}) if orden in ("tick", "liberar") else {}
     estado["pausado_hasta"] = cargar_json(RUTA_PAUSA, {}).get("hasta", 0)
     sis = Sistema()
 
+    def fichas_actualizadas(fresco):
+        cambios = {}
+        for clave, antes in iniciales.items():
+            if clave in estado or clave in fresco:
+                cambios[clave] = combinar_fichas(antes, estado.get(clave, {}), fresco.get(clave, {}))
+        return cambios
+
     def guardar_estado():
         datos = {k: val for k, val in estado.items() if k != "pausado_hasta"}
         fresco = cargar_json(RUTA_ESTADO, {})
-        if "emuladores" in datos or "emuladores" in fresco:
-            datos["emuladores"] = combinar_fichas(iniciales, estado.get("emuladores", {}), fresco.get("emuladores", {}))
+        datos.update(fichas_actualizadas(fresco))
         for clave, antes in de_apps.items():
             datos[clave] = combinar_cambios(antes, estado.get(clave, {}), fresco.get(clave, {}))
         guardar_json(RUTA_ESTADO, datos)
@@ -2718,7 +3123,8 @@ def principal(argv):
                 estado["ultima_compilacion_gradle"] = ahora
                 # El ciclo registra cada simulador encendido como recién visto.
                 estado.pop("sim_ultimo_uso", None)
-                estado.pop("emuladores", None)
+                for clave in con_fichas:
+                    estado.pop(clave, None)
             contado = []
 
             def contar_y_guardar(informe):
@@ -2781,6 +3187,7 @@ def principal(argv):
         emuladores = emuladores_android(sis, procesos)
         print(json.dumps({
             "emulador": bool(cfg["reglas"].get("emulador")),
+            "codex": bool(cfg["reglas"].get("codex")),
             "error_config": cfg.get("_error_config"),
             "libre_pct": mem["libre_pct"], "swap_mb": round(mem["swap_mb"]), "nivel": mem["nivel_presion"],
             "total_gb": round(sis.total_gb(), 1), "presion": hay_presion(mem, cfg), "memoria": mem,
@@ -2790,7 +3197,7 @@ def principal(argv):
             "minutos_simuladores": cfg["simulador_minutos_sin_uso"],
             "disco": bool(cfg["reglas"].get("disco_simuladores")),
             "ocupan": lo_que_ocupa(procesos, apps, estado, cfg, sis.ahora(), emuladores=emuladores,
-                                 presion=hay_presion(mem, cfg)),
+                                 presion=hay_presion(mem, cfg), ayudantes=ayudantes_codex(sis, procesos)),
             "hechos": hechos_del_registro(registro),
         }, ensure_ascii=False))
         return 0
@@ -2806,7 +3213,7 @@ def principal(argv):
                     fresco[clave] = estado[clave]
             for clave, antes in de_apps.items():
                 fresco[clave] = combinar_cambios(antes, estado.get(clave, {}), fresco.get(clave, {}))
-            fresco["emuladores"] = combinar_fichas(iniciales, estado.get("emuladores", {}), fresco.get("emuladores", {}))
+            fresco.update(fichas_actualizadas(fresco))
             guardar_json(RUTA_ESTADO, fresco)
         print(json.dumps(resumen_amigable(informe), ensure_ascii=False))
         return 0
@@ -2835,7 +3242,7 @@ def principal(argv):
         sis.anotar(" ".join(argv[2:])[:300])
         return 0
     if orden == "interruptor":
-        # vigilante.py interruptor claude|cierre|avisos|simuladores|emulador|disco [si|no]: lo usan el icono y el comando.
+        # Lo usan el icono y el comando.
         try:
             propio = leer_ajustes_propios(RUTA_CONFIG)
         except ValueError as e:
@@ -2844,9 +3251,10 @@ def principal(argv):
                  "avisos": (None, "notificaciones"),
                  "simuladores": (None, "simulador_sin_presion"),
                  "emulador": ("reglas", "emulador"),
+                 "codex": ("reglas", "codex"),
                  "disco": ("reglas", "disco_simuladores")}.get(argv[2] if len(argv) > 2 else "")
         if not donde:
-            print("Uso: vigilante.py interruptor claude|cierre|avisos|simuladores|emulador|disco [si|no]")
+            print("Uso: vigilante.py interruptor claude|cierre|avisos|simuladores|emulador|codex|disco [si|no]")
             return 2
         seccion, clave = donde
         if len(argv) > 3:
@@ -2868,7 +3276,14 @@ def principal(argv):
         return 0
     print("Uso: vigilante.py tick | estado | revisar [--consultar] | aprender [--todo] [--json] | disco [--simular] | "
           "disco analizar|informe|aplicar|ajustes|ajuste|carpeta … | "
-          "cerrar emulador [--id <identidad>] [--json] | pausar [min] | reanudar | interruptor …")
+          "cerrar emulador [--id <identidad>] [--json] | pausar [min] | reanudar | "
+          "interruptor claude|cierre|avisos|simuladores|emulador|codex|disco [si|no]")
+    print("Ayudantes de Codex\n"
+          "Claude Code deja uno por carpeta. Se cierran tras 30 min sin uso, o 10 con poca memoria o al liberar.\n"
+          "Los protegen una conexión, la tarea que los abrió, el trabajo en curso (incluido un servidor MCP propio), "
+          "más del 5 % de CPU o actividad entre revisiones.\n"
+          "Ajustes en config.json\n"
+          "  reglas.codex, codex_sin_presion, codex_minutos_sin_uso, codex_min_minutos y codex_max_cpu")
     return 2
 
 

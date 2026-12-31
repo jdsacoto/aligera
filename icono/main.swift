@@ -311,6 +311,7 @@ struct DatosPanel: Codable {
     var simuladores: Bool?            // opcionales: un vigilante viejo no los manda
     var minutos_simuladores: Int?
     var emulador: Bool?
+    var codex: Bool?
     var disco: Bool?                  // limpiar el disco de los simuladores apagados
     var error_config: String?
     var ocupan: [Ocupa]
@@ -422,6 +423,7 @@ final class Modelo: ObservableObject {
     @Published var simuladores = true
     @Published var minutosSimuladores = 30
     @Published var emulador = true
+    @Published var codex = true
     @Published var disco = false
     @Published var hayDisco = false   // el vigilante instalado sabe limpiar el disco de los simuladores
     @Published private(set) var guardandoInterruptor = false
@@ -594,6 +596,7 @@ final class Modelo: ObservableObject {
         avisos = datos.avisos
         simuladores = datos.simuladores ?? true
         emulador = datos.emulador ?? true
+        codex = datos.codex ?? true
         disco = datos.disco ?? false
     }
 
@@ -703,7 +706,7 @@ final class Modelo: ObservableObject {
     func cambiar(_ nombre: String, _ valor: Bool) {
         let interruptores: [String: ReferenceWritableKeyPath<Modelo, Bool>] = [
             "claude": \.consulta, "cierre": \.cierre, "avisos": \.avisos,
-            "simuladores": \.simuladores, "emulador": \.emulador, "disco": \.disco
+            "simuladores": \.simuladores, "emulador": \.emulador, "codex": \.codex, "disco": \.disco
         ]
         guard !guardandoInterruptor, let propiedad = interruptores[nombre] else { return }
         let anterior = self[keyPath: propiedad]
@@ -863,7 +866,7 @@ struct Panel: View {
         Tarjeta(titulo: "Primer paso") {
             Text("Aligera vigila la memoria cada minuto, aunque cierres este panel. Para eso instala un pequeño servicio en tu usuario. No pide contraseña.")
                 .font(.callout).fixedSize(horizontal: false, vertical: true)
-            Text("Cuando falta memoria, cierra ayudantes de compilación y simuladores sin uso. También cierra apps que llevas rato sin usar; si hay cambios sin guardar, la app pregunta antes. Todo se decide en tu Mac.")
+            Text("Cierra simuladores, emuladores y ayudantes de Codex sin uso. Cuando falta memoria, también cierra ayudantes de compilación y apps que llevas rato sin usar. Si hay cambios sin guardar, la app pregunta antes. Todo se decide en tu Mac.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let aviso = m.avisoInstalacion {
                 Text(aviso).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
@@ -1064,7 +1067,7 @@ struct Panel: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(m.trabajando != nil)
-            .help("Cierra ayudantes de compilación, simuladores y emuladores sin uso, y la app que llevas rato sin usar.")
+            .help("Cierra ayudantes de compilación y de Codex, simuladores y emuladores sin uso, y la app que llevas rato sin usar.")
 
             Button("Ver antes") { m.liberar(simular: true) }
             .fixedSize()
@@ -1429,6 +1432,19 @@ struct Panel: View {
                 Toggle(isOn: Binding(get: { m.emulador }, set: { m.cambiar("emulador", $0) })) {
                     Text("Cerrar emuladores de Android sin uso").font(.system(size: 12.5))
                         .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .disabled(m.guardandoInterruptor)
+            }
+            if m.datos?.codex != nil {
+                Toggle(isOn: Binding(get: { m.codex }, set: { m.cambiar("codex", $0) })) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Cerrar ayudantes de Codex sin uso").font(.system(size: 12.5))
+                        Text(m.codex
+                             ? "Los que Claude Code deja abiertos. Tras 30 min sin nadie conectado; con poca memoria, antes. Se abren solos si hacen falta."
+                             : "Se quedan abiertos hasta que reinicies la Mac.")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .disabled(m.guardandoInterruptor)
             }

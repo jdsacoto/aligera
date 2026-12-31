@@ -55,11 +55,18 @@ Uso: vigilante-ram [orden]
   registro [líneas]    lo último que hizo
   ajustes              abrir los ajustes (umbrales, apps protegidas, modelo)
   iniciar | parar      encender o apagar el servicio
-  interruptor claude|cierre|avisos|simuladores|emulador|disco [si|no]   ver o cambiar: comparar las reglas con Claude, cerrar
-                       apps sin uso, notificaciones, apagar simuladores sin uso aunque sobre memoria, cerrar emuladores sin uso, limpiar el disco
-                       de los simuladores apagados
+  interruptor claude|cierre|avisos|simuladores|emulador|codex|disco [si|no]
+                       ver o cambiar la comparación con Claude, el cierre de apps sin uso, las notificaciones,
+                       el apagado de simuladores sin uso aunque sobre memoria, el cierre de emuladores o ayudantes
+                       de Codex sin uso y la limpieza del disco de los simuladores apagados
   icono abrir|quitar   el icono de la barra de menús
   pruebas              correr las pruebas del programa
+
+Ayudantes de Codex
+  Claude Code deja uno por carpeta. Se cierran tras 30 min sin uso, o 10 con poca memoria o al liberar.
+  Los protegen una conexión, la tarea que los abrió, el trabajo en curso (incluido un servidor MCP propio),
+  más del 5 % de CPU o actividad entre revisiones. Se ajustan en config.json con reglas.codex, codex_sin_presion,
+  codex_minutos_sin_uso, codex_min_minutos y codex_max_cpu.
 AYUDA
   ;;
 esac

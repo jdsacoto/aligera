@@ -37,19 +37,27 @@ func probarModelo() {
     switch caso {
     case "emulador":
         let viejo = #"{"total_gb":16,"credencial":false,"consulta":true,"cierre":true,"avisos":true,"ocupan":[{"nombre":"Android","mb":1200,"nota":"encendido","pct":8}],"hechos":[]}"#
-        let nuevo = #"{"total_gb":16,"credencial":false,"consulta":true,"cierre":true,"avisos":true,"emulador":false,"ocupan":[{"nombre":"Android","mb":1200,"nota":"en uso","pct":8,"cerrar":"42 lunes a las 14"}],"hechos":[]}"#
+        let nuevo = #"{"total_gb":16,"credencial":false,"consulta":true,"cierre":true,"avisos":true,"emulador":false,"codex":false,"ocupan":[{"nombre":"Android","mb":1200,"nota":"en uso","pct":8,"cerrar":"42 lunes a las 14"}],"hechos":[]}"#
         guard let anterior = try? JSONDecoder().decode(DatosPanel.self, from: Data(viejo.utf8)),
               let actual = try? JSONDecoder().decode(DatosPanel.self, from: Data(nuevo.utf8)),
               let fila = actual.ocupan.first, let identidad = fila.cerrar else {
             comprobar(false, "No se pudieron leer las dos versiones del panel.")
             return
         }
-        comprobar(anterior.emulador == nil && anterior.ocupan.first?.cerrar == nil,
+        comprobar(anterior.emulador == nil && anterior.codex == nil && anterior.ocupan.first?.cerrar == nil,
                   "Un motor antiguo apareció con controles de cierre.")
         comprobar(identidad == "42 lunes a las 14" && fila.id == identidad,
                   "La fila debe conservar la identidad que pasó el motor.")
         m.mostrarPanel(actual)
         comprobar(!m.emulador, "El interruptor debe reflejar la regla apagada del motor.")
+        comprobar(!m.codex, "El interruptor de Codex debe reflejar la regla apagada.")
+        m.cambiar("codex", true)
+        comprobar(m.codex && !m.emulador, "Activar Codex debe dejar apagada la regla de emuladores.")
+        esperar { !m.guardandoInterruptor }
+        var conCodex = actual
+        conCodex.codex = true
+        m.mostrarPanel(conCodex)
+        comprobar(m.codex && !m.emulador, "El panel debe leer cada regla por separado.")
         m.cerrarEmulador(identidad)
         comprobar(m.trabajando != nil, "El cierre debe bloquear los botones al momento.")
         esperar { m.trabajando == nil }
